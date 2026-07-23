@@ -1,0 +1,10 @@
+upstream=https://github.com/emanuele-f/PCAPdroid.git
+tag=v1.9.1
+commit=fc9fe0c56908846c9f1817ed3a50618ab6fb5556
+
+submodule.MaxMind-DB-Reader-java=1f96affe0f6c37021526ebfd8993298a0f67370f
+submodule.PCAPdroid-ushark-bin=debf1ad9b31fdb4c56bfa3cb28fe39c5a3cf9503
+submodule.libpcap=a999701dca5c873779281938baee6bc185a8d4dc
+submodule.nDPI=20832156595ed1420f574c17b24d713f8ce925bf
+submodule.zdtun=c2a2674a411efdd71f7595e5395d8b49c52ab347
+submodule.zstd=f8745da6ff1ad1e7bab384bd1f9d742439278e99

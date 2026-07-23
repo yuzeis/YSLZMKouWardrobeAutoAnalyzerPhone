@@ -1,0 +1,74 @@
+package com.emanuelef.remote_capture.yka.profile;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public class YkaCompatibilityProfileTest {
+    @Test public void bundledProfileSelectsLegacyPortAndVersionedParser() throws Exception {
+        String json = new String(Files.readAllBytes(
+                Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
+                StandardCharsets.UTF_8);
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.load(json);
+
+        Assert.assertEquals("yslzm-cn-compact-mppc-v1", profile.profileId);
+        Assert.assertTrue(profile.isKnownServicePort(9227));
+        Assert.assertFalse(profile.isKnownServicePort(44333));
+        Assert.assertEquals("00000102", profile.catalogBundleId);
+        Assert.assertEquals(1, profile.parserVersion);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void unsupportedParserVersionFailsClosed() {
+        String invalid = "{\"schema_version\":1,\"active_profile_id\":\"p\","
+                + "\"profiles\":[{\"profile_id\":\"p\",\"service_ports\":[9227],"
+                + "\"transport\":\"compact-mppc-v1\",\"parser_version\":2,"
+                + "\"catalog_bundle_id\":\"00000102\",\"protocol_signature\":{"
+                + "\"client_authentication_type_ids\":[3],"
+                + "\"server_handshake_type_ids\":[1],"
+                + "\"server_business_wrapper_type_ids\":[34]}}]}";
+        YkaCompatibilityProfile.load(invalid);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void decimalOpcodeFailsClosed() throws Exception {
+        String json = bundledProfile().replace("\"fashion_info_ack\": [143]",
+                "\"fashion_info_ack\": [143.5]");
+        YkaCompatibilityProfile.load(json);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void missingRequiredOpcodeFailsClosed() throws Exception {
+        String json = bundledProfile().replace("\"photo_info\": [637],", "");
+        YkaCompatibilityProfile.load(json);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void duplicateBusinessOpcodeFailsClosed() throws Exception {
+        String json = bundledProfile().replace("\"photo_info\": [637]",
+                "\"photo_info\": [576]");
+        YkaCompatibilityProfile.load(json);
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void overlappingServerProtocolTypesFailClosed() throws Exception {
+        JsonObject document = JsonParser.parseString(bundledProfile()).getAsJsonObject();
+        JsonObject signature = document.getAsJsonArray("profiles").get(0).getAsJsonObject()
+                .getAsJsonObject("protocol_signature");
+        JsonArray ids = new JsonArray(); ids.add(1);
+        signature.add("key_exchange_type_ids", ids);
+        YkaCompatibilityProfile.load(document.toString());
+    }
+
+    private static String bundledProfile() throws Exception {
+        return new String(Files.readAllBytes(
+                Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
+                StandardCharsets.UTF_8);
+    }
+}

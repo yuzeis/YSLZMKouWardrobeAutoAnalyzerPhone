@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="wrap_content"
+    android:layout_height="match_parent"
+    android:minWidth="72dp"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="4dp"
+    android:paddingEnd="2dp"
+    android:contentDescription="@string/yka_sound_toggle_description">
+
+    <ImageView
+        android:layout_width="24dp"
+        android:layout_height="24dp"
+        android:contentDescription="@string/yka_sound_icon_description"
+        android:src="@drawable/ic_volume_up"
+        android:tint="@android:color/white" />
+
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/yka_sound_switch"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:checked="true"
+        android:minWidth="48dp"
+        android:contentDescription="@string/yka_sound_toggle_description"
+        app:thumbTint="@color/yka_sound_switch_thumb"
+        app:trackTint="@color/yka_sound_switch_track"
+        app:useMaterialThemeColors="false" />
+</LinearLayout>

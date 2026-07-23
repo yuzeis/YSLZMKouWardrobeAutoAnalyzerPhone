@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <group android:id="@+id/group_app">
+        <item
+            android:id="@+id/yka_analyze"
+            android:title="@string/yka_analyze_title"
+            android:icon="@drawable/ic_search" />
+        <item
+            android:id="@+id/yka_export"
+            android:title="@string/yka_export_title"
+            android:icon="@drawable/ic_file_export" />
+        <item
+            android:id="@+id/yka_compression_guide"
+            android:title="@string/yka_compression_guide_title"
+            android:icon="@drawable/ic_book" />
+        <item
+            android:id="@+id/item_apps"
+            android:title="@string/apps"
+            android:icon="@drawable/ic_apps" />
+        <item
+            android:id="@+id/action_stats"
+            android:title="@string/stats"
+            android:icon="@drawable/ic_stacked_bar_chart" />
+        <item
+            android:id="@+id/open_log"
+            android:title="@string/app_log"
+            android:icon="@drawable/ic_text_snippet" />
+    </group>
+    <group android:id="@+id/group_social">
+        <item
+            android:id="@+id/action_about"
+            android:title="@string/about"
+            android:icon="@drawable/ic_copyright" />
+    </group>
+</menu>

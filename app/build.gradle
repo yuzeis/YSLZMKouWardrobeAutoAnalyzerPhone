@@ -1,0 +1,161 @@
+apply plugin: 'com.android.application'
+
+def hostCmakeVersion = "3.22.1"
+
+android {
+    ndkVersion "28.2.13676358"
+
+    defaultConfig {
+        applicationId "cn.yka.phone.preview"
+        minSdkVersion 21
+        compileSdk 35
+        targetSdk 35
+        versionCode 10100
+        versionName "Ver1.1 - Gottesgnade"
+
+        // only include full translations
+        // NOTE: keep in sync with locales_config.xml
+        resourceConfigurations += ["en", "ar", "az", "de", "es", "in", "it", "pl", "pt-rBR", "ru", "ta", "tr",
+                                   "uk", "zh-rCN"]
+    }
+
+    flavorDimensions = ["type"]
+
+    productFlavors {
+        /* Note: alphabetical order determines the default flavor, which is standard */
+        standard {
+            dimension "type"
+        }
+
+        withoutUshark {
+            dimension "type"
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            // Use a different app ID for debug to allow its coexistence with release builds
+            applicationIdSuffix '.debug'
+            pseudoLocalesEnabled true
+
+            if(project.hasProperty("doNotStrip")) {
+                // NOTE: packagingOptions will also affect the "release" build, so the "doNotStrip"
+                // guard is required
+                packagingOptions {
+                    // NOTE: unstripped nDPI library takes up about 4 MB!
+                    //doNotStrip '**.so'
+                    doNotStrip '**/libpcapd.so'
+                    doNotStrip '**/libcapture.so'
+                }
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    packagingOptions {
+        jniLibs {
+            // NOTE: needed to unpack libpcapd.so when installed as app bundle
+            useLegacyPackaging = true
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/jni/CMakeLists.txt')
+            version hostCmakeVersion
+        }
+    }
+
+    compileOptions {
+        encoding "UTF-8"
+        coreLibraryDesugaringEnabled true // support devices running older Java versions
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main.java.srcDirs += '../submodules/MaxMind-DB-Reader-java/src/main/java'
+
+        // Note: must use "setRoot" to make this a per-flavor setting
+        standard.setRoot('../submodules/PCAPdroid-ushark-bin/release')
+    }
+
+    testOptions {
+        // needed by robolectric
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            systemProperty "java.library.path", "${buildDir}/hostJni"
+        }
+    }
+    namespace 'com.emanuelef.remote_capture'
+}
+
+// Build zstd JNI for the host platform (needed by unit tests)
+tasks.register('buildHostZstdJni') {
+    def jniSrcDir = file("src/main/jni/zstd")
+    def cmakeBuildDir = "${buildDir}/hostJni/cmake"
+    def outputDir = "${buildDir}/hostJni"
+
+    inputs.dir(jniSrcDir)
+    inputs.dir("${rootDir}/submodules/zstd/lib")
+    outputs.dir(outputDir)
+
+    doLast {
+        def cmakeName = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("windows") ? "cmake.exe" : "cmake"
+        def cmakeExecutable = new File(android.sdkDirectory, "cmake/${hostCmakeVersion}/bin/${cmakeName}")
+        if (!cmakeExecutable.isFile()) {
+            throw new GradleException("Required Android SDK CMake ${hostCmakeVersion} was not found at ${cmakeExecutable}")
+        }
+        exec {
+            commandLine cmakeExecutable.absolutePath, '-S', jniSrcDir, '-B', cmakeBuildDir,
+                "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${outputDir}",
+                "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${outputDir}",
+                "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG=${outputDir}"
+        }
+        exec {
+            commandLine cmakeExecutable.absolutePath, '--build', cmakeBuildDir
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name.startsWith("test") && task.name.endsWith("UnitTest")) {
+        task.dependsOn buildHostZstdJni
+    }
+}
+
+dependencies {
+// Tests
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'androidx.test:core:1.7.0'
+    testImplementation "org.robolectric:robolectric:4.16.1"
+
+// AndroidX
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    implementation 'androidx.constraintlayout:constraintlayout:2.2.1'
+    implementation 'androidx.fragment:fragment:1.8.9'
+    implementation 'androidx.localbroadcastmanager:localbroadcastmanager:1.1.0'
+    implementation 'androidx.preference:preference:1.2.1'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation "androidx.navigation:navigation-fragment:2.9.7"
+    implementation "androidx.navigation:navigation-ui:2.9.7"
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+
+// Google
+    implementation 'com.google.android.material:material:1.13.0'
+    implementation 'com.google.code.gson:gson:2.13.2'
+    implementation 'org.brotli:dec:0.1.2'
+
+// Third-party
+    implementation 'cat.ereza:customactivityoncrash:2.4.0'
+    implementation 'com.github.KaKaVip:Android-Flag-Kit:v0.1'
+    implementation 'com.github.AppIntro:AppIntro:6.2.0'
+    implementation 'com.github.androidmads:QRGenerator:1.0.1'
+}

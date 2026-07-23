@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Retained as internal filter identifiers; these are not navigation items. -->
+    <item name="tls_decryption" type="id" />
+    <item name="firewall" type="id" />
+    <item name="malware_detection" type="id" />
+    <!-- Kept for unreachable legacy branches in MainActivity. -->
+    <item name="action_settings" type="id" />
+    <item name="open_pcap" type="id" />
+    <item name="decrypt_pcap" type="id" />
+</resources>

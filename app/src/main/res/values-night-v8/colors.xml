@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorTab">#E88FAD</color>
+    <color name="colorTabText">#8A7F88</color>
+    <color name="colorTabTextSelected">#C2557E</color>
+    <color name="colorPrimary">#E88FAD</color>
+    <color name="colorPrimaryDark">#C9668C</color>
+    <color name="colorActionBar">#E88FAD</color>
+    <color name="colorAccent">#E88FAD</color>
+    <color name="colorAccentLight">#F2CBD9</color>
+    <color name="colorBackgroundGray">#2C000000</color>
+    <color name="navViewBackground">#FFFFFF</color>
+    <color name="backgroundColor">#FDFBF7</color>
+    <color name="drawerItemColor">#4A4049</color>
+    <color name="highContrast">#4A4049</color>
+</resources>

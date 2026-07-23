@@ -1,0 +1,40 @@
+# IDE and machine-local configuration
+.idea/
+.gradle/
+.gradle-user/
+*.iml
+*.ipr
+local.properties
+.DS_Store
+
+# Build and release intermediates
+**/build/
+Build/
+dist/
+.externalNativeBuild/
+.cxx/
+app/release/
+app/debug/
+app/standard/
+app/withoutUshark/
+keystore/
+*.apk
+*.aab
+*.idsig
+
+# Captures, reports, and private verification evidence
+captures/
+evidence/
+pcap/
+reports/
+screenshots/
+*.pcap
+*.pcapng
+Rec.md
+PLAN.md
+.codex-recovery/
+.release-staging/
+
+# Python helper caches
+__pycache__/
+*.py[cod]

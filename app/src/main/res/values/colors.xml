@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorTab">#E88FAD</color>
+    <color name="colorTabText">#8A7F88</color>
+    <color name="colorTabTextSelected">#C2557E</color>
+    <color name="colorPrimary">#E88FAD</color>
+    <color name="colorPrimaryDark">#C9668C</color>
+    <color name="colorActionBar">#E88FAD</color>
+    <color name="colorAccent">#E88FAD</color>
+    <color name="colorAccentLight">#F2CBD9</color>
+    <color name="colorBackgroundGray">#2C000000</color>
+    <color name="navViewBackground">#FFFFFF</color>
+    <color name="backgroundColor">#FDFBF7</color>
+    <color name="drawerItemColor">#4A4049</color>
+    <color name="ykaCard">#FFFFFF</color>
+    <color name="ykaText">#4A4049</color>
+    <color name="ykaTextSoft">#8A7F88</color>
+    <color name="ykaPinkSoft">#FBEEF3</color>
+    <color name="ykaPinkLine">#F2CBD9</color>
+    <color name="ykaRose">#B3455A</color>
+    <color name="ykaGold">#8A6B2C</color>
+    <color name="ykaMint">#1F7A5C</color>
+    <color name="statusOpen">#4CAF8D</color>
+    <color name="statusClosed">#AAAAAA</color>
+    <color name="statusError">#B3455A</color>
+    <color name="ok">#4CAF8D</color>
+    <color name="warning">#C9A45C</color>
+    <color name="danger">#B3455A</color>
+    <color name="in_progress">#5B9BD5</color>
+    <color name="highContrast">#4A4049</color>
+    <color name="sentPayloadBg">#FBEDED</color>
+    <color name="sentPayloadFg">#7F0000</color>
+    <color name="rcvdPayloadBg">#EDEDFB</color>
+    <color name="rcvdPayloadFg">#00007F</color>
+    <color name="lightGray">#aaa</color>
+</resources>

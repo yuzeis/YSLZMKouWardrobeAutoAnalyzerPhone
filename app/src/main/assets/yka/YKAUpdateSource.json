@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "enabled": true,
+  "url": "https://gitee.com/yuzeis/yka/raw/main/config/latest.json",
+  "connect_timeout_ms": 1500,
+  "read_timeout_ms": 2500
+}
