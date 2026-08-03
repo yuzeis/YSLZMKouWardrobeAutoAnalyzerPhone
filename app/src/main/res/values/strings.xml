@@ -11,32 +11,37 @@
     <string name="yka_notice_exit_button" tools:ignore="MissingTranslation">Exit</string>
     <string name="yka_notice_agree_button" tools:ignore="MissingTranslation">Agree</string>
     <string name="yka_target_required_title">Select a target app</string>
-    <string name="yka_target_required_message">YKAPhone captures only explicitly selected apps. Install the game or choose its installed channel package before starting capture.</string>
+    <string name="yka_target_required_message">YKAPhone targets one explicitly selected app UID. Automatic mode only accepts a verified Life Makeover identity; use Target apps to choose a custom app when testing another channel. Shared UIDs may include traffic from their other packages.</string>
     <string name="yka_target_compatibility_warning">Untested game channel or version detected; capture will continue: %1$s</string>
-    <string name="yka_export_title">Export code</string>
+    <string name="yka_target_shared_uid_failure">The selected app shares an Android UID with another app. Capture will continue, but traffic from every package on that UID may be included.</string>
+    <string name="yka_compatibility_mode">YKA compatibility mode</string>
+    <string name="yka_compatibility_mode_summary">Fill missing values with 0, use the last successfully parsed value on conflicts; results may be incomplete.</string>
+    <string name="yka_export_title">Import code</string>
     <string name="yka_export_source_label">Import data source</string>
     <string name="yka_export_no_source">No JSON selected</string>
     <string name="yka_export_choose_json">Import file (JSON/J1/T1/T2)</string>
     <string name="yka_export_input_hint">Paste raw JSON, J1, T1 Base64 or T2 Base4096 here</string>
     <string name="yka_export_import_paste">Import pasted code</string>
-    <string name="yka_export_clipboard_empty">Clipboard has no export code</string>
+    <string name="yka_export_clipboard_empty">Clipboard has no import code</string>
     <string name="yka_export_pasted_source">Pasted clipboard input</string>
-    <string name="yka_export_waiting">Choose the complete 329-row export array to generate self-verified J1, T1 and T2 codes.</string>
+    <string name="yka_export_waiting">Choose the complete 329-row import array to generate self-verified J1, T1 and T2 import codes.</string>
+    <string name="yka_export_waiting_j1_only">Choose or paste a complete 329-row import array. Raw JSON and J1 remain available; C1/T1/T2 require a retained matching catalog and dictionary.</string>
     <string name="yka_export_ready">Ready: JSON %1$d bytes; J1 %2$d, T1 %3$d, T2 %4$d characters</string>
+    <string name="yka_export_ready_j1_only">Ready: JSON %1$d bytes; J1 %2$d characters. C1/T1/T2 are unavailable: %3$s. Raw JSON and J1 remain available.</string>
     <string name="yka_export_warnings">Compatibility notice: %1$s</string>
     <string name="yka_export_consistency">Account: %1$s\nCanonical JSON SHA-256: %2$s</string>
     <string name="yka_export_account_unbound">not bound to a capture</string>
-    <string name="yka_export_failed">Export failed: %1$s</string>
+    <string name="yka_export_failed">Import-code generation failed: %1$s</string>
     <string name="yka_export_copy">Copy</string>
     <string name="yka_export_save">Save</string>
     <string name="yka_export_share">Share</string>
     <string name="yka_export_qr">QR code</string>
     <string name="yka_export_qr_failed">QR generation failed: %1$s</string>
-    <string name="yka_export_choose_first">Choose valid export JSON first</string>
-    <string name="yka_export_copied">Selected export code copied</string>
-    <string name="yka_export_initializing">Loading export catalog…</string>
-    <string name="yka_export_processing">Generating and validating export codes…</string>
-    <string name="yka_export_saving">Saving export code…</string>
+    <string name="yka_export_choose_first">Choose valid import JSON first</string>
+    <string name="yka_export_copied">Selected import code copied</string>
+    <string name="yka_export_initializing">Loading import catalog…</string>
+    <string name="yka_export_processing">Generating and validating import codes…</string>
+    <string name="yka_export_saving">Saving import code…</string>
     <string name="yka_export_qr_generating">Generating QR code…</string>
     <string name="yka_export_qr_too_large">QR payload is %1$d bytes; the safe limit is %2$d bytes. Use save or share instead.</string>
     <string name="yka_export_generated_source">Generated from capture report</string>
@@ -45,23 +50,59 @@
     <string name="yka_compression_guide_raw_heading">Raw JSON and J1</string>
     <string name="yka_compression_guide_raw_body">raw JSON\nThe uncompressed UTF-8 import array. It is normalized to a single-line canonical JSON form.\n\nJ1\nJ1:&lt;UTF-8 bytes&gt;:&lt;8-digit uppercase CRC32&gt;:&lt;Base45&gt;\nThe Base45 payload is raw-DEFLATE level 9 over the JSON, without a zlib or gzip wrapper. J1 carries JSON, not a C1 wire.</string>
     <string name="yka_compression_guide_compact_heading">C1, T1 and T2</string>
-    <string name="yka_compression_guide_compact_body">C1 wire\n4-byte BCD catalog_id + 1-byte codec_id + 4-byte big-endian CRC32 + payload. codec_id 0/1/2/3 means: no draws/no backgrounds; backgrounds; draws; draws and backgrounds.\n\nT1\nStrict padded RFC 4648 Base64 of the C1 wire. It has no T1: prefix and permits no internal whitespace.\n\nT2\nBase4096-Han-v1 over C1 wire followed by 0x80. Its alphabet is U+4E00..U+5DFF, 12 bits per character, with no T2: prefix.</string>
+    <string name="yka_compression_guide_compact_body">C1 wire\n4-byte BCD catalog_id + 1-byte codec_id + 4-byte big-endian CRC32 + payload. codec_id 0/1/2/3 are the frozen legacy layouts; codec_id 4 is the lossless C1-D2-OE layout with content-conditioned enumeration. The decoder always follows the codec carried by the wire.\n\nT1\nStrict padded RFC 4648 Base64 of the C1 wire. It has no T1: prefix and permits no internal whitespace.\n\nT2\nBase4096-Han-v1 over C1 wire followed by 0x80. Its alphabet is U+4E00..U+5DFF, 12 bits per character, with no T2: prefix.</string>
     <string name="yka_compression_guide_validation_heading">Limits and verification</string>
     <string name="yka_compression_guide_validation_body">The current hard limits are 16 MiB each for raw JSON and C1 wire, detail width 120..1200, draw count 0..9007199254740991, and 2800 UTF-8 bytes for an Android QR payload.\n\nThe current catalog is 00000102: 203 ordinary pools, 126 backgrounds and default width 261. T1/T2 decoding requires the exact registered catalog ID and SHA-256; it never falls back to a nearby catalog. J1 and C1 validate length/structure, CRC32, canonical form and a full re-encoding round trip.</string>
     <string name="yka_compression_guide_boundary_heading">Security and data boundary</string>
-    <string name="yka_compression_guide_boundary_body">Compression is not encryption. CRC32 detects accidental corruption; it is not a signature and does not prevent malicious modification. The canonical JSON SHA-256 shown by the app is a phone/PC consistency fingerprint and is not embedded in an export code.\n\nJ1/T1/T2 do not repair a wrong background result: an incorrect 0 or 1 is carried losslessly. Export codes do not contain the account ID, capture source, warnings, report or original packets. Compare the displayed account and canonical JSON SHA-256 when checking phone/PC consistency.</string>
-    <string name="yka_target_invalid_message">Capture is restricted to one supported YSLZM package. %1$s</string>
+    <string name="yka_compression_guide_boundary_body">Compression is not encryption. CRC32 detects accidental corruption; it is not a signature and does not prevent malicious modification. The canonical JSON SHA-256 shown by the app is a phone/PC consistency fingerprint and is not embedded in an import code.\n\nJ1/T1/T2 do not repair a wrong background result: an incorrect 0 or 1 is carried losslessly. Import codes do not contain the account ID, capture source, warnings, report or original packets. Compare the displayed account and canonical JSON SHA-256 when checking phone/PC consistency.</string>
+    <string name="yka_target_invalid_message">The selected app is unavailable or does not match the automatic Life Makeover identity. Choose it explicitly in Target apps to use custom mode. %1$s</string>
     <string name="yka_vpn_disclosure_title">YKAPhone VPN and capture authorization</string>
-    <string name="yka_vpn_disclosure_body">YKAPhone uses Android\'s local VPN interface to capture only the selected Life Makeover app. It records network addresses, protocol data, and payloads into a local PCAPNG file so the import code can be generated. Data is not uploaded; files leave this device only when you explicitly save or share them. Other VPN apps cannot run at the same time.</string>
+    <string name="yka_vpn_disclosure_body">YKAPhone uses Android\'s local VPN interface to capture the Android UID of the explicitly selected app and analyzes matching protocol data locally to generate an import code. A shared UID may include traffic from every package on that UID, and YKAPhone warns when Android reports this condition. No PCAP file is created in No dump mode. Data is uploaded only when you explicitly select Upload to server and approve the separate one-time warning. Other VPN apps cannot run at the same time.</string>
     <string name="yka_vpn_disclosure_checkbox">I understand and authorize this local capture</string>
     <string name="yka_vpn_disclosure_accept">Authorize and start</string>
+    <string name="yka_upload_server">Upload to server</string>
+    <string name="yka_upload_server_info">Create a complete unredacted diagnostic bundle and upload it over the configured secure collector route</string>
+    <string name="yka_upload_disclosure_title">Upload complete diagnostic bundle</string>
+    <string name="yka_upload_disclosure_body">This one-time upload is unredacted and includes the selected Android UID\'s complete raw PCAPNG, endpoints and payloads, Android ID, Build.FINGERPRINT, device/system details, app installer and sourceDir, game version and full signing-certificate Base64, effective configuration, protocol frames or the analysis-failure state, canonical JSON/import code when available, runtime logs, errors, consent record, and checksums. YKAPhone does not read contacts, messages, or photos. When the selected app shares an Android UID, the PCAPNG may also contain traffic from every other package on that UID. Unfinished client upload sessions no longer expire by age, but remain subject to the app-private storage quota. Received server parts and completed diagnostic bundles do not automatically expire after 24 or 72 hours; maintainers may still manage data for capacity, compliance, or incident handling. Users cannot delete server data through the app, a case code, or an API. The server applies a per-device daily limit.</string>
+    <string name="yka_upload_disclosure_checkbox">I understand the privacy risk and authorize this unredacted upload for this session only</string>
+    <string name="yka_upload_disclosure_accept">Authorize upload and start</string>
+    <string name="yka_upload_notification_channel">YKAPhone diagnostic uploads</string>
+    <string name="yka_upload_notification_title">YKAPhone online diagnosis</string>
+    <string name="yka_upload_notification_running">Encrypting and uploading the complete diagnostic bundle</string>
+    <string name="yka_upload_active_info">Collecting the complete diagnostic bundle</string>
+    <string name="yka_upload_notification_deferred">Upload is queued. Open YKAPhone to retry securely.</string>
+    <string name="yka_upload_notification_complete">Upload complete. One-time case code: %1$s</string>
+    <string name="yka_upload_notification_failed">Upload failed: %1$s</string>
+    <string name="yka_upload_receipt_title">Diagnostic bundle uploaded</string>
+    <string name="yka_upload_receipt_status">Status: fully received by the server</string>
+    <string name="yka_upload_receipt_name">Case code / diagnostic name: %1$s</string>
+    <string name="yka_upload_receipt_size">Bundle size: %1$s</string>
+    <string name="yka_upload_receipt_time">Completed: %1$s</string>
+    <string name="yka_upload_receipt_remaining">Server uploads currently remaining: %1$d</string>
+    <string name="yka_upload_receipt_sha256">Bundle SHA-256: %1$s</string>
+    <string name="yka_upload_receipt_hint">Keep the YKA name above and provide it when asking the maintainer to investigate.</string>
+    <string name="yka_upload_copy_case_code">Copy YKA name</string>
+    <string name="yka_zero_bytes_failure">No traffic reached YKAPhone within 10 seconds. Capture stopped; open Error log for the exact startup stage.</string>
+    <string name="yka_always_on_vpn_failure">Always-on or lockdown VPN conflicts with this capture. Disable it and retry.</string>
+    <string name="yka_native_load_failure">The native capture engine could not load on this device. Open Error log and copy the report.</string>
+    <string name="yka_upload_invalid_collector_title">Invalid secure collector</string>
+    <string name="yka_upload_invalid_collector_message">Upload requires a fully qualified DNS hostname and a valid HTTPS port. IP literals and plaintext collectors are not accepted.</string>
     <string name="yka_auto_capture_success_title">Traffic captured successfully</string>
-    <string name="yka_auto_capture_success_message">Traffic was captured successfully. The raw JSON has been copied to the clipboard.</string>
+    <string name="yka_auto_capture_success_message">Traffic was captured successfully and the import code is ready. YKAPhone will copy it when opened.</string>
+    <string name="yka_auto_capture_success_copied_message">Traffic was captured successfully. The raw JSON was copied to the clipboard.</string>
+    <string name="yka_auto_capture_success_copy_retry_message">Traffic was captured successfully, but Android did not confirm the automatic clipboard write. Tap Copy import code to retry.</string>
     <string name="yka_auto_capture_failure_title">Raw JSON handoff failed</string>
-    <string name="yka_auto_capture_failure_message">Traffic was captured, but the export could not be saved or the raw JSON copied. Start capture again.</string>
+    <string name="yka_auto_capture_failure_message">Traffic was captured, but the import result could not be saved or verified. Start capture again.</string>
+    <string name="yka_auto_capture_identity_missing_message">The login identity frame was not captured, but it is not required to export wardrobe data. Keep capture running and re-enter the wardrobe; restart capture only if wardrobe data is still missing.</string>
+    <string name="yka_auto_capture_identity_conflict_message">Multiple account identities were captured, so export stopped to prevent using the wrong account. Fully close the game, confirm that only one account is active, and try again.</string>
     <string name="yka_auto_capture_warning_block">Compatibility notice:\n%1$s</string>
     <string name="yka_auto_capture_consistency">Account %1$s\nPhone/PC consistency SHA-256: %2$s</string>
-    <string name="yka_auto_capture_view_code">View export code</string>
+    <string name="yka_auto_capture_consistency_unbound">Capture account not bound\nPhone/PC consistency SHA-256: %1$s</string>
+    <string name="yka_auto_capture_view_code">View import code</string>
+    <string name="yka_auto_capture_copy_code">Copy import code</string>
+    <string name="yka_auto_capture_copy_success">Import code copied to the clipboard</string>
+    <string name="yka_auto_capture_copy_failure">Clipboard verification failed. Tap again or retry from the import-code page.</string>
+    <string name="yka_upload_receipt_copy_failure">Could not verify that the YKA name was copied. Tap Copy YKA name to retry.</string>
     <string name="yka_auto_capture_source">Automatic live capture</string>
     <string name="yka_analyze_title">Capture analysis</string>
     <string name="yka_analyze_source_label">PCAPNG source</string>
@@ -77,23 +118,27 @@
     <string name="yka_analyze_sha256">SHA-256: %1$s</string>
     <string name="yka_analyze_decode_errors">Decode errors: %1$d</string>
     <string name="yka_analyze_failure_evidence">Failure: %1$s: %2$s</string>
-    <string name="yka_analyze_export_gate">Export gate: %1$s</string>
+    <string name="yka_analyze_export_gate">Import gate: %1$s</string>
     <string name="yka_analyze_gate_allowed">allowed</string>
     <string name="yka_analyze_gate_blocked">blocked</string>
     <string name="yka_analyze_save">Save report</string>
     <string name="yka_analyze_share">Share report</string>
-    <string name="yka_analyze_generate_export">Generate export code</string>
+    <string name="yka_analyze_generate_export">Generate import code</string>
     <string name="yka_analyze_now">Analyze now</string>
     <string name="yka_analyze_choose_first">Choose and analyze a PCAPNG capture first</string>
-    <string name="yka_analyze_export_blocked">This report did not pass the export gate</string>
+    <string name="yka_analyze_export_blocked">This report did not pass the import gate</string>
     <string name="yka_analyze_saving">Saving report…</string>
     <string name="yka_analyze_sharing">Preparing report…</string>
-    <string name="yka_analyze_generating_export">Generating and validating export data…</string>
+    <string name="yka_analyze_generating_export">Generating and validating import data…</string>
     <string name="yka_analyze_save_failed">Save failed: %1$s: %2$s</string>
     <string name="yka_analyze_share_failed">Share failed: %1$s: %2$s</string>
-    <string name="yka_analyze_export_failed">Export generation failed: %1$s: %2$s</string>
+    <string name="yka_analyze_export_failed">Import-code generation failed: %1$s: %2$s</string>
     <string name="default_collector_ip" translatable="false">127.0.0.1</string>
     <string name="default_collector_port" translatable="false">1234</string>
+    <string name="yka_remote_collector_route">YKAPhone online collector</string>
+    <string name="yka_remote_collector_route_manual">Custom receiver</string>
+    <string name="yka_remote_collector_route_primary">Primary route</string>
+    <string name="yka_remote_collector_route_backup">Backup route</string>
     <string name="ip_and_port" translatable="false">%1$s:%2$d</string>
     <string name="ipv6_and_port" translatable="false">[%1$s]:%2$d</string>
     <string name="app_and_proto" translatable="false">%1$s (%2$s)</string>
@@ -489,7 +534,7 @@
     <string name="app_intro_privacy_msg">The app does not employ any tracking, analytics or phoning-home anti-features\n\nHow can you be sure? Check out its <a href='%1$s'>privacy policy</a> and its <a href='%2$s'>source code</a></string>
     <string name="country_and_asn">Country and ASN</string>
     <string name="app_intro_geolocation_msg">PCAPdroid can query a local database to determine the country of a remote server\n\nYou must first download the geolocation database from the app settings</string>
-    <string name="vpn_setup_msg">YKAPhone uses Android\'s local VPN interface to capture only the selected Life Makeover app without root.\n\nTo start capture, accept the VPN request on the next screen.\n\n<b>NOTE:</b> disable any configured Always-on VPN in Android settings before continuing.</string>
+    <string name="vpn_setup_msg">YKAPhone uses Android\'s local VPN interface without root and limits capture to the selected app\'s Android UID. If that UID is shared, traffic from its other packages may also be included.\n\nTo start capture, accept the VPN request on the next screen.\n\n<b>NOTE:</b> disable any configured Always-on VPN in Android settings before continuing.</string>
     <string name="app_intro_traffic_inspection">Inspecting HTTP requests, responses and raw data is easy, thanks to the built-in decoders\n\nGot an encrypted connection? You can enable the <a href='%1$s'>TLS decryption</a> to get the decrypted data</string>
     <string name="app_intro_firewall_msg">With the integrated <a href='%1$s'>Firewall</a> you can easily block Internet access to individual apps, domains and countries\n\nCombine this with the built-in traffic visibility to get the ultimate tool to protect your privacy</string>
     <string name="app_intro_malware_detection">Enhance the security of your device with the <a href='%1$s'>malware detection</a> feature\n\nBy using up-to-date blacklists, it can detect, block and alert malicious connections in real-time</string>
@@ -634,6 +679,7 @@
     <string name="decrypt_quic_notice">Decrypting QUIC is currently not supported. As a workaround, stop the capture and select the option to block QUIC in the PCAPdroid settings</string>
     <string name="target_apps">Target apps</string>
     <string name="target_apps_help">Select the applications to capture</string>
+    <string name="yka_custom_target_help">Choose any installed game/channel package explicitly. Capture follows its Android UID; no export is produced unless the traffic matches the Life Makeover protocol.</string>
     <string name="headers">Headers</string>
     <string name="body">Body</string>
     <string name="both">Both</string>
@@ -687,4 +733,11 @@
     <string name="yka_sound_toggle_description">Toggle YKA capture sound effects</string>
     <string name="yka_sound_icon_description">Sound effects</string>
     <string name="yka_capture_complete_channel">YKA capture complete</string>
+    <string name="yka_diagnostics_title">YKA error log</string>
+    <string name="yka_diagnostics_description">Structured diagnostics from the latest five sessions, including device and Android build details, target app identity, capture/configuration state, upload state, errors, and app logs.</string>
+    <string name="yka_diagnostics_refresh">Refresh</string>
+    <string name="yka_diagnostics_copy">Copy</string>
+    <string name="yka_diagnostics_share">Share</string>
+    <string name="yka_diagnostics_clear">Clear</string>
+    <string name="yka_diagnostics_copied">Diagnostics copied</string>
 </resources>

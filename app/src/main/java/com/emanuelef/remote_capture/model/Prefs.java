@@ -61,6 +61,13 @@ public class Prefs {
 
     public static final String PREF_COLLECTOR_IP_KEY = "collector_ip_address";
     public static final String PREF_COLLECTOR_PORT_KEY = "collector_port";
+    public static final String PREF_YKA_REMOTE_COLLECTOR_ROUTE = "yka_remote_collector_route";
+    public static final String YKA_REMOTE_COLLECTOR_ROUTE_MANUAL = "manual";
+    public static final String YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY = "primary";
+    public static final String YKA_REMOTE_COLLECTOR_ROUTE_BACKUP = "backup";
+    public static final String YKA_REMOTE_COLLECTOR_PRIMARY_HOST = "m5.ctymc.cn";
+    public static final String YKA_REMOTE_COLLECTOR_BACKUP_HOST = "by.ctymc.cn";
+    public static final int YKA_REMOTE_COLLECTOR_PORT = 23406;
     public static final String PREF_SOCKS5_PROXY_IP_KEY = "socks5_proxy_ip_address";
     public static final String PREF_SOCKS5_PROXY_HOST_KEY = "socks5_proxy_host";
     public static final String PREF_SOCKS5_PROXY_PORT_KEY = "socks5_proxy_port";
@@ -69,6 +76,12 @@ public class Prefs {
     public static final String PREF_FIREWALL = "firewall";
     public static final String PREF_TLS_DECRYPTION_KEY = "tls_decryption";
     public static final String PREF_APP_FILTER = "app_filter";
+    /** YKA target source: automatic strict identity or an explicit user choice. */
+    public static final String PREF_YKA_TARGET_SOURCE = "yka_target_source";
+    public static final String PREF_YKA_CUSTOM_TARGET_CONFIRMED =
+            "yka_custom_target_confirmed";
+    public static final String YKA_TARGET_SOURCE_AUTO = "auto";
+    public static final String YKA_TARGET_SOURCE_CUSTOM = "custom";
     public static final String PREF_HTTP_SERVER_PORT = "http_server_port";
     public static final String PREF_PCAP_DUMP_MODE = "pcap_dump_mode_v2";
     public static final String PREF_IP_MODE = "ip_mode";
@@ -113,6 +126,7 @@ public class Prefs {
     public static final String PREF_API_KEY = "api_key";
     public static final String PREF_FILENAME_PREFIX = "filename_prefix";
     public static final String PREF_YKA_SOUND_ENABLED = "yka_sound_enabled";
+    public static final String PREF_YKA_COMPATIBILITY_MODE = "yka_compatibility_mode";
 
     public enum DumpMode {
         NONE,
@@ -195,8 +209,117 @@ public class Prefs {
     }
 
     /* Prefs with defaults */
-    public static String getCollectorIp(SharedPreferences p) { return(p.getString(PREF_COLLECTOR_IP_KEY, "127.0.0.1")); }
-    public static int getCollectorPort(SharedPreferences p)  { return(Integer.parseInt(p.getString(PREF_COLLECTOR_PORT_KEY, "1234"))); }
+    public static String getCollectorIp(SharedPreferences p) {
+        return stringPreference(p, PREF_COLLECTOR_IP_KEY, "127.0.0.1");
+    }
+    public static int getCollectorPort(SharedPreferences p) {
+        int port = parsePortOrZero(stringPreference(
+                p, PREF_COLLECTOR_PORT_KEY, "1234"));
+        return port == 0 ? 1234 : port;
+    }
+    public static String getYkaRemoteCollectorHost(String route) {
+        if(route == null)
+            return null;
+        switch(route) {
+            case YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY: return YKA_REMOTE_COLLECTOR_PRIMARY_HOST;
+            case YKA_REMOTE_COLLECTOR_ROUTE_BACKUP:  return YKA_REMOTE_COLLECTOR_BACKUP_HOST;
+            default:                                 return null;
+        }
+    }
+    public static int getYkaRemoteCollectorPort(String route) {
+        return(getYkaRemoteCollectorHost(route) != null ? YKA_REMOTE_COLLECTOR_PORT : 0);
+    }
+
+    public static YkaRemoteCollectorSettings resolveYkaRemoteCollector(SharedPreferences p) {
+        String route = stringPreference(p, PREF_YKA_REMOTE_COLLECTOR_ROUTE, "");
+        String rawHost = stringPreference(p, PREF_COLLECTOR_IP_KEY, "").trim();
+        String rawPort = stringPreference(p, PREF_COLLECTOR_PORT_KEY, "").trim();
+        int port = parsePortOrZero(rawPort);
+        boolean explicitManual = YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route);
+
+        String builtInHost = getYkaRemoteCollectorHost(route);
+        if(builtInHost != null)
+            return new YkaRemoteCollectorSettings(route, builtInHost,
+                    YKA_REMOTE_COLLECTOR_PORT);
+
+        boolean legacyTypesValid = stringPreferenceTypeOrMissing(
+                p, PREF_COLLECTOR_IP_KEY)
+                && stringPreferenceTypeOrMissing(p, PREF_COLLECTOR_PORT_KEY);
+        boolean legacyDefault = legacyTypesValid
+                && (rawHost.isEmpty() || "127.0.0.1".equals(rawHost))
+                && (rawPort.isEmpty() || "1234".equals(rawPort));
+        if(legacyDefault)
+            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
+                    YKA_REMOTE_COLLECTOR_PRIMARY_HOST, YKA_REMOTE_COLLECTOR_PORT);
+
+        if(!explicitManual
+                && YKA_REMOTE_COLLECTOR_PRIMARY_HOST.equalsIgnoreCase(rawHost)
+                && port == YKA_REMOTE_COLLECTOR_PORT)
+            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
+                    YKA_REMOTE_COLLECTOR_PRIMARY_HOST, YKA_REMOTE_COLLECTOR_PORT);
+        if(!explicitManual
+                && YKA_REMOTE_COLLECTOR_BACKUP_HOST.equalsIgnoreCase(rawHost)
+                && port == YKA_REMOTE_COLLECTOR_PORT)
+            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_BACKUP,
+                    YKA_REMOTE_COLLECTOR_BACKUP_HOST, YKA_REMOTE_COLLECTOR_PORT);
+        // A missing or unknown YKA route comes from builds that only stored the generic
+        // PCAPdroid collector. Do not reinterpret that stale endpoint as an explicitly
+        // approved diagnostic server; use the current built-in route instead. A custom
+        // endpoint is preserved only after the user explicitly selects the manual route.
+        if(!explicitManual)
+            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
+                    YKA_REMOTE_COLLECTOR_PRIMARY_HOST, YKA_REMOTE_COLLECTOR_PORT);
+        return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_MANUAL,
+                rawHost, port);
+    }
+
+    public static YkaRemoteCollectorSettings migrateYkaRemoteCollector(
+            SharedPreferences p) {
+        YkaRemoteCollectorSettings settings = resolveYkaRemoteCollector(p);
+        // The PCAPdroid UDP/TCP exporter owns collector_ip_address/collector_port.
+        // YKA migration only normalizes its route so generic captures keep their endpoint.
+        p.edit()
+                .putString(PREF_YKA_REMOTE_COLLECTOR_ROUTE, settings.route)
+                .commit();
+        return settings;
+    }
+
+    private static String stringPreference(SharedPreferences p, String key,
+                                           String fallback) {
+        try {
+            String value = p.getString(key, fallback);
+            return value == null ? fallback : value;
+        } catch(ClassCastException invalidStoredType) {
+            return fallback;
+        }
+    }
+
+    private static boolean stringPreferenceTypeOrMissing(
+            SharedPreferences p, String key) {
+        Object value = p.getAll().get(key);
+        return value == null || value instanceof String;
+    }
+
+    private static int parsePortOrZero(String value) {
+        try {
+            int port = Integer.parseInt(value);
+            return port >= 1 && port <= 65535 ? port : 0;
+        } catch(NumberFormatException invalidPort) {
+            return 0;
+        }
+    }
+
+    public static final class YkaRemoteCollectorSettings {
+        public final String route;
+        public final String hostname;
+        public final int port;
+
+        private YkaRemoteCollectorSettings(String route, String hostname, int port) {
+            this.route = route;
+            this.hostname = hostname;
+            this.port = port;
+        }
+    }
     public static DumpMode getDumpMode(SharedPreferences p)  { return(getDumpMode(p.getString(PREF_PCAP_DUMP_MODE, DEFAULT_DUMP_MODE))); }
     public static int getHttpServerPort(SharedPreferences p) { return(Integer.parseInt(p.getString(Prefs.PREF_HTTP_SERVER_PORT, "8080"))); }
     public static boolean getTlsDecryptionEnabled(SharedPreferences p) { return(p.getBoolean(PREF_TLS_DECRYPTION_KEY, false)); }
@@ -207,6 +330,12 @@ public class Prefs {
     public static String getSocks5Username(SharedPreferences p)     { return(p.getString(PREF_SOCKS5_USERNAME_KEY, "")); }
     public static String getSocks5Password(SharedPreferences p)     { return(p.getString(PREF_SOCKS5_PASSWORD_KEY, "")); }
     public static Set<String> getAppFilter(SharedPreferences p)     { return(getStringSet(p, PREF_APP_FILTER)); }
+    public static String getYkaTargetSource(SharedPreferences p) {
+        return p.getString(PREF_YKA_TARGET_SOURCE, YKA_TARGET_SOURCE_AUTO);
+    }
+    public static String getYkaCustomTargetConfirmed(SharedPreferences p) {
+        return p.getString(PREF_YKA_CUSTOM_TARGET_CONFIRMED, "");
+    }
     public static IpMode getIPMode(SharedPreferences p)          { return(getIPMode(p.getString(PREF_IP_MODE, IP_MODE_DEFAULT))); }
     public static BlockQuicMode getBlockQuicMode(SharedPreferences p) { return(getBlockQuicMode(p.getString(PREF_BLOCK_QUIC, BLOCK_QUIC_MODE_DEFAULT))); }
     public static String getAppLocale(SharedPreferences p) {
@@ -242,6 +371,9 @@ public class Prefs {
     public static String getApiKey(SharedPreferences p)         { return(p.getString(PREF_API_KEY, "")); }
     public static String getFilenamePrefix(SharedPreferences p)     { return(p.getString(PREF_FILENAME_PREFIX, "PCAPdroid_")); }
     public static boolean isYkaSoundEnabled(SharedPreferences p) { return p.getBoolean(PREF_YKA_SOUND_ENABLED, true); }
+    public static boolean isYkaCompatibilityMode(SharedPreferences p) {
+        return p.getBoolean(PREF_YKA_COMPATIBILITY_MODE, true);
+    }
 
     // Gets a StringSet from the prefs
     // The preference should either be a StringSet or a String

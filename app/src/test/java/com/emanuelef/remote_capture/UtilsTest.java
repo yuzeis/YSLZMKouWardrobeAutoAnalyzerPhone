@@ -19,9 +19,21 @@
 
 package com.emanuelef.remote_capture;
 
+import android.Manifest;
+import android.app.Application;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.Context;
+
+import androidx.core.app.NotificationCompat;
+import androidx.test.core.app.ApplicationProvider;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Shadows;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
 
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
@@ -29,6 +41,63 @@ import static org.junit.Assert.assertEquals;
 
 @RunWith(RobolectricTestRunner.class)
 public class UtilsTest {
+    @Test
+    @Config(sdk = 33)
+    public void deniedNotificationPermissionIsFailClosed() {
+        Application application = ApplicationProvider.getApplicationContext();
+        Shadows.shadowOf(application).denyPermissions(
+                Manifest.permission.POST_NOTIFICATIONS);
+        Notification notification = new NotificationCompat.Builder(application, "test")
+                .setSmallIcon(R.drawable.ic_logo)
+                .setContentTitle("test")
+                .build();
+
+        assertFalse(Utils.postNotification(application, 42, notification));
+    }
+
+    @Test
+    @Config(sdk = 33)
+    public void grantedNotificationPermissionPosts() {
+        Application application = ApplicationProvider.getApplicationContext();
+        Shadows.shadowOf(application).grantPermissions(
+                Manifest.permission.POST_NOTIFICATIONS);
+        NotificationManager manager = (NotificationManager)application.getSystemService(
+                Context.NOTIFICATION_SERVICE);
+        manager.createNotificationChannel(new NotificationChannel("test", "test",
+                NotificationManager.IMPORTANCE_LOW));
+        Notification notification = new NotificationCompat.Builder(application, "test")
+                .setSmallIcon(R.drawable.ic_logo)
+                .setContentTitle("test")
+                .build();
+
+        assertTrue(Utils.postNotification(application, 43, notification));
+    }
+
+    @Test
+    @Config(sdk = 33)
+    public void disabledNotificationsAreFailClosed() {
+        Application application = ApplicationProvider.getApplicationContext();
+        Shadows.shadowOf(application).grantPermissions(
+                Manifest.permission.POST_NOTIFICATIONS);
+        NotificationManager manager = (NotificationManager)application.getSystemService(
+                Context.NOTIFICATION_SERVICE);
+        Shadows.shadowOf(manager).setNotificationsEnabled(false);
+        Notification notification = new NotificationCompat.Builder(application, "test")
+                .setSmallIcon(R.drawable.ic_logo)
+                .setContentTitle("test")
+                .build();
+
+        assertFalse(Utils.postNotification(application, 44, notification));
+    }
+
+    @Test
+    public void notificationStatusQueryRuntimeFailureIsFailClosed() {
+        assertTrue(Utils.areNotificationsEnabledSafe(() -> true));
+        assertFalse(Utils.areNotificationsEnabledSafe(() -> {
+            throw new IllegalStateException("simulated OEM notification failure");
+        }));
+    }
+
     @Test
     public void subnetContainsIpv4() {
         assertTrue(Utils.subnetContains("192.168.1.1", 24, "192.168.1.0"));
@@ -102,12 +171,20 @@ public class UtilsTest {
         assertTrue(Utils.validatePort("80"));
         assertTrue(Utils.validatePort("443"));
         assertTrue(Utils.validatePort("65534"));
+        assertTrue(Utils.validatePort("65535"));
 
         assertFalse(Utils.validatePort("0"));
-        assertFalse(Utils.validatePort("65535"));
+        assertFalse(Utils.validatePort("65536"));
         assertFalse(Utils.validatePort("-1"));
         assertFalse(Utils.validatePort("abc"));
         assertFalse(Utils.validatePort(""));
+    }
+
+    @Test
+    public void testValidateCollectorHost() {
+        assertTrue(Utils.validateHost("m5.ctymc.cn"));
+        assertTrue(Utils.validateHost("by.ctymc.cn"));
+        assertFalse(Utils.validateHost("bad host"));
     }
 
     @Test

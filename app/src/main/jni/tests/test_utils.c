@@ -108,11 +108,10 @@ pcapdroid_t* pd_init_test(const char *ifname) {
 /* ******************************************************* */
 
 void pd_free_test(pcapdroid_t *pd) {
-  free(pd);
-
   if(out_fp)
     fclose(out_fp);
   free_payload_chunks(pd);
+  free(pd);
 }
 
 /* ******************************************************* */
@@ -161,10 +160,11 @@ static void dump_to_file_cb(struct pcapdroid *pd, const int8_t *buf, int len) {
     }
 
     // write the PCAP header
-    pcap_hdr_t *hdr;
-    assert(pcap_get_preamble(pd->pcap_dump.dumper, (char **)&hdr) == sizeof(*hdr));
-    assert(fwrite(hdr, sizeof(*hdr), 1, out_fp) == 1);
-    pd_free(hdr);
+    char *preamble;
+    int preamble_len = pcap_get_preamble(pd->pcap_dump.dumper, &preamble);
+    assert(preamble_len > 0);
+    assert(fwrite(preamble, preamble_len, 1, out_fp) == 1);
+    pd_free(preamble);
   }
 
   assert(fwrite(buf, len, 1, out_fp) == 1);
@@ -185,6 +185,17 @@ void pd_done_dump() {
   assert(out_fp != NULL);
 
   fseek(out_fp, 0, SEEK_SET);
+}
+
+long pd_dump_file_size() {
+  assert(out_fp != NULL);
+  long current = ftell(out_fp);
+  assert(current >= 0);
+  assert(fseek(out_fp, 0, SEEK_END) == 0);
+  long size = ftell(out_fp);
+  assert(size >= 0);
+  assert(fseek(out_fp, current, SEEK_SET) == 0);
+  return size;
 }
 
 /* ******************************************************* */

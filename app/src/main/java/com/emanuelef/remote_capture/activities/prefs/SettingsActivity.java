@@ -64,6 +64,7 @@ import com.emanuelef.remote_capture.fragments.prefs.GeoipSettings;
 import com.emanuelef.remote_capture.fragments.prefs.Socks5Settings;
 import com.emanuelef.remote_capture.interfaces.FragmentViewCreatedListener;
 import com.emanuelef.remote_capture.model.Prefs;
+import com.emanuelef.remote_capture.yka.upload.YkaCollectorEndpoint;
 import com.emanuelef.remote_capture.R;
 
 import java.net.NetworkInterface;
@@ -258,14 +259,58 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
 
         @SuppressWarnings("deprecation")
         private void setupExporterPrefs() {
+            DropDownPreference mYkaRemoteCollectorRoute = requirePreference(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE);
             /* Collector IP validation */
             EditTextPreference mRemoteCollectorIp = requirePreference(Prefs.PREF_COLLECTOR_IP_KEY);
-            mRemoteCollectorIp.setOnPreferenceChangeListener((preference, newValue) -> Utils.validateIpAddress(newValue.toString()));
+            mRemoteCollectorIp.setOnPreferenceChangeListener((preference, newValue) -> {
+                boolean valid = YkaCollectorEndpoint.isValidHostname(newValue.toString());
+                if(!valid)
+                    return false;
+                return PreferenceManager.getDefaultSharedPreferences(requireContext()).edit()
+                        .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
+                                Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
+                        .putString(Prefs.PREF_COLLECTOR_IP_KEY,
+                                newValue.toString().trim())
+                        .commit();
+            });
 
             /* Collector port validation */
             EditTextPreference mRemoteCollectorPort = requirePreference(Prefs.PREF_COLLECTOR_PORT_KEY);
             mRemoteCollectorPort.setOnBindEditTextListener(editText -> editText.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED));
-            mRemoteCollectorPort.setOnPreferenceChangeListener((preference, newValue) -> Utils.validatePort(newValue.toString()));
+            mRemoteCollectorPort.setOnPreferenceChangeListener((preference, newValue) -> {
+                boolean valid = Utils.validatePort(newValue.toString());
+                if(!valid)
+                    return false;
+                return PreferenceManager.getDefaultSharedPreferences(requireContext()).edit()
+                        .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
+                                Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
+                        .putString(Prefs.PREF_COLLECTOR_PORT_KEY,
+                                newValue.toString().trim())
+                        .commit();
+            });
+
+            String currentRoute = Prefs.resolveYkaRemoteCollector(
+                    PreferenceManager.getDefaultSharedPreferences(requireContext())).route;
+            boolean manual = Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(currentRoute);
+            mRemoteCollectorIp.setVisible(manual);
+            mRemoteCollectorPort.setVisible(manual);
+            mYkaRemoteCollectorRoute.setOnPreferenceChangeListener((preference, newValue) -> {
+                String route = newValue.toString();
+                if(Prefs.getYkaRemoteCollectorHost(route) == null
+                        && !Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route))
+                    return false;
+                boolean saved = PreferenceManager.getDefaultSharedPreferences(requireContext())
+                        .edit()
+                        .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, route)
+                        .commit();
+                if(saved) {
+                    boolean showManualEndpoint =
+                            Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route);
+                    mRemoteCollectorIp.setVisible(showManualEndpoint);
+                    mRemoteCollectorPort.setVisible(showManualEndpoint);
+                }
+                return saved;
+            });
         }
 
         private void setupHttpServerPrefs() {

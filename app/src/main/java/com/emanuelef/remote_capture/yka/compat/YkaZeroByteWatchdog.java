@@ -1,0 +1,35 @@
+package com.emanuelef.remote_capture.yka.compat;
+
+/** Bounded watchdog that distinguishes zero traffic from traffic that has no YKA frames. */
+public final class YkaZeroByteWatchdog {
+    public enum State { IDLE, WAITING_FOR_PACKET, CAPTURING, NO_FIRST_PACKET, NO_YKA_FRAME, SUCCESS }
+
+    private final long timeoutMs;
+    private long startedAtMs = -1L;
+    private boolean packetSeen;
+    private boolean ykaFrameSeen;
+    private State state = State.IDLE;
+
+    public YkaZeroByteWatchdog(long timeoutMs) {
+        if (timeoutMs <= 0L) throw new IllegalArgumentException("timeoutMs must be positive");
+        this.timeoutMs = timeoutMs;
+    }
+
+    public synchronized void start(long nowMs) { startedAtMs = nowMs; packetSeen = false; ykaFrameSeen = false; state = State.WAITING_FOR_PACKET; }
+    public synchronized void onPacket() { if (startedAtMs >= 0L && !isTerminal(state)) { packetSeen = true; state = State.CAPTURING; } }
+    public synchronized void onYkaFrame() { if (startedAtMs >= 0L && !isTerminal(state)) { packetSeen = true; ykaFrameSeen = true; state = State.SUCCESS; } }
+
+    public synchronized State poll(long nowMs) {
+        if (state == State.IDLE || state == State.SUCCESS) return state;
+        if (nowMs - startedAtMs < timeoutMs) return state;
+        state = packetSeen ? (ykaFrameSeen ? State.SUCCESS : State.NO_YKA_FRAME) : State.NO_FIRST_PACKET;
+        return state;
+    }
+
+    public synchronized State state() { return state; }
+
+    private static boolean isTerminal(State value) {
+        return value == State.NO_FIRST_PACKET || value == State.NO_YKA_FRAME
+                || value == State.SUCCESS;
+    }
+}

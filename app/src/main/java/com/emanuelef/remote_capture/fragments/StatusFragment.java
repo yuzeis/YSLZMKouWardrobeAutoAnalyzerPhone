@@ -97,8 +97,33 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
     @Override
     public void onDetach() {
         super.onDetach();
-        mActivity.setAppStateListener(null);
+        if(mActivity != null)
+            mActivity.setAppStateListener(null);
         mActivity = null;
+    }
+
+    @Override
+    public void onDestroyView() {
+        if(mActivity != null)
+            mActivity.setAppStateListener(null);
+        mMenu = null;
+        mStartBtn = null;
+        mYkaSoundSwitch = null;
+        mStopBtn = null;
+        mOpenPcap = null;
+        mDecryptPcap = null;
+        mFilterIcon = null;
+        mMenuSettings = null;
+        mInterfaceInfo = null;
+        mCollectorInfoLayout = null;
+        mCollectorInfoText = null;
+        mCollectorInfoIcon = null;
+        mCaptureStatus = null;
+        mQuickSettings = null;
+        mFilterDescription = null;
+        mAppFilterSwitch = null;
+        mFilterRootDecryptionWarning = null;
+        super.onDestroyView();
     }
 
     @Override
@@ -305,8 +330,7 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
                     CaptureService.getCollectorAddress(), CaptureService.getCollectorPort());
             break;
         case TCP_EXPORTER:
-            info = String.format(getResources().getString(R.string.tcp_collector_info),
-                    CaptureService.getCollectorAddress(), CaptureService.getCollectorPort());
+            info = getString(R.string.yka_upload_active_info);
             break;
         }
 
@@ -329,7 +353,7 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
     @Override
     public void appStateChanged(AppState state) {
         Context context = getContext();
-        if(context == null)
+        if(context == null || mCaptureStatus == null)
             return;
 
         if(mMenu != null) {
@@ -415,6 +439,7 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
 
     private void openAppFilterSelector() {
         Intent intent = new Intent(requireContext(), AppFilterActivity.class);
+        intent.putExtra(AppFilterActivity.EXTRA_YKA_SINGLE_TARGET, true);
         startActivity(intent);
     }
 }

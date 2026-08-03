@@ -2,24 +2,29 @@
 <resources>
     <string-array name="pcap_dump_modes">
         <item>none</item>
-        <item>http_server</item>
         <item>pcap_file</item>
-        <item>udp_exporter</item>
         <item>tcp_exporter</item>
     </string-array>
     <string-array name="pcap_dump_modes_labels">
         <item>@string/no_dump</item>
-        <item>@string/http_server</item>
         <item>@string/pcap_file</item>
-        <item>@string/udp_exporter</item>
-        <item>@string/tcp_exporter</item>
+        <item>@string/yka_upload_server</item>
     </string-array>
     <string-array name="pcap_dump_modes_descriptions">
         <item>@string/no_dump_info</item>
-        <item>@string/http_server_info</item>
         <item>@string/pcap_file_info</item>
-        <item>@string/udp_exporter_info</item>
-        <item>@string/tcp_exporter_info</item>
+        <item>@string/yka_upload_server_info</item>
+    </string-array>
+
+    <string-array name="yka_remote_collector_routes">
+        <item>manual</item>
+        <item>primary</item>
+        <item>backup</item>
+    </string-array>
+    <string-array name="yka_remote_collector_route_labels">
+        <item>@string/yka_remote_collector_route_manual</item>
+        <item>@string/yka_remote_collector_route_primary</item>
+        <item>@string/yka_remote_collector_route_backup</item>
     </string-array>
 
     <string-array name="ip_mode">

@@ -1,0 +1,23 @@
+[req]
+distinguished_name = dn
+prompt = no
+req_extensions = req_ext
+
+[dn]
+CN = m5.ctymc.cn
+O = YKAPhone Collector
+
+[server_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+subjectAltName = @alt_names
+
+[req_ext]
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = m5.ctymc.cn
+DNS.2 = by.ctymc.cn

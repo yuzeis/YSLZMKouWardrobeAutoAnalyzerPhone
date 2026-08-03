@@ -23,7 +23,9 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -35,13 +37,102 @@ import com.emanuelef.remote_capture.yka.protocol.YkaProtocol.MppcResult;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol.ProtobufField;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol.ProtobufParseResult;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol.TcpReassembly;
+import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
 
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CancellationException;
 
 public class YkaProtocolTest {
+    @Test
+    public void protobufParseCacheSharesExactContentAndStaysBounded() throws Exception {
+        YkaProtocol.ProtobufParseCache cache = new YkaProtocol.ProtobufParseCache(2, 4, 4096);
+        byte[] first = new byte[]{8, 1};
+        byte[] same = new byte[]{8, 1};
+        byte[] different = new byte[]{8, 2};
+        assertSame(cache.parse(first), cache.parse(same));
+        assertNotSame(cache.parse(first), cache.parse(different));
+        cache.parse(new byte[]{8, 3});
+        assertTrue(cache.size() <= 2);
+        assertTrue(cache.inputBytes() <= 4);
+
+        final CountDownLatch ready = new CountDownLatch(2);
+        final CountDownLatch go = new CountDownLatch(1);
+        final ProtobufParseResult[] results = new ProtobufParseResult[2];
+        Runnable task = () -> {
+            int slot = Thread.currentThread().getName().equals("cache-left") ? 0 : 1;
+            ready.countDown();
+            try { go.await(); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); return;
+            }
+            results[slot] = cache.parse(first);
+        };
+        Thread left = new Thread(task, "cache-left"); Thread right = new Thread(task, "cache-right");
+        left.start(); right.start(); ready.await(); go.countDown();
+        left.join(); right.join();
+        assertSame(results[0], results[1]);
+        assertSame(results[0], cache.parse(first));
+        assertTrue(cache.hitCount() >= 1);
+        assertTrue(cache.missCount() >= 1);
+        assertTrue(cache.parsedVarintCount() >= cache.missCount());
+        assertTrue(cache.retainedBytes() <= cache.maxRetainedBytes());
+    }
+
+    @Test
+    public void protobufParseCacheSkipsSingleEntryOverRetainedBudget() {
+        byte[] payload = new byte[512];
+        byte[] encoded = new byte[3 + payload.length];
+        encoded[0] = 0x0A;
+        encoded[1] = (byte) 0x80;
+        encoded[2] = 0x04;
+        System.arraycopy(payload, 0, encoded, 3, payload.length);
+
+        YkaProtocol.ProtobufParseCache cache =
+                new YkaProtocol.ProtobufParseCache(4, 4096, 256);
+        ProtobufParseResult first = cache.parse(encoded);
+        ProtobufParseResult second = cache.parse(encoded);
+
+        assertTrue(first.isComplete());
+        assertNotSame(first, second);
+        assertEquals(0, cache.size());
+        assertEquals(0, cache.retainedBytes());
+        assertEquals(2, cache.missCount());
+    }
+
+    @Test
+    public void protobufParseCacheEvictsByRetainedBudget() {
+        YkaProtocol.ProtobufParseCache probe =
+                new YkaProtocol.ProtobufParseCache(8, 4096, 4096);
+        byte[] first = protobufBytesField(64, (byte) 1);
+        probe.parse(first);
+        long oneEntry = probe.retainedBytes();
+        assertTrue(oneEntry > 0);
+
+        YkaProtocol.ProtobufParseCache cache =
+                new YkaProtocol.ProtobufParseCache(8, 4096, oneEntry + oneEntry / 2);
+        cache.parse(first);
+        cache.parse(protobufBytesField(64, (byte) 2));
+        cache.parse(protobufBytesField(64, (byte) 3));
+
+        assertTrue(cache.size() < 3);
+        assertTrue(cache.retainedBytes() <= cache.maxRetainedBytes());
+        assertTrue(cache.retainedBytes() >= oneEntry);
+    }
+
+    private static byte[] protobufBytesField(int length, byte fill) {
+        byte[] encoded = new byte[length + 2];
+        encoded[0] = 0x0A;
+        encoded[1] = (byte) length;
+        for (int index = 2; index < encoded.length; index++) encoded[index] = fill;
+        return encoded;
+    }
     @Test
     public void bitReaderIsMsbFirstBoundedAndNonConsumingOnPeek() {
         BitReader reader = new BitReader(hex("a05f"));
@@ -236,6 +327,17 @@ public class YkaProtocolTest {
     }
 
     @Test
+    public void profileDoesNotTurnArbitraryCompactFrameIntoPlaintextHandshake() {
+        DecodedServerStream result = YkaProtocol.decodeServerStream(
+                stream(hex("2200"), 0, 0), YkaCompatibilityProfile.builtIn());
+
+        assertEquals("unresolved", result.getTransportMode());
+        assertTrue(result.getFrames().isEmpty());
+        assertEquals("unable to establish a plaintext or MPPC boundary",
+                result.getDecodeError());
+    }
+
+    @Test
     public void serverAndClientSurfaceUnresolvedPartialAndTcpIntegrityStates() {
         DecodedServerStream unresolved = YkaProtocol.decodeServerStream(
                 stream(hex("ff"), 0, 0));
@@ -262,7 +364,7 @@ public class YkaProtocolTest {
     }
 
     @Test
-    public void serverFallbackAndCompressedPartialStatesMatchDesktopOracle() {
+    public void serverFallbackAndCompressedPartialStatesMatchDesktopOracle() throws Exception {
         DecodedServerStream compressedOnly = YkaProtocol.decodeServerStream(
                 stream(hex("22017af000"), 0, 0));
         assertEquals("plaintext+mppc", compressedOnly.getTransportMode());
@@ -277,6 +379,42 @@ public class YkaProtocolTest {
         assertNotNull(compressedPartial.getPartialFrame());
         assertFrame(compressedPartial.getPartialFrame(), 3, 35, 3, "61", "mppc");
         assertEquals("MPPC output ends in an incomplete compact frame", compressedPartial.getDecodeError());
+        assertFalse(compressedPartial.hasRecoverableTrailingTruncation());
+
+        DecodedServerStream truncatedAfterCompleteBlock = YkaProtocol.decodeServerStream(
+                stream(hex("22017af00080"), 0, 0));
+        assertEquals("plaintext+mppc", truncatedAfterCompleteBlock.getTransportMode());
+        assertEquals(1, truncatedAfterCompleteBlock.getFrames().size());
+        assertTrue(truncatedAfterCompleteBlock.hasRecoverableTrailingTruncation());
+        assertEquals("truncated MPPC symbol",
+                truncatedAfterCompleteBlock.getDecodeError());
+
+        YkaCompatibilityProfile profile = loadBundledProfile();
+        byte[] complete = hex("22017a");
+        DecodedServerStream nonBusiness = YkaProtocol.decodeServerStream(
+                stream(concatenate(mppcLiterals(concatenate(complete, hex("2204031203"))),
+                        hex("80")), 0, 0), profile);
+        assertTrue(nonBusiness.hasRecoverableTrailingTruncation());
+
+        DecodedServerStream business = YkaProtocol.decodeServerStream(
+                stream(concatenate(mppcLiterals(concatenate(complete, hex("2204034002"))),
+                        hex("80")), 0, 0), profile);
+        assertFalse(business.hasRecoverableTrailingTruncation());
+
+        DecodedServerStream unknownCommand = YkaProtocol.decodeServerStream(
+                stream(concatenate(mppcLiterals(concatenate(complete, hex("2204031303"))),
+                        hex("80")), 0, 0), profile);
+        assertFalse(unknownCommand.hasRecoverableTrailingTruncation());
+
+        DecodedServerStream malformedWrapper = YkaProtocol.decodeServerStream(
+                stream(concatenate(mppcLiterals(concatenate(complete, hex("2205031203"))),
+                        hex("80")), 0, 0), profile);
+        assertFalse(malformedWrapper.hasRecoverableTrailingTruncation());
+
+        DecodedServerStream unknown = YkaProtocol.decodeServerStream(
+                stream(concatenate(mppcLiterals(concatenate(complete, hex("220503"))),
+                        hex("80")), 0, 0), profile);
+        assertFalse(unknown.hasRecoverableTrailingTruncation());
 
         DecodedServerStream partialWithoutFrame = YkaProtocol.decodeServerStream(
                 stream(hex("220361f000"), 0, 0));
@@ -302,6 +440,21 @@ public class YkaProtocolTest {
                 stream(hex("4400"), 0, 0));
         assertEquals("plaintext", alternateHandshake.getTransportMode());
         assertEquals(68, alternateHandshake.getFrames().get(0).getTypeId());
+    }
+
+    @Test(timeout = 5000)
+    public void serverBoundaryProbeFailsClosedWithinLinearWorkBudget() {
+        // Hundreds of valid plaintext boundaries followed by a large non-MPPC suffix used to
+        // restart the decoder at every boundary.  The shared bit budget must stop probing before
+        // that quadratic work can occur, without changing the normal mixed-stream result above.
+        byte[] payload = new byte[300 * 2 + 1024 * 1024];
+        for (int index = 0; index < 300; index++) {
+            payload[index * 2] = 3;
+            payload[index * 2 + 1] = 0;
+        }
+        DecodedServerStream result = YkaProtocol.decodeServerStream(stream(payload, 0, 0));
+        assertEquals("unresolved", result.getTransportMode());
+        assertEquals("MPPC boundary candidate budget exceeded", result.getDecodeError());
     }
 
     @Test
@@ -333,17 +486,39 @@ public class YkaProtocolTest {
 
     @Test
     public void protobufPreservesTenByteUnsignedValues() {
-        byte[] twoTo64 = hex("80808080808080808002");
-        YkaProtocol.VarintRead direct = YkaProtocol.readProtobufVarint(twoTo64, 0);
-        assertEquals(BigInteger.ONE.shiftLeft(64), direct.getValue());
+        byte[] maxUint64 = hex("ffffffffffffffffff01");
+        YkaProtocol.VarintRead direct = YkaProtocol.readProtobufVarint(maxUint64, 0);
+        assertEquals(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE), direct.getValue());
         assertEquals(10, direct.getNextOffset());
 
-        byte[] field = new byte[twoTo64.length + 1];
+        byte[] field = new byte[maxUint64.length + 1];
         field[0] = 0x08;
-        System.arraycopy(twoTo64, 0, field, 1, twoTo64.length);
+        System.arraycopy(maxUint64, 0, field, 1, maxUint64.length);
         ProtobufParseResult parsed = YkaProtocol.parseProtobuf(field);
         assertTrue(parsed.isComplete());
-        assertEquals(BigInteger.ONE.shiftLeft(64), parsed.getFields().get(0).getIntegerValue());
+        assertEquals(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE),
+                parsed.getFields().get(0).getIntegerValue());
+    }
+
+    @Test
+    public void protobufRejectsTenthByteAboveUint64Range() {
+        ProtocolDecodeException invalid = assertThrows(
+                ProtocolDecodeException.class,
+                () -> YkaProtocol.readProtobufVarint(hex("80808080808080808002"), 0));
+        assertEquals("protobuf varint exceeds uint64", invalid.getMessage());
+    }
+
+    @Test
+    public void protobufHighDensityVarintsRemainComplete() {
+        byte[] data = new byte[2 * 4096];
+        for (int index = 0; index < 4096; index++) {
+            data[index * 2] = 0x08;
+            data[index * 2 + 1] = 0x01;
+        }
+        ProtobufParseResult parsed = YkaProtocol.parseProtobuf(data);
+        assertTrue(parsed.isComplete());
+        assertEquals(data.length, parsed.getConsumed());
+        assertEquals(4096, parsed.getFields().size());
     }
 
     @Test
@@ -376,6 +551,41 @@ public class YkaProtocolTest {
         byte[] payload = frames.getFrames().get(0).getPayload();
         payload[0] = 0;
         assertArrayEquals(hex("41"), frames.getFrames().get(0).getPayload());
+    }
+
+    @Test
+    public void trustedReassemblyAdoptsPrivateBufferWhilePublicConstructorCopies()
+            throws Exception {
+        byte[] publicInput = hex("010203");
+        byte[] adoptedInput = hex("040506");
+        TcpReassembly defensive = new TcpReassembly(
+                1, 0, publicInput, 1, 0, 0);
+        TcpReassembly adopted = TcpReassembly.adoptReassembledStream(
+                2, 0, adoptedInput, 1, 0, 0);
+        Field payload = TcpReassembly.class.getDeclaredField("payload");
+        payload.setAccessible(true);
+
+        assertNotSame(publicInput, payload.get(defensive));
+        assertSame(adoptedInput, payload.get(adopted));
+        assertArrayEquals(adoptedInput, adopted.getPayload());
+    }
+
+    @Test
+    public void longParsersHonorThreadCancellation() {
+        ProtobufParseResult parsed = YkaProtocol.parseProtobuf(
+                hex("0801120141"));
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(CancellationException.class,
+                    () -> YkaProtocol.parseCompactFrames(
+                            new byte[]{1, 1, 65}, "plaintext"));
+            assertThrows(CancellationException.class,
+                    () -> YkaProtocol.protobufVarints(parsed, 1));
+            assertThrows(CancellationException.class,
+                    () -> YkaProtocol.protobufBytes(parsed, 2));
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     private static void assertMppc(
@@ -436,6 +646,41 @@ public class YkaProtocolTest {
         byte[] output = new byte[count];
         java.util.Arrays.fill(output, value);
         return output;
+    }
+
+    private static YkaCompatibilityProfile loadBundledProfile() throws Exception {
+        String json = new String(Files.readAllBytes(
+                Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
+                StandardCharsets.UTF_8);
+        return YkaCompatibilityProfile.load(json);
+    }
+
+    private static byte[] mppcLiterals(byte[] input) {
+        StringBuilder bits = new StringBuilder();
+        for (byte raw : input) {
+            int value = raw & 0xff;
+            if (value < 0x80) {
+                bits.append('0');
+                appendBits(bits, value, 7);
+            } else {
+                bits.append("10");
+                appendBits(bits, value & 0x7f, 7);
+            }
+        }
+        bits.append("1111000000");
+        while ((bits.length() & 7) != 0) bits.append('0');
+        byte[] output = new byte[bits.length() / 8];
+        for (int index = 0; index < output.length; index++) {
+            output[index] = (byte) Integer.parseInt(
+                    bits.substring(index * 8, index * 8 + 8), 2);
+        }
+        return output;
+    }
+
+    private static void appendBits(StringBuilder output, int value, int count) {
+        for (int bit = count - 1; bit >= 0; bit--) {
+            output.append(((value >>> bit) & 1) == 0 ? '0' : '1');
+        }
     }
 
     private static byte[] concatenate(byte[] first, byte[] second) {

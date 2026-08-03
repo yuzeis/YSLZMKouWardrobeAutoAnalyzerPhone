@@ -33,13 +33,16 @@ import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.interfaces.DrawableLoader;
 
 import java.io.Serializable;
+import java.lang.ref.WeakReference;
 
 public class AppDescriptor implements Comparable<AppDescriptor>, Serializable {
     private final String mName;
     private final String mPackageName;
     private final int mUid;
     private final boolean mIsSystem;
-    private Drawable mIcon;
+    // Package icons can be surprisingly large on recent devices. Keep only a weak
+    // reference so scrolling a long app list cannot retain every decoded bitmap.
+    private transient WeakReference<Drawable> mIcon;
     private final DrawableLoader mIconLoader;
     private String mDescription;
     private static final String TAG = "AppDescriptor";
@@ -82,23 +85,26 @@ public class AppDescriptor implements Comparable<AppDescriptor>, Serializable {
     }
 
     public @Nullable Drawable getIcon() {
-        if(mIcon != null)
-            return mIcon;
+        Drawable cached = mIcon != null ? mIcon.get() : null;
+        if(cached != null)
+            return cached;
 
         if(mIconLoader != null) {
-            mIcon = mIconLoader.getDrawable();
-            return mIcon;
+            Drawable icon = mIconLoader.getDrawable();
+            mIcon = icon != null ? new WeakReference<>(icon) : null;
+            return icon;
         }
 
         if((mPackageInfo == null) || (mPm == null))
             return null;
 
         // NOTE: this call is expensive
+        Drawable icon;
         if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) && CaptureService.isCapturingAsRoot()) {
             // Contrary to "loadIcon", this returns the correct icon for main-profile apps
             // when PCAPdroid is running into a work profile with root. For work-profile apps,
             // the badge is added below via getUserHandleForUid
-            mIcon = mPackageInfo.applicationInfo.loadUnbadgedIcon(mPm);
+            icon = mPackageInfo.applicationInfo.loadUnbadgedIcon(mPm);
 
             if (!badgedIconFails) {
                 try {
@@ -106,18 +112,18 @@ public class AppDescriptor implements Comparable<AppDescriptor>, Serializable {
 
                     // On some systems may throw "java.lang.SecurityException: You need MANAGE_USERS permission to:
                     // check if specified user a managed profile outside your profile group"
-                    mIcon = mPm.getUserBadgedIcon(mIcon, handle);
+                    icon = mPm.getUserBadgedIcon(icon, handle);
                 } catch (SecurityException e) {
                     Log.w(TAG, "getUserBadgedIcon failed, using icons without badges: " + e.getMessage());
                     badgedIconFails = true;
                 }
             }
         } else
-            mIcon = mPackageInfo.applicationInfo.loadIcon(mPm);
+            icon = mPackageInfo.applicationInfo.loadIcon(mPm);
 
-        //Log.d("Icon size", mIcon.getIntrinsicWidth() + "x" + mIcon.getIntrinsicHeight());
+        mIcon = icon != null ? new WeakReference<>(icon) : null;
 
-        return mIcon;
+        return icon;
     }
 
     public String getPackageName() {

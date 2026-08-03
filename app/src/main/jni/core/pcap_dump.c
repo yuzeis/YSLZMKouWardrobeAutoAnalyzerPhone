@@ -20,6 +20,7 @@
 #include <linux/if_ether.h>
 #include <net/if.h>
 #include <pthread.h>
+#include <inttypes.h>
 #include "common/utils.h"
 #include "pcapdroid.h"
 #include "pcap_dump.h"
@@ -66,6 +67,8 @@ struct pcap_dumper {
     int keylog_idx;
 };
 
+static int pcap_preamble_size(pcap_dumper_t *dumper);
+
 /* ******************************************************* */
 
 pcap_dumper_t* pcap_new_dumper(pcap_dump_format_t format, bool dump_extensions,
@@ -99,6 +102,10 @@ pcap_dumper_t* pcap_new_dumper(pcap_dump_format_t format, bool dump_extensions,
     dumper->max_dump_size = max_dump_size;
     dumper->dump_cb = dumpcb;
     dumper->pd = pd;
+    dumper->dump_size = pcap_preamble_size(dumper);
+    if((dumper->max_dump_size > 0)
+            && (dumper->dump_size > dumper->max_dump_size))
+        dumper->max_dump_size_reached = true;
 
     return dumper;
 }
@@ -106,11 +113,10 @@ pcap_dumper_t* pcap_new_dumper(pcap_dump_format_t format, bool dump_extensions,
 /* ******************************************************* */
 
 static void export_keylog_buffer(pcap_dumper_t *dumper) {
-    if(dumper->keylog_idx == 0)
-        return;
-
     // the keylog buffer is written by another thread, so it must be synchronized
     pthread_mutex_lock(&dumper->keylog_mutex);
+    if(dumper->keylog_idx == 0)
+        goto unlock;
 
     int sec_len = dumper->keylog_idx;
     uint8_t padding = (~sec_len + 1) & 0x3;
@@ -118,7 +124,7 @@ static void export_keylog_buffer(pcap_dumper_t *dumper) {
 
     // refuse to dump if we would exceed the max_dump_size. NOTE: this could be improved to only
     // export what does not exceed the dump size
-    if((dumper->max_dump_size > 0) && (dumper->dump_size + block_size >= dumper->max_dump_size)) {
+    if((dumper->max_dump_size > 0) && (dumper->dump_size + block_size > dumper->max_dump_size)) {
         log_w("max dump size would be exceeded by the keylog dump, discarding keylog");
         dumper->keylog_idx = 0;
         goto unlock;
@@ -150,10 +156,7 @@ unlock:
 /* ******************************************************* */
 
 static void export_dump_buffer(pcap_dumper_t *dumper) {
-    // prevents exporting more than the max dump size
-    if (dumper->max_dump_size_reached)
-        return;
-
+    // dump_size already includes buffered bytes, so flushing them cannot cross the limit.
     export_keylog_buffer(dumper);
 
     if(dumper->buffer_idx == 0)
@@ -175,15 +178,15 @@ static int8_t* alloc_dump_buffer(pcap_dumper_t *dumper, int size) {
     if (dumper->max_dump_size_reached)
         return NULL;
 
-    if((PCAP_BUFFER_SIZE - dumper->buffer_idx) <= size)
+    if((PCAP_BUFFER_SIZE - dumper->buffer_idx) < size)
         export_dump_buffer(dumper);
 
-    if ((PCAP_BUFFER_SIZE - dumper->buffer_idx) <= size) {
-        log_f("Invalid buffer size [size=%d, idx=%d, dump_size=%d]",
-              PCAP_BUFFER_SIZE, dumper->buffer_idx, size);
+    if ((PCAP_BUFFER_SIZE - dumper->buffer_idx) < size) {
+        log_f("Invalid buffer size [size=%d, idx=%d, dump_size=%" PRIu64 "]",
+              size, dumper->buffer_idx, dumper->dump_size);
         return NULL;
     } else if((dumper->max_dump_size > 0) &&
-              ((dumper->dump_size + size) >= dumper->max_dump_size)) {
+              ((dumper->dump_size + size) > dumper->max_dump_size)) {
         dumper->max_dump_size_reached = true;
         log_i("Max dump size reached, stop the dump");
         return NULL;
@@ -243,6 +246,19 @@ static pcapng_opt_t pcapng_option(uint16_t type, void *data, uint16_t length) {
     return opt;
 }
 
+static int pcap_preamble_size(pcap_dumper_t *dumper) {
+    if(dumper->format == PCAP_DUMP)
+        return sizeof(struct pcap_hdr);
+    pcapng_opt_t shb_hw = pcapng_option(0x2, pd_device, strlen(pd_device));
+    pcapng_opt_t shb_os = pcapng_option(0x3, pd_os, strlen(pd_os));
+    pcapng_opt_t shb_app = pcapng_option(0x4, pd_appver, strlen(pd_appver));
+    return sizeof(pcapng_section_hdr_block_t) + shb_hw.tot_length
+            + shb_os.tot_length + shb_app.tot_length
+            + 4 /* section total_length */
+            + sizeof(pcapng_intf_descr_block_t)
+            + 4 /* interface total_length */;
+}
+
 static int write_pcapng_opt(char *buf, pcapng_opt_t *opt) {
     *(uint16_t*) (buf+0) = opt->type;
     *(uint16_t*) (buf+2) = opt->length;
@@ -283,8 +299,7 @@ static int get_pcapng_preamble(pcap_dumper_t *dumper, char **out) {
 
     int shb_length = sizeof(pcapng_section_hdr_block_t) + shb_hw.tot_length +
             shb_os.tot_length + shb_app.tot_length + 4 /* total_length */;
-    int idb_length = sizeof(pcapng_intf_descr_block_t) + 4 /* total_length */;
-    int preamble_sz = shb_length + idb_length;
+    int preamble_sz = pcap_preamble_size(dumper);
     char *preamble = (char*) pd_malloc(preamble_sz);
     if(!preamble)
         return -1;
@@ -347,6 +362,10 @@ bool pcap_check_export(pcap_dumper_t *dumper) {
 
 uint64_t pcap_get_dump_size(pcap_dumper_t *dumper) {
     return dumper->dump_size;
+}
+
+bool pcap_max_dump_size_reached(pcap_dumper_t *dumper) {
+    return dumper && dumper->max_dump_size_reached;
 }
 
 /* ******************************************************* */
@@ -541,6 +560,11 @@ static bool dump_packet_pcapng(pcap_dumper_t *dumper, const char *pkt, int pktle
         if (!item) {
             if (dump_pcapng_interface(dumper, ifidx)) {
                 item = pd_calloc(sizeof(dumped_interface_t), 1);
+                if(!item) {
+                    log_e("calloc(dumped_interface) failed with code %d/%s",
+                          errno, strerror(errno));
+                    return false;
+                }
                 item->ifidx = ifidx;
                 item->pcapng_ifid = pcapng_ifid = ++dumper->num_dumped_interfaces;
                 HASH_ADD_INT(dumper->dumped_interfaces, ifidx, item);
@@ -558,6 +582,11 @@ static bool dump_packet_pcapng(pcap_dumper_t *dumper, const char *pkt, int pktle
                 return false;
 
             item = pd_calloc(sizeof(mapped_uid_t), 1);
+            if(!item) {
+                log_e("calloc(mapped_uid) failed with code %d/%s",
+                      errno, strerror(errno));
+                return false;
+            }
             item->id = uid;
             HASH_ADD_INT(dumper->mapped_uids, id, item);
         }
@@ -582,6 +611,8 @@ static bool dump_packet_pcapng(pcap_dumper_t *dumper, const char *pkt, int pktle
 
     uint64_t now_usec = (uint64_t)tv->tv_sec * 1000000 + tv->tv_usec;
     int8_t *buffer = alloc_dump_buffer(dumper, total_length);
+    if (!buffer)
+        return false;
 
     pcapng_enh_packet_block_t *epb = (pcapng_enh_packet_block_t*) buffer;
     epb->type = 0x00000006;
@@ -645,27 +676,33 @@ bool pcap_dump_packet(pcap_dumper_t *dumper, const char *pkt, int pktlen,
 // NOTE: there is still a small chance to dump the packets before the corresponding master secrets,
 // which would result in the inability to decrypt such packets in some tools (e.g. Wireshark)
 bool pcap_dump_secret(pcap_dumper_t *dumper, int8_t *sec_data, int sec_len) {
+    if(!dumper || !sec_data || sec_len <= 0)
+        return false;
+
+    bool rv = false;
+    pthread_mutex_lock(&dumper->keylog_mutex);
+
     if(!dumper->keylog_buf) {
         // [ DSB | KEYLOG[PCAP_BUFFER_SIZE] | PADDING[0-3] | total_length ]
         dumper->keylog_buf = pd_malloc(KEYLOG_BUFFER_HEADROOM + PCAP_BUFFER_SIZE + KEYLOG_BUFFER_TAILROOM);
         if(!dumper->keylog_buf) {
             log_e("malloc(keylog_buf) failed with code %d/%s",
                   errno, strerror(errno));
-            return false;
+            goto unlock;
         }
     }
 
-    if((dumper->keylog_idx + (sec_len + 1 /* will add a \n */)) >= PCAP_BUFFER_SIZE) {
+    if((dumper->keylog_idx + (sec_len + 1 /* will add a \n */)) > PCAP_BUFFER_SIZE) {
         log_w("the keylog is not being exported, discarding secret");
-        return false;
+        goto unlock;
     }
-
-    pthread_mutex_lock(&dumper->keylog_mutex);
 
     memcpy(dumper->keylog_buf + KEYLOG_BUFFER_HEADROOM + dumper->keylog_idx, sec_data, sec_len);
     dumper->keylog_idx += sec_len;
     dumper->keylog_buf[KEYLOG_BUFFER_HEADROOM + dumper->keylog_idx++] = '\n';
+    rv = true;
 
+unlock:
     pthread_mutex_unlock(&dumper->keylog_mutex);
-    return true;
+    return rv;
 }

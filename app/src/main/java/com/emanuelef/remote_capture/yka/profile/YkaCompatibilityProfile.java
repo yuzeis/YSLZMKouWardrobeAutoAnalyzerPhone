@@ -127,7 +127,7 @@ public final class YkaCompatibilityProfile {
             Set<Long> values = new LinkedHashSet<>(); values.add(Long.parseLong(item[1])); opcodes.put(item[0], values);
         }
         return new YkaCompatibilityProfile(DEFAULT_PROFILE_ID, ports, client,
-                handshake, business, key, opcodes, "00000102", 1);
+                handshake, business, key, opcodes, "00000103", 1);
     }
 
     private static Set<Integer> integerSet(JsonArray array, String field, int maximum) {

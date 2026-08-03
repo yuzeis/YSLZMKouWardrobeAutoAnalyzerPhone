@@ -17,12 +17,14 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
+import androidx.preference.PreferenceManager;
 
 import com.emanuelef.remote_capture.BuildConfig;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
+import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
-import com.emanuelef.remote_capture.yka.config.YkaConfigStore;
+import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
 import com.google.gson.Gson;
@@ -30,7 +32,6 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -38,8 +39,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.UUID;
@@ -51,8 +55,12 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
 
     private static final String STATE_SOURCE_URI = "yka.source_uri";
     private static final String STATE_SOURCE_NAME = "yka.source_name";
-    private static final String STATE_REPORT_JSON = "yka.report_json";
     private static final String STATE_CONFIG_ID = "yka.config_id";
+    private static final String STATE_CONFIG_VERSION = "yka.config_version";
+    private static final String STATE_CONFIG_SHA = "yka.config_sha";
+    private static final String STATE_DICT_ID = "yka.dict_id";
+    private static final String STATE_DICT_VERSION = "yka.dict_version";
+    private static final String STATE_DICT_SHA = "yka.dict_sha";
     private static final Gson REPORT_GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private final ExecutorService mWorker = Executors.newSingleThreadExecutor();
@@ -69,8 +77,11 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     private View mShareButton;
     private View mExportButton;
     private JsonObject mReport;
+    private boolean mReportCompatibilityMode;
+    private boolean mReportExportAllowed;
+    private String mReportDisplayStatus = "unknown";
     private YkaConfigBundle mConfigBundle;
-    private String mReportJson = "";
+    private YkaConfigDictionaryPairStore.Snapshot mConfigPair;
     private String mSourceName = "";
     private Uri mSourceUri;
     private long mAnalysisGeneration;
@@ -119,35 +130,18 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                 String configId = savedInstanceState.getString(STATE_CONFIG_ID, "");
                 if(!configId.isBlank()) {
                     try {
-                        restoredConfig = YkaConfigStore.open(this).findByConfigId(
-                                configId);
+                        mConfigPair = YkaConfigDictionaryPairStore.open(this).findExact(configId,
+                                savedInstanceState.getLong(STATE_CONFIG_VERSION),
+                                savedInstanceState.getString(STATE_CONFIG_SHA, ""),
+                                savedInstanceState.getString(STATE_DICT_ID, ""),
+                                savedInstanceState.getLong(STATE_DICT_VERSION),
+                                savedInstanceState.getString(STATE_DICT_SHA, ""));
+                        restoredConfig = mConfigPair == null ? null : mConfigPair.config();
                     } catch(RuntimeException ignored) {
                         restoredConfig = null;
                     }
                     restoredConfigMissing = restoredConfig == null;
                     mConfigBundle = restoredConfig;
-                }
-                mReportJson = savedInstanceState.getString(STATE_REPORT_JSON, "");
-                if(!mReportJson.isEmpty()) {
-                    try {
-                        mReport = JsonParser.parseString(mReportJson).getAsJsonObject();
-                        mSource.setText(mSourceName);
-                        mEvidence.setText(buildSummary(mReport));
-                        String analysisStatus = stringValue(mReport,
-                                "analysis_status", "unknown");
-                        mStatus.setText(mConfigBundle == null
-                                ? getString(R.string.yka_analyze_failed_status,
-                                analysisStatus, "ConfigUnavailable",
-                                getString(R.string.yka_analyze_export_blocked))
-                                : getString(R.string.yka_analyze_status,
-                                analysisStatus));
-                        mOpenButton.setEnabled(true);
-                        setReportActions(true, mConfigBundle != null
-                                && booleanValue(mReport, "export_allowed"));
-                    } catch(RuntimeException ignored) {
-                        mReport = null;
-                        mReportJson = "";
-                    }
                 }
             }
         }
@@ -179,10 +173,15 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         if(mSourceUri != null)
             outState.putString(STATE_SOURCE_URI, mSourceUri.toString());
         outState.putString(STATE_SOURCE_NAME, mSourceName);
-        if(!mReportJson.isEmpty())
-            outState.putString(STATE_REPORT_JSON, mReportJson);
         if(mConfigBundle != null)
             outState.putString(STATE_CONFIG_ID, mConfigBundle.configId());
+        if(mConfigPair != null) {
+            outState.putLong(STATE_CONFIG_VERSION, mConfigBundle.configVersion());
+            outState.putString(STATE_CONFIG_SHA, mConfigBundle.signedPayloadSha256());
+            outState.putString(STATE_DICT_ID, mConfigPair.dictionary().dictionaryId());
+            outState.putLong(STATE_DICT_VERSION, mConfigPair.dictionary().dictionaryVersion());
+            outState.putString(STATE_DICT_SHA, mConfigPair.dictionary().payloadSha());
+        }
     }
 
     @Override
@@ -203,7 +202,8 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
             configBundle = frozenConfig;
         } else {
             try {
-                configBundle = YkaConfigStore.open(this).snapshot();
+                mConfigPair = YkaConfigDictionaryPairStore.open(this).snapshot();
+                configBundle = mConfigPair.config();
             } catch(RuntimeException error) {
                 postOperationError(R.string.yka_analyze_export_failed, error);
                 return;
@@ -220,7 +220,9 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         mStatus.setText(R.string.yka_analyze_running);
         mEvidence.setText("");
         mReport = null;
-        mReportJson = "";
+        mReportCompatibilityMode = false;
+        mReportExportAllowed = false;
+        mReportDisplayStatus = "unknown";
         mConfigBundle = configBundle;
         mOpenButton.setEnabled(false);
         setReportActions(false, false);
@@ -232,28 +234,60 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                                 YkaConfigBundle configBundle) {
         JsonObject report;
         Throwable failure = null;
-        try(InputStream input = getContentResolver().openInputStream(uri)) {
-            if(input == null)
-                throw new IOException("content provider returned no stream");
-            byte[] capture = readBounded(input, YkaCaptureAnalyzer.MAX_CAPTURE_BYTES);
-            report = YkaCaptureAnalyzer.analyze(capture, configBundle);
-        } catch(Exception error) {
+        boolean compatibilityMode = Prefs.isYkaCompatibilityMode(
+                PreferenceManager.getDefaultSharedPreferences(this));
+        try {
+            Utils.UriStat stat = Utils.getUriStat(this, uri);
+            try(InputStream input = getContentResolver().openInputStream(uri)) {
+                if(input == null)
+                    throw new IOException("content provider returned no stream");
+                byte[] capture = readBounded(input, YkaCaptureAnalyzer.MAX_CAPTURE_BYTES,
+                        stat == null ? -1 : stat.size);
+                try {
+                    report = YkaCaptureAnalyzer.analyze(capture, configBundle);
+                } finally {
+                    capture = null;
+                }
+            }
+        } catch(Throwable error) {
             failure = error;
-            report = YkaCaptureAnalyzer.instrumentationUnreadable(error);
+            if(error instanceof OutOfMemoryError) {
+                releasePersistableGrant(uri);
+                postOperationError(R.string.yka_analyze_export_failed, error);
+                return;
+            }
+            try {
+                report = YkaCaptureAnalyzer.instrumentationUnreadable(error);
+            } catch(Throwable reportError) {
+                releasePersistableGrant(uri);
+                postOperationError(R.string.yka_analyze_export_failed, reportError);
+                return;
+            }
         }
         releasePersistableGrant(uri);
 
-        String reportJson = REPORT_GSON.toJson(report);
-        String summary = buildSummary(report);
-        String status = stringValue(report, "analysis_status", "unknown");
-        boolean exportAllowed = booleanValue(report, "export_allowed");
+        final String summary;
+        final String status;
+        final boolean exportAllowed;
+        try {
+            JsonObject effectiveReport = compatibilityMode
+                    ? YkaCompatibilityMode.apply(report, true) : report;
+            summary = buildSummary(effectiveReport);
+            status = displayStatus(effectiveReport);
+            exportAllowed = safelyExportable(effectiveReport);
+        } catch(Throwable error) {
+            postOperationError(R.string.yka_analyze_export_failed, error);
+            return;
+        }
         Throwable finalFailure = failure;
         JsonObject finalReport = report;
         postToUi(() -> {
             if(generation != mAnalysisGeneration)
                 return;
             mReport = finalReport;
-            mReportJson = reportJson;
+            mReportCompatibilityMode = compatibilityMode;
+            mReportExportAllowed = exportAllowed;
+            mReportDisplayStatus = status;
             if(finalFailure != null && safeMessage(finalFailure).contains("67108864"))
                 mStatus.setText(R.string.yka_analyze_capture_too_large);
             else
@@ -268,28 +302,35 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     }
 
     private void saveReport(Uri uri) {
-        if(uri == null || mReportJson.isEmpty())
+        if(uri == null || mReport == null)
             return;
-        String reportJson = mReportJson;
+        JsonObject report = mReport;
+        boolean compatibilityMode = mReportCompatibilityMode;
         setBusyStatus(R.string.yka_analyze_saving);
         mWorker.execute(() -> {
             try(OutputStream output = getContentResolver().openOutputStream(uri, "rwt")) {
                 if(output == null)
                     throw new IOException("content provider returned no stream");
-                output.write(reportJson.getBytes(StandardCharsets.UTF_8));
-                output.flush();
+                try(Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
+                    REPORT_GSON.toJson(compatibilityMode
+                            ? YkaCompatibilityMode.apply(report, true) : report, writer);
+                    writer.flush();
+                }
                 postToUi(() -> {
                     Utils.showToast(this, R.string.save_ok);
                     restoreStatus();
                 });
-            } catch(Exception error) {
+            } catch(Throwable error) {
                 postOperationError(R.string.yka_analyze_save_failed, error);
             }
         });
     }
 
     private void shareReport() {
-        String reportJson = mReportJson;
+        JsonObject report = mReport;
+        if(report == null)
+            return;
+        boolean compatibilityMode = mReportCompatibilityMode;
         setBusyStatus(R.string.yka_analyze_sharing);
         mWorker.execute(() -> {
             try {
@@ -300,8 +341,11 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                 File reportFile = new File(shareDirectory,
                         "YKAPhone-analysis-report-" + suffix + ".json");
                 try(FileOutputStream output = new FileOutputStream(reportFile, false)) {
-                    output.write(reportJson.getBytes(StandardCharsets.UTF_8));
-                    output.flush();
+                    try(Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
+                        REPORT_GSON.toJson(compatibilityMode
+                                ? YkaCompatibilityMode.apply(report, true) : report, writer);
+                        writer.flush();
+                    }
                 }
                 Uri uri = FileProvider.getUriForFile(this,
                         BuildConfig.APPLICATION_ID + ".fileprovider", reportFile);
@@ -315,33 +359,50 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                     startActivity(Intent.createChooser(intent,
                             getString(R.string.yka_analyze_share)));
                 });
-            } catch(Exception error) {
+            } catch(Throwable error) {
                 postOperationError(R.string.yka_analyze_share_failed, error);
             }
         });
     }
 
     private void generateExportCode() {
-        JsonObject report = mReport.deepCopy();
         YkaConfigBundle configBundle = mConfigBundle;
         if(configBundle == null) {
             Utils.showToastLong(this, R.string.yka_analyze_export_blocked);
             return;
         }
+        final String sourceName = mSourceName;
+        final YkaConfigDictionaryPairStore.Snapshot configPair = mConfigPair;
+        final JsonObject sourceReport = mReport;
+        final boolean compatibilityMode = mReportCompatibilityMode;
+        if(sourceReport == null)
+            return;
         mExportButton.setEnabled(false);
         setBusyStatus(R.string.yka_analyze_generating_export);
         mWorker.execute(() -> {
             try {
+                JsonObject report = sourceReport.deepCopy();
                 YkaWechatImport.ImportResult result =
                         YkaWechatImport.generateImportCodeFromReport(report,
-                                configBundle.poolCatalogJson());
+                                configBundle.poolCatalogJson(),
+                                compatibilityMode);
                 Intent intent = new Intent(this, YkaExportActivity.class);
                 intent.putExtra(YkaExportActivity.EXTRA_CANONICAL_JSON, result.code);
-                intent.putExtra(YkaExportActivity.EXTRA_SOURCE_NAME, mSourceName);
+                intent.putExtra(YkaExportActivity.EXTRA_SOURCE_NAME, sourceName);
                 intent.putExtra(YkaExportActivity.EXTRA_CONFIG_ID,
                         configBundle.configId());
-                intent.putStringArrayListExtra(YkaExportActivity.EXTRA_WARNINGS,
-                        new ArrayList<>(result.warnings));
+                intent.putExtra(YkaExportActivity.EXTRA_CONFIG_VERSION,
+                        configBundle.configVersion());
+                if(configPair != null) {
+                    intent.putExtra(YkaExportActivity.EXTRA_CONFIG_PAYLOAD_SHA256,
+                            configBundle.signedPayloadSha256());
+                    intent.putExtra(YkaExportActivity.EXTRA_DICTIONARY_ID,
+                            configPair.dictionary().dictionaryId());
+                    intent.putExtra(YkaExportActivity.EXTRA_DICTIONARY_VERSION,
+                            configPair.dictionary().dictionaryVersion());
+                    intent.putExtra(YkaExportActivity.EXTRA_DICTIONARY_PAYLOAD_SHA256,
+                            configPair.dictionary().payloadSha());
+                }
                 JsonObject identity = report.has("account_identity")
                         && report.get("account_identity").isJsonObject()
                         ? report.getAsJsonObject("account_identity") : null;
@@ -355,7 +416,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                     mExportButton.setEnabled(true);
                     startActivity(intent);
                 });
-            } catch(Exception error) {
+            } catch(Throwable error) {
                 postOperationError(R.string.yka_analyze_export_failed, error);
             }
         });
@@ -399,22 +460,21 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         if(summary.length() > 0)
             summary.append('\n');
         summary.append(getString(R.string.yka_analyze_export_gate,
-                booleanValue(report, "export_allowed")
+                safelyExportable(report)
                         ? getString(R.string.yka_analyze_gate_allowed)
                         : getString(R.string.yka_analyze_gate_blocked)));
         return summary.toString();
     }
 
     private boolean requireReport() {
-        if(mReport != null && !mReportJson.isEmpty())
+        if(mReport != null)
             return true;
         Utils.showToastLong(this, R.string.yka_analyze_choose_first);
         return false;
     }
 
     private boolean requireExportableReport() {
-        if(requireReport() && mConfigBundle != null
-                && booleanValue(mReport, "export_allowed"))
+        if(requireReport() && mConfigBundle != null && mReportExportAllowed)
             return true;
         Utils.showToastLong(this, R.string.yka_analyze_export_blocked);
         return false;
@@ -435,15 +495,13 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     private void restoreStatus() {
         if(mReport == null)
             return;
-        String analysisStatus = stringValue(mReport, "analysis_status", "unknown");
         mStatus.setText(mConfigBundle == null
-                ? getString(R.string.yka_analyze_failed_status, analysisStatus,
+                ? getString(R.string.yka_analyze_failed_status, mReportDisplayStatus,
                 "ConfigUnavailable",
                 getString(R.string.yka_analyze_export_blocked))
-                : getString(R.string.yka_analyze_status, analysisStatus));
+                : getString(R.string.yka_analyze_status, mReportDisplayStatus));
         mOpenButton.setEnabled(true);
-        setReportActions(true, mConfigBundle != null
-                && booleanValue(mReport, "export_allowed"));
+        setReportActions(true, mConfigBundle != null && mReportExportAllowed);
     }
 
     private void postOperationError(int message, Throwable error) {
@@ -452,8 +510,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                     safeMessage(error)));
             mOpenButton.setEnabled(true);
             setReportActions(mReport != null,
-                    mReport != null && mConfigBundle != null
-                            && booleanValue(mReport, "export_allowed"));
+                    mReport != null && mConfigBundle != null && mReportExportAllowed);
         });
     }
 
@@ -474,9 +531,48 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     }
 
     private static byte[] readBounded(InputStream input, int limit) throws IOException {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        return readBounded(input, limit, -1);
+    }
+
+    private static byte[] readBounded(InputStream input, int limit, long knownSize) throws IOException {
+        if(knownSize > limit)
+            throw new IOException("input exceeds " + limit + " bytes");
+        if(knownSize > 0 && knownSize <= limit) {
+            byte[] data = new byte[(int) knownSize];
+            int offset = 0;
+            while(offset < data.length) {
+                int read = input.read(data, offset, data.length - offset);
+                if(read < 0)
+                    return Arrays.copyOf(data, offset);
+                offset += read;
+            }
+            int extra = input.read();
+            if(extra < 0)
+                return data;
+            // A provider that reports exactly the limit may still contain more bytes.
+            // Reject before allocating/copying the already-full buffer into a second
+            // accumulator, otherwise an oversized import briefly doubles its peak.
+            if(knownSize >= limit)
+                throw new IOException("input exceeds " + limit + " bytes");
+            ByteArrayOutputStream remainder = new ByteArrayOutputStream(
+                    Math.min(limit, Math.max(data.length + 8192, 8192)));
+            remainder.write(data, 0, data.length);
+            remainder.write(extra);
+            return readRemainderBounded(input, remainder, data.length + 1, limit);
+        }
+        int initial = knownSize > 0 && knownSize < limit
+                ? (int) knownSize : Math.min(limit, 8192);
+        ByteArrayOutputStream output = new ByteArrayOutputStream(initial);
+        return readRemainderBounded(input, output, 0, limit);
+    }
+
+    private static byte[] readRemainderBounded(InputStream input,
+                                                ByteArrayOutputStream output,
+                                                int total, int limit)
+            throws IOException {
+        if(total > limit)
+            throw new IOException("input exceeds " + limit + " bytes");
         byte[] buffer = new byte[8192];
-        int total = 0;
         while(true) {
             int read = input.read(buffer);
             if(read < 0)
@@ -527,6 +623,36 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         } catch(RuntimeException ignored) {
             return false;
         }
+    }
+
+    /**
+     * New reports carry an explicit policy. Older saved reports retain the legacy
+     * readable/export_allowed mapping so a safe previously generated report remains usable.
+     */
+    private static boolean safelyExportable(JsonObject report) {
+        if(!booleanValue(report, "export_allowed"))
+            return false;
+        JsonObject verdict = objectValue(report, "verdict");
+        if(verdict == null)
+            return "readable".equals(stringValue(report, "analysis_status", ""));
+        String policy = stringValue(verdict, "export_policy", "");
+        if(policy.isEmpty())
+            return "readable".equals(stringValue(report, "analysis_status", ""));
+        return "FULL".equals(policy) || "SAFE_DEGRADED".equals(policy)
+                || "COMPATIBILITY_ZERO_FILL".equals(policy);
+    }
+
+    private static String displayStatus(JsonObject report) {
+        JsonObject verdict = objectValue(report, "verdict");
+        String quality = stringValue(verdict, "data_quality", "");
+        if("DEGRADED_SAFE".equals(quality))
+            return "安全降级";
+        if("DEGRADED_COMPATIBILITY".equals(quality))
+            return "兼容导出";
+        if("REPORT_ONLY".equals(quality)
+                && "partial".equals(stringValue(report, "analysis_status", "")))
+            return "仅报告";
+        return stringValue(report, "analysis_status", "unknown");
     }
 
     private static String safeMessage(Throwable error) {

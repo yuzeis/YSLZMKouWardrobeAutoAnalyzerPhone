@@ -7,6 +7,7 @@ package com.emanuelef.remote_capture.yka.capture;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
@@ -24,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Target-app discovery and compatibility reporting for per-app VPN capture. */
 public final class YkaTargetApps {
@@ -37,8 +39,16 @@ public final class YkaTargetApps {
             Collections.unmodifiableList(Arrays.asList(
                     GENERAL_DEVICE_VERSION_CODE, MUMU_COMPAT_VERSION_CODE));
 
-    // Keep the package fixed so the VPN never expands beyond Life Makeover traffic.
+    // The official package remains the preferred auto-selection; target validation below
+    // also accepts future visible channels that retain the game package or label identity.
     public static final List<String> KNOWN_PACKAGES = Collections.singletonList(OFFICIAL_PACKAGE);
+
+    private static final String CHANNEL_SUFFIX =
+            "(?:channel|beta|global|sea|cn|android|huawei|honor|oppo|vivo|"
+                    + "xiaomi|bilibili|taptap|googleplay|gp)";
+    private static final Pattern TARGET_PACKAGE_PATTERN = Pattern.compile(
+            "(?:^|\\.)(?:yslzm|lifemakeover)(?:\\." + CHANNEL_SUFFIX + ")?$"
+                    + "|(?:^|\\.)life\\.makeover(?:\\." + CHANNEL_SUFFIX + ")?$");
 
     private YkaTargetApps() {}
 
@@ -50,14 +60,59 @@ public final class YkaTargetApps {
                 return packageName;
             } catch(PackageManager.NameNotFoundException ignored) {
                 // Try the next supported channel package.
+            } catch(RuntimeException error) {
+                Log.w(TAG, packageName + ": package lookup failed: " + error.getMessage());
             }
         }
-        return null;
+
+        final List<ApplicationInfo> installed;
+        try {
+            installed = pm.getInstalledApplications(0);
+        } catch(RuntimeException error) {
+            Log.w(TAG, "Could not enumerate visible channel applications: "
+                    + error.getMessage());
+            return null;
+        }
+        String discovered = null;
+        for(ApplicationInfo application : installed) {
+            if(!isAutoDiscoverableTarget(pm, application.packageName, application))
+                continue;
+            if(discovered != null && !discovered.equals(application.packageName)) {
+                Log.w(TAG, "Multiple unrecognized YSLZM channels are installed; "
+                        + "leaving target selection to the user");
+                return null;
+            }
+            discovered = application.packageName;
+        }
+        if(discovered != null)
+            Log.i(TAG, "Discovered compatible YSLZM channel package: " + discovered);
+        return discovered;
     }
 
     public static boolean autoSelectKnownTargetIfUnset(Context context, SharedPreferences prefs) {
-        if(!Prefs.getAppFilter(prefs).isEmpty())
-            return false;
+        Set<String> existing = Prefs.getAppFilter(prefs);
+        String source = Prefs.getYkaTargetSource(prefs);
+        if(!existing.isEmpty()) {
+            if(Prefs.YKA_TARGET_SOURCE_CUSTOM.equals(source))
+                return false;
+            boolean strict = false;
+            if(existing.size() == 1) {
+                String packageName = existing.iterator().next();
+                try {
+                    PackageInfo info = context.getPackageManager().getPackageInfo(packageName, 0);
+                    strict = isAutoDiscoverableTarget(context.getPackageManager(), packageName,
+                            info.applicationInfo);
+                } catch(PackageManager.NameNotFoundException | RuntimeException ignored) {
+                    strict = false;
+                }
+            }
+            if(strict)
+                return false;
+            prefs.edit().remove(Prefs.PREF_APP_FILTER)
+                    .remove(Prefs.PREF_YKA_CUSTOM_TARGET_CONFIRMED)
+                    .putString(Prefs.PREF_YKA_TARGET_SOURCE, Prefs.YKA_TARGET_SOURCE_AUTO)
+                    .apply();
+        }
 
         String packageName = findInstalledKnownPackage(context);
         if(packageName == null)
@@ -65,35 +120,134 @@ public final class YkaTargetApps {
 
         Set<String> filter = new LinkedHashSet<>();
         filter.add(packageName);
-        prefs.edit().putStringSet(Prefs.PREF_APP_FILTER, filter).apply();
+        prefs.edit().putStringSet(Prefs.PREF_APP_FILTER, filter)
+                .remove(Prefs.PREF_YKA_CUSTOM_TARGET_CONFIRMED)
+                .putString(Prefs.PREF_YKA_TARGET_SOURCE, Prefs.YKA_TARGET_SOURCE_AUTO)
+                .apply();
         Log.i(TAG, "Auto-selected installed target package: " + packageName);
         return true;
     }
 
-    /** Require one known YSLZM package so unrelated app traffic cannot pass the YKA gate. */
+    /** Pure package-name gate used where an installed application label is unavailable. */
     public static String validateTargetSelection(Set<String> packageNames) {
-        if(packageNames == null || packageNames.size() != 1)
-            return "select exactly one supported YSLZM application";
+        String shapeError = validateSelectionShape(packageNames);
+        if(shapeError != null)
+            return shapeError;
         String packageName = packageNames.iterator().next();
-        if(!KNOWN_PACKAGES.contains(packageName))
-            return packageName + ": package is not a supported YSLZM target";
+        if(!isLikelyPackageName(packageName))
+            return packageName + ": package name does not match Life Makeover";
+        return null;
+    }
+
+    private static String validateSelectionShape(Set<String> packageNames) {
+        if(packageNames == null || packageNames.size() != 1)
+            return "select exactly one YSLZM application";
+        String packageName = packageNames.iterator().next();
+        if(packageName == null || packageName.trim().isEmpty())
+            return "selected YSLZM package is empty";
         return null;
     }
 
     /** Package installation is operationally required; version and signer are not blockers. */
     public static String validateInstalledTargets(Context context, Set<String> packageNames) {
-        String selectionError = validateTargetSelection(packageNames);
+        return validateInstalledTargets(context, packageNames, false);
+    }
+
+    /** Explicitly selected packages may use any visible channel; protocol matching remains fail-closed. */
+    public static String validateInstalledTargets(Context context, Set<String> packageNames,
+                                                  boolean allowCustomPackage) {
+        String selectionError = validateSelectionShape(packageNames);
         if(selectionError != null)
             return selectionError;
 
         for(String packageName : packageNames) {
+            final PackageInfo info;
             try {
-                context.getPackageManager().getPackageInfo(packageName, 0);
+                info = context.getPackageManager().getPackageInfo(packageName, 0);
             } catch(PackageManager.NameNotFoundException error) {
                 return packageName + ": application is not installed";
+            } catch(RuntimeException error) {
+                return packageName + ": package information is unavailable";
             }
+            if(!allowCustomPackage && !isLikelyTarget(context.getPackageManager(), packageName,
+                    info.applicationInfo))
+                return packageName + ": application identity does not match Life Makeover";
         }
         return null;
+    }
+
+    /** Prevents a legacy/stale custom filter from silently targeting an unrelated app. */
+    public static String validateCustomTargetConfirmation(String source,
+                                                          String confirmedPackage,
+                                                          Set<String> packageNames) {
+        if(!Prefs.YKA_TARGET_SOURCE_CUSTOM.equals(source))
+            return null;
+        String shapeError = validateSelectionShape(packageNames);
+        if(shapeError != null)
+            return shapeError;
+        String selected = packageNames.iterator().next();
+        if(!selected.equals(confirmedPackage))
+            return selected + ": custom target must be selected again in this version";
+        return null;
+    }
+
+    /** Android VPN allowlists are UID-based, so shared UIDs cannot be isolated by package. */
+    public static boolean hasOtherPackagesForUid(String selectedPackage,
+                                                 String[] packagesForUid) {
+        if(selectedPackage == null || packagesForUid == null)
+            return false;
+        for(String packageName : packagesForUid) {
+            if(packageName != null && !selectedPackage.equals(packageName))
+                return true;
+        }
+        return false;
+    }
+
+    static boolean isLikelyPackageName(String packageName) {
+        if(packageName == null)
+            return false;
+        String normalized = packageName.trim().toLowerCase(Locale.ROOT);
+        return TARGET_PACKAGE_PATTERN.matcher(normalized).find();
+    }
+
+    static boolean isLikelyLabel(CharSequence label) {
+        if(label == null)
+            return false;
+        String normalized = label.toString().trim().toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ");
+        return normalized.equals("以闪亮之名")
+                || normalized.equals("life makeover");
+    }
+
+    private static boolean isLikelyTarget(PackageManager manager, String packageName,
+                                          ApplicationInfo application) {
+        if(isLikelyPackageName(packageName))
+            return true;
+        if(application == null)
+            return false;
+        try {
+            return isLikelyLabel(manager.getApplicationLabel(application));
+        } catch(RuntimeException error) {
+            Log.w(TAG, packageName + ": could not read application label: "
+                    + error.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean isAutoDiscoverableTarget(PackageManager manager,
+                                                     String packageName,
+                                                     ApplicationInfo application) {
+        if(OFFICIAL_PACKAGE.equals(packageName))
+            return true;
+        if(!isLikelyTarget(manager, packageName, application))
+            return false;
+        try {
+            return manager.getLaunchIntentForPackage(packageName) != null;
+        } catch(RuntimeException error) {
+            Log.w(TAG, packageName + ": could not verify launcher activity: "
+                    + error.getMessage());
+            return false;
+        }
     }
 
     /** Report unrecognized future channels or versions without preventing capture. */
@@ -106,10 +260,12 @@ public final class YkaTargetApps {
                 info = manager.getPackageInfo(packageName, 0);
             } catch(PackageManager.NameNotFoundException error) {
                 return packageName + ": package information is unavailable";
+            } catch(RuntimeException error) {
+                return packageName + ": package inspection failed";
             }
             try {
                 currentSigner = signerIdentity(manager, packageName);
-            } catch(PackageManager.NameNotFoundException | IllegalStateException error) {
+            } catch(PackageManager.NameNotFoundException | RuntimeException error) {
                 Log.w(TAG, packageName + ": could not read signing information: "
                         + error.getMessage());
             }

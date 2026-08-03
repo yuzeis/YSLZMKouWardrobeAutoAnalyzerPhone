@@ -5,9 +5,23 @@ import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
 import org.junit.Test;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
+import java.util.concurrent.CancellationException;
 import static org.junit.Assert.*;
 
 public class YkaContentResolverTest {
+    @Test public void interruptedContentResolutionPropagatesCancellation() {
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(CancellationException.class, () -> YkaContentResolver.resolve(
+                    Arrays.asList(YkaProtocol.normalizedFrame(0,
+                            YkaBusiness.FASHION_INFO, proto(field(1, 1)), "mppc")),
+                    Arrays.<YkaProtocol.CompactFrame>asList(),
+                    YkaCompatibilityProfile.builtIn()));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     @Test public void shiftedOpcodeUsesContentFallback() {
         byte[] detail = proto(field(1, 123));
         byte[] body = proto(fieldBytes(2, detail), field(32, 0));
@@ -19,13 +33,24 @@ public class YkaContentResolverTest {
         assertEquals(YkaBusiness.FASHION_INFO, result.serverFrames.get(0).getTypeId());
     }
 
-    @Test public void configuredOpcodeWithDifferentUniqueContentFallsBack() {
+    @Test public void ackShapedUnknownClientFrameNeedsWardrobeEvidence() {
         byte[] ack = proto(field(2, 0));
         YkaProtocol.CompactFrame configuredWardrobe = YkaProtocol.normalizedFrame(
                 0, YkaBusiness.FASHION_INFO, ack, "mppc");
         YkaContentResolver.Result result = YkaContentResolver.resolve(
                 Arrays.<YkaProtocol.CompactFrame>asList(),
                 Arrays.asList(configuredWardrobe),
+                YkaCompatibilityProfile.builtIn());
+        assertTrue(result.clientFrames.isEmpty());
+    }
+
+    @Test public void shiftedAckCanUseFallbackAfterWardrobeEvidence() {
+        byte[] wardrobe = proto(fieldBytes(2, proto(field(1, 123))), field(32, 0));
+        byte[] ack = proto(field(2, 0));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(YkaProtocol.normalizedFrame(
+                        0, YkaBusiness.FASHION_INFO, wardrobe, "mppc")),
+                Arrays.asList(YkaProtocol.normalizedFrame(1, 9001, ack, "mppc")),
                 YkaCompatibilityProfile.builtIn());
         assertEquals("content_fallback", result.mode);
         assertEquals(YkaBusiness.FASHION_INFO_ACK,
@@ -91,10 +116,46 @@ public class YkaContentResolverTest {
                 result.clientFrames.get(0).getTypeId());
     }
 
+    @Test public void shiftedAckCannotBorrowWardrobeEvidenceFromAnotherFlow() {
+        byte[] wardrobe = proto(fieldBytes(2, proto(field(1, 123))), field(32, 0));
+        byte[] ack = proto(field(2, 0));
+        YkaContentResolver.Result result = YkaContentResolver.resolveByFlow(
+                Arrays.asList(
+                        Arrays.asList(YkaProtocol.normalizedFrame(
+                                0, 9000, wardrobe, "mppc")),
+                        Arrays.<YkaProtocol.CompactFrame>asList()),
+                Arrays.asList(
+                        Arrays.<YkaProtocol.CompactFrame>asList(),
+                        Arrays.asList(YkaProtocol.normalizedFrame(
+                                1, 9001, ack, "mppc"))),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals(1, result.serverFrames.size());
+        assertTrue(result.clientFrames.isEmpty());
+    }
+
+    @Test public void wrongProfileShapeCannotSuppressCorrectContentFallback() {
+        byte[] wrongButValidProtobuf = proto(field(9, 1));
+        byte[] wardrobe = proto(fieldBytes(2, proto(field(1, 123))),
+                field(32, 0));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.FASHION_INFO,
+                                wrongButValidProtobuf, "mppc"),
+                        YkaProtocol.normalizedFrame(1, 9001, wardrobe, "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("content_fallback", result.mode);
+        assertEquals(1, result.serverFrames.size());
+        assertTrue(result.serverFrames.get(0).getTransport()
+                .startsWith("content_fallback:"));
+    }
+
     @Test public void twoFallbackOpcodesForOneSemanticFailClosed() {
+        byte[] wardrobe = proto(fieldBytes(2, proto(field(1, 123))), field(32, 0));
         byte[] ack = proto(field(2, 0));
         YkaContentResolver.Result result = YkaContentResolver.resolve(
-                Arrays.<YkaProtocol.CompactFrame>asList(), Arrays.asList(
+                Arrays.asList(YkaProtocol.normalizedFrame(
+                        0, YkaBusiness.FASHION_INFO, wardrobe, "mppc")), Arrays.asList(
                         YkaProtocol.normalizedFrame(0, 9001, ack, "mppc"),
                         YkaProtocol.normalizedFrame(1, 9002, ack, "mppc")),
                 YkaCompatibilityProfile.builtIn());
@@ -109,6 +170,83 @@ public class YkaContentResolverTest {
                         new byte[]{0x12, 0x05, 0x01}, "mppc")),
                 Arrays.<YkaProtocol.CompactFrame>asList(), YkaCompatibilityProfile.builtIn());
         assertTrue(result.serverFrames.isEmpty());
+    }
+
+    @Test public void configuredCompleteWrongPayloadIsNeverValidatedProfile() {
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(YkaProtocol.normalizedFrame(0,
+                        YkaBusiness.FASHION_INFO, proto(field(1, 1)), "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile_unvalidated", result.mode);
+        assertEquals(1, result.serverFrames.size());
+        assertTrue(result.serverFrames.get(0).getTransport()
+                .startsWith("profile_unvalidated:"));
+    }
+
+    @Test public void laterValidatedProfileRecoversEarlierInvalidSnapshot() {
+        byte[] bad = proto(field(1, 1));
+        byte[] good = proto(fieldBytes(2, proto(field(1, 7))), field(32, 0));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.FASHION_INFO,
+                                bad, "mppc"),
+                        YkaProtocol.normalizedFrame(10, YkaBusiness.FASHION_INFO,
+                                good, "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile", result.mode);
+        assertEquals(2, result.serverFrames.size());
+        assertTrue(result.serverFrames.get(0).getTransport()
+                .startsWith("profile_recovered:"));
+        assertArrayEquals(good, result.serverFrames.get(1).getPayload());
+    }
+
+    @Test public void laterInvalidProfileStillFailsClosed() {
+        byte[] good = proto(fieldBytes(2, proto(field(1, 7))), field(32, 0));
+        byte[] bad = proto(field(1, 1));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.FASHION_INFO,
+                                good, "mppc"),
+                        YkaProtocol.normalizedFrame(10, YkaBusiness.FASHION_INFO,
+                                bad, "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile_unvalidated", result.mode);
+        assertEquals(2, result.serverFrames.size());
+    }
+
+    @Test public void explicitBusinessErrorDoesNotInvalidateEarlierSnapshot() {
+        byte[] good = proto(field(2, 1), field(6, 25571), field(6, 1), field(6, 0));
+        byte[] error = proto(field(2, 1), field(3, 12));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.PHOTO_OPERATE_RE,
+                                good, "mppc"),
+                        YkaProtocol.normalizedFrame(10, YkaBusiness.PHOTO_OPERATE_RE,
+                                error, "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile", result.mode);
+        assertEquals(2, result.serverFrames.size());
+        assertTrue(result.serverFrames.get(1).getTransport()
+                .startsWith("profile_ignored_error:"));
+    }
+
+    @Test public void fallbackCannotMaskAnotherUnvalidatedProfileSemantic() {
+        byte[] badLottery = proto(field(9, 1));
+        byte[] wardrobe = proto(fieldBytes(2, proto(field(1, 7))), field(32, 0));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(
+                Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.LUCKYDRAW_OPERATE_RE,
+                                badLottery, "mppc"),
+                        YkaProtocol.normalizedFrame(10, 9001, wardrobe, "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile_unvalidated", result.mode);
+        assertTrue(result.serverFrames.stream().anyMatch(frame ->
+                frame.getTransport().startsWith("content_fallback:")));
     }
 
     @Test public void directionDoesNotPolluteConfiguredSemantics() {

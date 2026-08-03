@@ -11,6 +11,8 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.util.AtomicFile;
 
+import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -23,7 +25,7 @@ import java.util.regex.Pattern;
 
 /** Durable current/previous/builtin configuration chain with rollback protection. */
 public final class YkaConfigStore {
-    private static final Object FILE_LOCK = new Object();
+    private static final Object FILE_LOCK = YkaConfigDictionaryPairStore.FILE_LOCK;
     private static final String BUILTIN_ASSET = "yka/YKAConfigBuiltin.json";
     private static final String TRUST_ASSET = "yka/YKAConfigTrust.json";
     private static final Pattern VALID_ETAG = Pattern.compile(
@@ -80,9 +82,12 @@ public final class YkaConfigStore {
     public YkaConfigBundle snapshot() {
         synchronized(FILE_LOCK) {
             long now = clock.getAsLong();
-            YkaConfigBundle current = verifyFile(file("current.json"), now, false);
+            long highest = highestKnownVersion(now);
+            YkaConfigBundle current = verifyFileAtOrAbove(file("current.json"), now,
+                    highest);
             if(current != null) return current;
-            YkaConfigBundle previous = verifyFile(file("previous.json"), now, false);
+            YkaConfigBundle previous = verifyFileAtOrAbove(file("previous.json"), now,
+                    highest);
             if(previous != null) return previous;
             return verifyOrThrow(builtinBytes, now, true);
         }
@@ -134,6 +139,81 @@ public final class YkaConfigStore {
                     candidate.configVersion()).getBytes(StandardCharsets.US_ASCII));
             return true;
         }
+    }
+
+    /** Return the exact verified document identified by a pair manifest. */
+    byte[] documentBytesByIdentity(String configId, long configVersion,
+                                   String payloadSha) {
+        if(configId == null || configId.isEmpty() || configVersion < 1
+                || payloadSha == null || payloadSha.isEmpty())
+            return null;
+        synchronized(FILE_LOCK) {
+            long now = clock.getAsLong();
+            for(String name : new String[]{"current.json", "previous.json"}) {
+                byte[] bytes = readFileBounded(file(name),
+                        YkaConfigVerifier.MAX_BUNDLE_BYTES);
+                YkaConfigBundle candidate = verifyBytes(bytes, now, false);
+                if(sameIdentity(candidate, configId, configVersion, payloadSha))
+                    return bytes;
+            }
+            YkaConfigBundle builtin = verifyOrThrow(builtinBytes, now, true);
+            return sameIdentity(builtin, configId, configVersion, payloadSha)
+                    ? builtinBytes.clone() : null;
+        }
+    }
+
+    YkaConfigBundle builtinSnapshot() {
+        synchronized(FILE_LOCK) {
+            return verifyOrThrow(builtinBytes, clock.getAsLong(), true);
+        }
+    }
+
+    long rollbackFloor() {
+        synchronized(FILE_LOCK) {
+            return highestKnownVersion(clock.getAsLong());
+        }
+    }
+
+    YkaConfigBundle findByIdentity(String configId, long configVersion,
+                                   String payloadSha) {
+        if(configId == null || configId.isEmpty() || configVersion < 1
+                || payloadSha == null || payloadSha.isEmpty())
+            return null;
+        synchronized(FILE_LOCK) {
+            long now = clock.getAsLong();
+            for(String name : new String[]{"current.json", "previous.json"}) {
+                YkaConfigBundle candidate = verifyFile(file(name), now, false);
+                if(sameIdentity(candidate, configId, configVersion, payloadSha))
+                    return candidate;
+            }
+            YkaConfigBundle builtin = verifyOrThrow(builtinBytes, now, true);
+            return sameIdentity(builtin, configId, configVersion, payloadSha)
+                    ? builtin : null;
+        }
+    }
+
+    /** Verify a candidate and ensure its catalog matches the standalone C1 dictionary. */
+    YkaConfigBundle validateCandidatePairing(byte[] candidateBytes,
+                                             YkaC1Dictionary dictionary) {
+        if(dictionary == null)
+            throw new IllegalArgumentException("C1 dictionary is unavailable");
+        YkaConfigBundle candidate = verifyOrThrow(candidateBytes,
+                clock.getAsLong(), false);
+        validatePairing(candidate, dictionary);
+        return candidate;
+    }
+
+    static void validatePairing(YkaConfigBundle candidate,
+                                YkaC1Dictionary dictionary) {
+        if(candidate == null || dictionary == null)
+            throw new IllegalArgumentException("configuration pair is unavailable");
+        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
+                candidate.compactCatalogJson(), candidate.compactRegistryJson());
+        YkaCompactCodec.Catalog expected = dictionary.catalog(catalog.catalogId());
+        if(!catalog.catalogId().equals(expected.catalogId())
+                || !catalog.contentSha256().equals(expected.contentSha256()))
+            throw new IllegalArgumentException(
+                    "configuration compact catalog does not match C1 dictionary");
     }
 
     public String etag() {
@@ -189,6 +269,13 @@ public final class YkaConfigStore {
         return verifyBytes(bytes, now, allowExpired);
     }
 
+    private YkaConfigBundle verifyFileAtOrAbove(File source, long now,
+                                                 long minimumVersion) {
+        YkaConfigBundle candidate = verifyFile(source, now, false);
+        return candidate != null && candidate.configVersion() >= minimumVersion
+                ? candidate : null;
+    }
+
     private YkaConfigBundle verifyBytes(byte[] bytes, long now,
                                         boolean allowExpired) {
         if(bytes == null) return null;
@@ -197,6 +284,13 @@ public final class YkaConfigStore {
         } catch(RuntimeException ignored) {
             return null;
         }
+    }
+
+    private static boolean sameIdentity(YkaConfigBundle value, String configId,
+                                        long configVersion, String payloadSha) {
+        return value != null && value.configVersion() == configVersion
+                && value.configId().equals(configId)
+                && value.signedPayloadSha256().equals(payloadSha);
     }
 
     private YkaConfigBundle verifyOrThrow(byte[] bytes, long now,

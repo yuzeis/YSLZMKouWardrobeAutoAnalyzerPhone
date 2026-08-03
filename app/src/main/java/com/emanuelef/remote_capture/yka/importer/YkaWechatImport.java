@@ -1,6 +1,7 @@
 package com.emanuelef.remote_capture.yka.importer;
 
 import com.google.gson.*;
+import com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -99,6 +100,11 @@ public final class YkaWechatImport {
     public static ImportResult generateImportCodeFromReport(String reportJson, String catalogJson) {
         return generateImportCodeFromReport(obj(JsonParser.parseString(reportJson), "report"), catalogJson);
     }
+    public static ImportResult generateImportCodeFromReport(JsonObject report, String catalogJson, boolean compatibilityMode) {
+        JsonObject projected = YkaCompatibilityMode.apply(report, compatibilityMode);
+        if (YkaCompatibilityMode.isCompatibilityReport(projected)) return generateCompatibility(projected, catalogJson, 261);
+        return generateImportCodeFromReport(projected, catalogJson, 261, null, false);
+    }
     /** allowPartial only maps unresolved pool status to 0; it never bypasses report evidence gates. */
     public static ImportResult generateImportCodeFromReport(JsonObject report,String catalogJson,int width,Map<String,Boolean> backgroundOwnership,boolean allowPartial){
         if(width<120||width>1200)throw err("详情图宽度必须在120到1200之间");
@@ -132,6 +138,31 @@ public final class YkaWechatImport {
         for(Pool p:pools){ if(p.bg){boolean own=false; if(!(p.o.has("unavailable_in_installed_version")&&p.o.get("unavailable_in_installed_version").getAsBoolean())) {if(shotIds!=null)own=matchesOwnedByCatalogIds(shotIds,p.o,"shot_src_ids"); else throw err("命令740背景资源快照不完整，拒绝把未知所有权写成未拥有");} records.add(new ImportRecord(p.key,own?1:0,0,true,null)); continue; }
             boolean known=p.o.has("mapping_confidence")&&VERIFIED.contains(p.o.get("mapping_confidence").getAsString()); boolean main=mainItemOwned(p.o,owned); boolean metadata=statusMetadataComplete(p.o); Integer status=null; if(main&&metadata) status=inferPoolStatus(p.o,owned,fashionRecords,fullSetOwned(p.o,owned)); else if(!main&&known) status=0; if(status==null&&!allowPartial)throw err("普通池状态无法确定："+p.key); if(status==null){status=0; warnings.add("状态未确定，保守输出0："+p.key);} List<Integer> pts=markCoordinates(p.o,owned,width); records.add(new ImportRecord(p.key,draws.containsKey(p.key)?draws.get(p.key):0,status,false,pts)); }
         JsonArray rows=new JsonArray(); for(ImportRecord r:records)rows.add(r.row()); String code=rows.toString(); validateImportCode(code,new HashSet<>(keys(pools)),true); return new ImportResult(code,records,warnings);
+    }
+    private static ImportResult generateCompatibility(JsonObject report, String catalogJson, int width) {
+        if(width<120||width>1200)throw err("详情图宽度必须在120到1200之间");
+        List<Pool> pools=loadPoolCatalog(catalogJson);
+        JsonObject verdict=report.has("verdict")&&report.get("verdict").isJsonObject()?report.getAsJsonObject("verdict"):new JsonObject();
+        if(!"readable".equals(primitive(report,"analysis_status"))||!bool(report,"export_allowed")||verdict.has("blockers")&&verdict.getAsJsonArray("blockers").size()>0)throw err("报告仍包含不可放宽的阻断项");
+        JsonObject cov=obj(report.get("data_coverage"),"data_coverage"); JsonObject wardrobe=obj(cov.get("wardrobe_presence"),"wardrobe_presence");
+        JsonObject catalog=obj(obj(JsonParser.parseString(catalogJson),"catalog").get("game_catalog"),"game_catalog");
+        JsonObject wc=wardrobe.has("catalog")&&wardrobe.get("catalog").isJsonObject()?wardrobe.getAsJsonObject("catalog"):null;
+        if(wc==null||!"loaded".equals(primitive(wc,"status")))throw err("报告的游戏服装目录未成功加载");
+        String expectedSha=firstString(catalog,"sha256");
+        String reportSha=firstString(wc,"sha256","catalog_sha256");
+        if(expectedSha==null||reportSha==null||!expectedSha.equalsIgnoreCase(reportSha))throw err("游戏服装目录 SHA 缺失或不匹配");
+        if(catalogCount(wc)!=catalogCount(catalog))throw err("服装目录数量不匹配");
+        List<String> warnings=new ArrayList<>(); warnings.add("兼容模式：衣柜证据不完整，缺失或冲突的值按0输出；冲突采用最后一个成功解析值。");
+        Map<String,Long> draws=drawCountsCompatibility(cov,pools,warnings);
+        Map<Long,FashionRecord> fashionRecords=new HashMap<>(); Set<Long> owned=ownedIdsCompatibility(wardrobe,fashionRecords,warnings); Set<Long> shotIds=shotSnapshotIdsCompatibility(cov.get("shot_src_unlocks"),warnings);
+        List<ImportRecord> records=new ArrayList<>();
+        for(Pool p:pools){
+            if(p.bg){boolean own=shotIds!=null&&matchesOwnedByCatalogIds(shotIds,p.o,"shot_src_ids");records.add(new ImportRecord(p.key,own?1:0,0,true,null));continue;}
+            int status=0; try{if(mainItemOwned(p.o,owned)&&statusMetadataComplete(p.o))status=inferPoolStatus(p.o,owned,fashionRecords,fullSetOwned(p.o,owned));}catch(RuntimeException ignored){}
+            List<Integer> points;try{points=markCoordinates(p.o,owned,width);}catch(RuntimeException ignored){points=Collections.emptyList();}
+            records.add(new ImportRecord(p.key,draws.containsKey(p.key)?draws.get(p.key):0,status,false,points));
+        }
+        JsonArray rows=new JsonArray();for(ImportRecord r:records)rows.add(r.row());String code=rows.toString();validateImportCode(code,new HashSet<>(keys(pools)),true);return new ImportResult(code,records,warnings);
     }
     private static long catalogCount(JsonObject catalog){
         JsonElement e=catalog.has("fashion_catalog_count")?catalog.get("fashion_catalog_count"):catalog.get("catalog_fashion_count");
@@ -231,13 +262,21 @@ public final class YkaWechatImport {
     }
     private static void validateShotEvidence(JsonObject shot){
         String status=primitive(shot,"status");
+        long observedFrames=num(shot.get("observed_frames"),1,MAX_SAFE_INTEGER,
+                "shot observed_frames");
+        long completeFrames=num(shot.get("complete_frames"),1,MAX_SAFE_INTEGER,
+                "shot complete_frames");
+        long ignoredFrames=shot.has("ignored_frames")
+                ? num(shot.get("ignored_frames"),0,MAX_SAFE_INTEGER,
+                        "shot ignored_frames")
+                : observedFrames-1;
         if((!"observed_present".equals(status)&&!"observed_absent".equals(status))
                 ||!bool(shot,"snapshot_observed")||!bool(shot,"snapshot_complete")
                 ||!bool(shot,"completeness")
                 ||num(shot.get("source_command"),740,740,"shot source_command")!=740
                 ||num(shot.get("op_type"),1,1,"shot op_type")!=1
-                ||num(shot.get("observed_frames"),1,1,"shot observed_frames")!=1
-                ||num(shot.get("complete_frames"),1,1,"shot complete_frames")!=1)
+                ||completeFrames>observedFrames
+                ||ignoredFrames!=observedFrames-1)
             throw err("740背景资源快照不完整");
         if(!"gp_photo_operate_re.param3 (protobuf field 6 triples)".equals(
                 primitive(shot,"source_field")))
@@ -252,6 +291,8 @@ public final class YkaWechatImport {
         if(frames.size()!=1)throw err("740背景资源快照帧数无效");
         JsonObject frame=obj(frames.get(0),"shot frame");
         if(!bool(frame,"complete")||bool(frame,"field6_error")
+                ||num(frame.get("frame_offset"),0,MAX_SAFE_INTEGER,
+                        "frame offset")<0
                 ||num(frame.get("source_command"),740,740,"frame source_command")!=740
                 ||num(frame.get("source_field"),6,6,"frame source_field")!=6
                 ||num(frame.get("op_type"),1,1,"frame op_type")!=1)
@@ -303,6 +344,44 @@ public final class YkaWechatImport {
         }
         return s;
     }
+    private static Set<Long> ownedIdsCompatibility(JsonObject w,Map<Long,FashionRecord> records,List<String> warnings){
+        Set<Long> out=new LinkedHashSet<>(); JsonElement raw=w.get("fashions");
+        if(raw==null||!raw.isJsonArray()){warnings.add("衣柜服装列表缺失，普通池状态按0输出。");return out;}
+        for(JsonElement e:raw.getAsJsonArray()){
+            if(!e.isJsonObject())continue; JsonObject o=e.getAsJsonObject(); if(o.has("kind")&&!"standard".equals(primitive(o,"kind")))continue;
+            if(!booleanPrimitive(o,"owned")||!booleanPrimitive(o,"ui_owned"))continue; String k=firstString(o,"fashion_index","fashion_id"); long id;
+            try{id=Long.parseLong(k==null?"":k);}catch(RuntimeException ignored){continue;} if(id<=0)continue;
+            if(bool(o,"owned")&&bool(o,"ui_owned")){
+                out.remove(id); out.add(id); records.put(id,new FashionRecord(intOrNull(o,"unlocked_plate_count"),intOrNull(o,"unlocked_plate_mask"),intOrNull(o,"evolution")));
+            }else{
+                out.remove(id); records.remove(id);
+            }
+        }
+        return out;
+    }
+    private static Map<String,Long> drawCountsCompatibility(JsonObject coverage,List<Pool> pools,List<String> warnings){
+        JsonElement raw=coverage.get("draw_count"); if(raw==null||!raw.isJsonObject()){warnings.add("未观测到抽数快照，抽数按0输出。");return Collections.emptyMap();}
+        JsonObject draw=raw.getAsJsonObject(); Map<String,Long> out=new LinkedHashMap<>();
+        Map<String,List<String>> keysById=new LinkedHashMap<>(); Set<String> knownKeys=new HashSet<>();
+        for(Pool pool:pools){
+            if(pool.bg)continue; knownKeys.add(pool.key);
+            if(pool.o.has("lottery_pool_id")&&!pool.o.get("lottery_pool_id").isJsonNull()){
+                try{long id=num(pool.o.get("lottery_pool_id"),1,MAX_SAFE_INTEGER,"卡池目录 lottery_pool_id");keysById.computeIfAbsent(Long.toString(id),ignored->new ArrayList<>()).add(pool.key);}catch(RuntimeException ignored){}
+            }
+        }
+        JsonElement by=draw.get("by_pool_id");
+        if(by!=null&&by.isJsonObject())for(Map.Entry<String,JsonElement> e:by.getAsJsonObject().entrySet()){
+            try{long id=Long.parseLong(e.getKey());if(id<=0)continue;long value=num(e.getValue(),0,MAX_SAFE_INTEGER,"抽数");List<String> keys=keysById.get(Long.toString(id));if(keys!=null)for(String key:keys)out.put(key,value);}catch(RuntimeException ignored){}
+        }
+        JsonElement byKey=draw.get("by_pool_key");
+        if(byKey!=null&&byKey.isJsonObject())for(Map.Entry<String,JsonElement> e:byKey.getAsJsonObject().entrySet()){
+            if(!knownKeys.contains(e.getKey())||out.containsKey(e.getKey()))continue;
+            try{out.put(e.getKey(),num(e.getValue(),0,MAX_SAFE_INTEGER,"抽数"));}catch(RuntimeException ignored){}
+        }
+        if(out.isEmpty())warnings.add("抽数快照缺失或冲突，普通池抽数按0输出。");
+        return out;
+    }
+    private static boolean booleanPrimitive(JsonObject object,String key){return object.has(key)&&object.get(key).isJsonPrimitive()&&object.getAsJsonPrimitive(key).isBoolean();}
     private static Integer intOrNull(JsonObject o,String key){if(!o.has(key)||!o.get(key).isJsonPrimitive()||!o.get(key).getAsJsonPrimitive().isNumber())return null; try{return o.get(key).getAsInt();}catch(Exception e){return null;}}
     private static boolean mainItemOwned(JsonObject p,Set<Long> owned){if(!VERIFIED.contains(primitive(p,"mapping_confidence")))return false; JsonArray a=p.has("main_fashion_ids")&&p.get("main_fashion_ids").isJsonArray()?p.getAsJsonArray("main_fashion_ids"):new JsonArray(); if(a.size()==0)return false; boolean all="all".equals(primitive(p,"main_requirement")); boolean any=false; for(JsonElement e:a){if(!e.isJsonPrimitive()||!e.getAsJsonPrimitive().isNumber())return false; boolean has=owned.contains(e.getAsLong()); any|=has; if(all&&!has)return false;} return all?true:any;}
     private static List<JsonObject> expandable(JsonObject p){List<JsonObject> out=new ArrayList<>(); if(!p.has("status_fashions")||!p.get("status_fashions").isJsonArray())return out; for(JsonElement e:p.getAsJsonArray("status_fashions")){if(!e.isJsonObject())continue; JsonObject x=e.getAsJsonObject(); if(intVal(x,"fashion_evolution_item_id",0)>0&&intVal(x,"color_plate_count",0)>1)out.add(x);} return out;}
@@ -358,6 +437,29 @@ public final class YkaWechatImport {
             if(triple.get("count").getAsLong()>0)owned.add(triple.get("tmp_id").getAsLong());
         }
         return owned;
+    }
+    private static Set<Long> shotSnapshotIdsCompatibility(JsonElement raw,List<String> warnings){
+        if(raw==null||!raw.isJsonObject()){warnings.add("背景快照缺失，背景所有权按0输出。");return null;}
+        Map<Long,Long> latest=new LinkedHashMap<>();
+        JsonObject shot=raw.getAsJsonObject();JsonElement records=shot.get("records");
+        if(records!=null&&records.isJsonArray())for(JsonElement re:records.getAsJsonArray()){
+            if(!re.isJsonObject())continue;JsonObject record=re.getAsJsonObject();
+            if(!bool(record,"complete")||intVal(record,"source_command",-1)!=740
+                    ||intVal(record,"op_type",-1)!=1||bool(record,"field6_error"))continue;
+            JsonElement errcode=record.get("errcode");
+            if(errcode!=null&&!errcode.isJsonNull()){
+                try{if(num(errcode,0,Integer.MAX_VALUE,"背景快照 errcode")!=0)continue;}catch(RuntimeException ignored){continue;}
+            }
+            JsonElement triples=record.get("triples");if(triples==null||!triples.isJsonArray())continue;
+            Map<Long,Long> decoded=new LinkedHashMap<>();boolean valid=true;
+            for(JsonElement te:triples.getAsJsonArray()){
+                if(!te.isJsonObject()){valid=false;break;}JsonObject t=te.getAsJsonObject();
+                try{String idValue=firstString(t,"tmp_id","id");long id=Long.parseLong(idValue==null?"":idValue);long count=num(t.get("count"),0,Integer.MAX_VALUE,"背景资源 count");num(t.get("unlock_time"),0,MAX_SAFE_INTEGER,"背景资源 unlock_time");if(id<=0||id>Integer.MAX_VALUE){valid=false;break;}decoded.put(id,count);}catch(RuntimeException ignored){valid=false;break;}
+            }
+            if(valid)latest.putAll(decoded);
+        }
+        Set<Long> owned=new LinkedHashSet<>();for(Map.Entry<Long,Long> entry:latest.entrySet())if(entry.getValue()>0)owned.add(entry.getKey());
+        if(latest.isEmpty())warnings.add("背景资源记录缺失或冲突，背景所有权按0输出。"); return latest.isEmpty()?null:owned;
     }
     private static boolean zeroPartialFlag(JsonElement value){
         if(value==null||!value.isJsonPrimitive())return false;

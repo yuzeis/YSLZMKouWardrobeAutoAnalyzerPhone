@@ -21,8 +21,11 @@ package com.emanuelef.remote_capture.activities;
 
 import android.Manifest;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -37,6 +40,7 @@ import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.ActionBarDrawerToggle;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.widget.Toolbar;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.pm.PackageInfoCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.GravityCompat;
@@ -52,11 +56,13 @@ import androidx.viewpager2.widget.ViewPager2;
 
 import android.os.Build;
 import android.os.Bundle;
+import android.text.format.Formatter;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.CheckBox;
 import android.widget.TextView;
 
@@ -86,10 +92,17 @@ import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureController;
 import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
+import com.emanuelef.remote_capture.yka.export.YkaClipboard;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
 import com.emanuelef.remote_capture.yka.help.YkaCompressionGuideActivity;
 import com.emanuelef.remote_capture.yka.pipeline.YkaAnalyzeActivity;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticsActivity;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
+import com.emanuelef.remote_capture.yka.upload.YkaCollectorEndpoint;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadConsent;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadReceiptStore;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadService;
 import com.google.android.material.navigation.NavigationView;
 import com.google.android.material.tabs.TabLayout;
 import com.google.android.material.tabs.TabLayoutMediator;
@@ -98,7 +111,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -116,8 +131,22 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private CaptureHelper mCapHelper;
     private AlertDialog mPcapLoadDialog;
     private AlertDialog mYkaAutoSuccessDialog;
+    private AlertDialog mYkaUploadReceiptDialog;
+    private boolean mYkaAutoClipboardConfirmed;
+    private boolean mYkaUploadReceiverRegistered;
+    private View mYkaClipboardFocusView;
+    private ViewTreeObserver.OnWindowFocusChangeListener
+            mYkaClipboardFocusListener;
+    private int mYkaClipboardHandoffGeneration;
+    private boolean mYkaClipboardHandoffInProgress;
+    private boolean mYkaUploadClipboardCopyRequested;
     private Uri mPcapUri;
     private ExecutorService mPcapExecutor;
+    private final BroadcastReceiver mYkaUploadReceiptReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            showPendingYkaUploadReceipt();
+        }
+    };
 
     // helps detecting duplicate state reporting of STOPPED in MutableLiveData
     private boolean mWasStarted = false;
@@ -128,12 +157,15 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private boolean mDecryptPcap = false;
 
     private static final String TAG = "Main";
+    private static final long YKA_CLIPBOARD_VERIFY_DELAY_MS = 120L;
+    private static final long[] YKA_CLIPBOARD_RETRY_DELAYS_MS = {
+            150L, 350L, 750L, 1500L
+    };
     private static final String PREF_YKA_VPN_DISCLOSURE_VERSION =
             "yka_vpn_disclosure_version";
     private static final String PREF_YKA_VPN_DISCLOSURE_ACCEPTED_AT =
             "yka_vpn_disclosure_accepted_at";
-    private static final int YKA_VPN_DISCLOSURE_VERSION = 1;
-
+    private static final int YKA_VPN_DISCLOSURE_VERSION = 3;
     private static final int POS_STATUS = 0;
     private static final int POS_CONNECTIONS = 1;
     private static final int TOTAL_COUNT = 2;
@@ -184,6 +216,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
             Prefs.refreshAppVersion(mPrefs);
         }
+
+        resumePendingYkaUploads();
 
         mIab = Billing.newInstance(this);
         mIab.setLicense(mIab.getLicense());
@@ -252,10 +286,13 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     if(!settings.decryption_rules_json.isBlank())
                         PCAPdroid.getInstance().getDecryptionList().reload();
                 } else {
-                    if ((settings != null) && (settings.dump_mode == Prefs.DumpMode.PCAP_FILE)) {
-                        if(YkaAutoCaptureStore.consumePcapDialogSuppression(this))
+                    if ((settings != null) && settings.yka_capture) {
+                        boolean suppressPcapDialog =
+                                YkaAutoCaptureStore.consumePcapDialogSuppression(this);
+                        if(YkaAutoCaptureStore.isPending(this))
                             showPendingYkaAutoCaptureSuccess();
-                        else
+                        else if(settings.dump_mode == Prefs.DumpMode.PCAP_FILE
+                                && !suppressPcapDialog)
                             showPcapActionDialog();
 
                         // will export the keylogfile after saving/sharing pcap
@@ -270,6 +307,41 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         });
     }
 
+    private void resumePendingYkaUploads() {
+        Context application = getApplicationContext();
+        Thread recovery = new Thread(() -> {
+            int resumed = YkaUploadService.retryAllPending(application);
+            if(resumed > 0)
+                Log.i(TAG, "Resumed " + resumed + " pending YKA diagnostic upload(s)");
+        }, "YkaUploadRecovery");
+        recovery.start();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            ContextCompat.registerReceiver(this, mYkaUploadReceiptReceiver,
+                    new IntentFilter(YkaUploadService.ACTION_UPLOAD_RESULT_AVAILABLE),
+                    ContextCompat.RECEIVER_NOT_EXPORTED);
+            mYkaUploadReceiverRegistered = true;
+        } catch(RuntimeException error) {
+            Log.w(TAG, "Could not register upload receipt signal: " + error);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        if(mYkaUploadReceiverRegistered) {
+            try { unregisterReceiver(mYkaUploadReceiptReceiver); }
+            catch(RuntimeException error) {
+                Log.w(TAG, "Could not unregister upload receipt signal: " + error);
+            }
+            mYkaUploadReceiverRegistered = false;
+        }
+        super.onStop();
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -280,8 +352,14 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         mCapHelper = null;
         if(mYkaAutoSuccessDialog != null) {
+            cancelYkaClipboardHandoff();
+            detachYkaClipboardFocusListener();
             mYkaAutoSuccessDialog.dismiss();
             mYkaAutoSuccessDialog = null;
+        }
+        if(mYkaUploadReceiptDialog != null) {
+            mYkaUploadReceiptDialog.dismiss();
+            mYkaUploadReceiptDialog = null;
         }
     }
 
@@ -304,6 +382,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         checkPaidDrawerEntries();
         showPendingYkaAutoCaptureSuccess();
+        showPendingYkaUploadReceipt();
     }
 
     private void setupNavigationDrawer() {
@@ -636,6 +715,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         } else if(id == R.id.open_log) {
             Intent intent = new Intent(MainActivity.this, LogviewActivity.class);
             startActivity(intent);
+        } else if(id == R.id.yka_diagnostics) {
+            startActivity(new Intent(MainActivity.this, YkaDiagnosticsActivity.class));
         } else if (id == R.id.action_stats) {
             if(mState == AppState.running) {
                 Intent intent = new Intent(MainActivity.this, StatsActivity.class);
@@ -820,6 +901,17 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void doStartCaptureService(String input_pcap_path) {
+        doStartCaptureService(input_pcap_path, 0L,
+                "", 0, "", 0, 0);
+    }
+
+    private void doStartCaptureService(String input_pcap_path,
+                                       long ykaUploadConsentAcceptedAt,
+                                       String consentedPrimaryHost,
+                                       int consentedPrimaryPort,
+                                       String consentedFallbackHost,
+                                       int consentedFallbackPort,
+                                       int uploadDisclosureVersion) {
         if (mCapHelper == null) {
             Log.e(TAG, "Activity destroyed, capture cannot start");
             return;
@@ -838,8 +930,11 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         settings.input_pcap_path = input_pcap_path;
 
         if(input_pcap_path == null) {
-            // YKA analysis requires a lossless, locally recoverable DLT_RAW PCAPNG artifact.
-            settings.dump_mode = Prefs.DumpMode.PCAP_FILE;
+            settings.yka_capture = true;
+            if(settings.dump_mode != Prefs.DumpMode.NONE
+                    && settings.dump_mode != Prefs.DumpMode.PCAP_FILE
+                    && settings.dump_mode != Prefs.DumpMode.TCP_EXPORTER)
+                settings.dump_mode = Prefs.DumpMode.NONE;
             settings.full_payload = false;
             settings.pcapng_format = true;
             settings.dump_extensions = true;
@@ -858,10 +953,19 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             settings.max_pkts_per_flow = 0;
             settings.max_dump_size =
                     YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES;
-            // Capture the complete game session, including patch/download traffic.
-            // The live analyzer retains only profile-located service packets in memory.
             settings.pcap_dump_tcp_port = 0;
-            settings.pcap_name = "YKAPhone-" + System.currentTimeMillis() + ".pcapng";
+            if(settings.dump_mode == Prefs.DumpMode.TCP_EXPORTER) {
+                // Bind capture to the exact endpoint shown in this consent dialog.
+                // Do not re-read mutable generic exporter preferences here.
+                settings.collector_address = consentedPrimaryHost;
+                settings.collector_port = consentedPrimaryPort;
+            }
+            YkaUploadConsent.bind(settings, ykaUploadConsentAcceptedAt,
+                    consentedPrimaryHost, consentedPrimaryPort,
+                    consentedFallbackHost, consentedFallbackPort,
+                    uploadDisclosureVersion);
+            if(settings.dump_mode == Prefs.DumpMode.PCAP_FILE)
+                settings.pcap_name = "YKAPhone-" + System.currentTimeMillis() + ".pcapng";
         }
 
         // to properly show decrypted PCAP files, full payload must be enabled
@@ -870,7 +974,27 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         if(input_pcap_path == null)
             YkaAutoCaptureStore.clearSessionFlags(this);
+        if(input_pcap_path == null)
+            settings.yka_diagnostic_session_id = YkaDiagnosticManager.start(this, settings);
         mCapHelper.startCapture(settings);
+    }
+
+    static boolean isYkaUploadConsentValid(Prefs.DumpMode dumpMode,
+                                            long acceptedAtEpochMs,
+                                            String consentedPrimaryHost,
+                                            int consentedPrimaryPort,
+                                            String consentedFallbackHost,
+                                            int consentedFallbackPort,
+                                            int disclosureVersion,
+                                            String actualPrimaryHost,
+                                            int actualPrimaryPort,
+                                            String actualFallbackHost,
+                                            int actualFallbackPort) {
+        return YkaUploadConsent.isGrantValid(dumpMode, acceptedAtEpochMs,
+                consentedPrimaryHost, consentedPrimaryPort,
+                consentedFallbackHost, consentedFallbackPort,
+                disclosureVersion, actualPrimaryHost, actualPrimaryPort,
+                actualFallbackHost, actualFallbackPort);
     }
 
     private void openLatestYkaExport() {
@@ -880,7 +1004,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     YkaAutoCaptureStore.readVerifiedArtifacts(this);
             intent = YkaExportActivity.createIntent(this, verified.canonicalJson,
                     getString(R.string.yka_auto_capture_source), verified.warnings,
-                    verified.accountId, verified.configId);
+                    verified.accountId, verified.configId,
+                    verified.configVersion, verified.configPayloadSha256,
+                    verified.dictionaryId, verified.dictionaryVersion,
+                    verified.dictionaryPayloadSha256);
         } catch(IOException error) {
             Log.d(TAG, "No verified automatic capture available for export: " + error);
             intent = new Intent(this, YkaExportActivity.class);
@@ -906,39 +1033,464 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         String canonical = verified.canonicalJson;
         ArrayList<String> warnings = verified.warnings;
         String accountId = verified.accountId;
-        String canonicalSha256 = verified.canonicalSha256;
-        String message = getString(R.string.yka_auto_capture_success_message);
-        if(!warnings.isEmpty())
-            message += "\n\n" + getString(R.string.yka_auto_capture_warning_block,
-                    String.join("\n", warnings));
-        if(!accountId.isEmpty() && !canonicalSha256.isEmpty())
-            message += "\n\n" + getString(R.string.yka_auto_capture_consistency,
-                    accountId, canonicalSha256);
+        mYkaAutoClipboardConfirmed = false;
+        String message = buildYkaAutoCaptureSuccessMessage(
+                verified, false);
         final String exportJson = canonical;
         final ArrayList<String> exportWarnings = warnings;
         final String exportAccountId = accountId;
         final String exportConfigId = verified.configId;
+        final long exportConfigVersion = verified.configVersion;
+        final String exportConfigSha = verified.configPayloadSha256;
+        final String exportDictionaryId = verified.dictionaryId;
+        final long exportDictionaryVersion = verified.dictionaryVersion;
+        final String exportDictionarySha = verified.dictionaryPayloadSha256;
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(R.string.yka_auto_capture_success_title)
                 .setMessage(message)
-                .setNegativeButton(R.string.ok, (dialog, whichButton) ->
-                        YkaAutoCaptureStore.acknowledge(this))
-                .setOnCancelListener(dialog ->
-                        YkaAutoCaptureStore.acknowledge(this));
+                .setNegativeButton(R.string.ok, (dialog, whichButton) -> {
+                    if(shouldAcknowledgeYkaDialogOnCancel(
+                            mYkaAutoClipboardConfirmed))
+                        YkaAutoCaptureStore.acknowledge(this);
+                    else
+                        Log.w(TAG, "Keeping automatic capture pending after "
+                                + "an unconfirmed clipboard dialog was closed");
+                })
+                .setNeutralButton(R.string.yka_auto_capture_copy_code, null)
+                .setOnCancelListener(dialog -> {
+                    if(shouldAcknowledgeYkaDialogOnCancel(
+                            mYkaAutoClipboardConfirmed))
+                        YkaAutoCaptureStore.acknowledge(this);
+                    else
+                        Log.w(TAG, "Keeping automatic capture pending after "
+                                + "an unconfirmed clipboard dialog was cancelled");
+                });
         if(exportJson != null) {
             builder.setPositiveButton(R.string.yka_auto_capture_view_code,
                     (dialog, whichButton) -> {
                         YkaAutoCaptureStore.acknowledge(this);
                         startActivity(YkaExportActivity.createIntent(this, exportJson,
                                 getString(R.string.yka_auto_capture_source), exportWarnings,
-                                exportAccountId, exportConfigId));
+                                exportAccountId, exportConfigId,
+                                exportConfigVersion, exportConfigSha,
+                                exportDictionaryId, exportDictionaryVersion,
+                                exportDictionarySha));
                     });
         }
         mYkaAutoSuccessDialog = builder.create();
         mYkaAutoSuccessDialog.setOnDismissListener(dialog -> {
+            cancelYkaClipboardHandoff();
+            detachYkaClipboardFocusListener();
             mYkaAutoSuccessDialog = null;
+            showPendingYkaUploadReceipt();
         });
         mYkaAutoSuccessDialog.show();
+        mYkaAutoSuccessDialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+                .setOnClickListener(view ->
+                        copyYkaImportCodeFromDialog(verified, true));
+        attachYkaClipboardFocusListener(mYkaAutoSuccessDialog, verified);
+    }
+
+    private void showPendingYkaUploadReceipt() {
+        if(isFinishing() || isDestroyed()
+                || (mYkaAutoSuccessDialog != null
+                && mYkaAutoSuccessDialog.isShowing())
+                || (mYkaUploadReceiptDialog != null
+                && mYkaUploadReceiptDialog.isShowing())) return;
+
+        final YkaUploadReceiptStore.Receipt receipt;
+        try {
+            receipt = YkaUploadReceiptStore.readPending(this);
+        } catch(IOException error) {
+            Log.e(TAG, "Could not read completed upload receipt: " + error);
+            return;
+        }
+        if(receipt == null) return;
+
+        StringBuilder message = new StringBuilder()
+                .append(getString(R.string.yka_upload_receipt_status))
+                .append("\n")
+                .append(getString(R.string.yka_upload_receipt_name,
+                        receipt.caseCode));
+        if(receipt.archiveSizeBytes >= 0L)
+            message.append("\n").append(getString(
+                    R.string.yka_upload_receipt_size,
+                    Formatter.formatFileSize(this, receipt.archiveSizeBytes)));
+        if(receipt.completedAtEpochMillis > 0L)
+            message.append("\n").append(getString(
+                    R.string.yka_upload_receipt_time,
+                    DateFormat.getDateTimeInstance(DateFormat.MEDIUM,
+                            DateFormat.MEDIUM).format(
+                            new Date(receipt.completedAtEpochMillis))));
+        if(receipt.remainingDailyUploads >= 0L)
+            message.append("\n").append(getString(
+                    R.string.yka_upload_receipt_remaining,
+                    receipt.remainingDailyUploads));
+        message.append("\n").append(getString(
+                R.string.yka_upload_receipt_sha256,
+                receipt.archiveSha256));
+        message.append("\n\n").append(getString(
+                R.string.yka_upload_receipt_hint));
+
+        mYkaUploadReceiptDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.yka_upload_receipt_title)
+                .setMessage(message.toString())
+                .setPositiveButton(R.string.ok, (dialog, which) ->
+                        acknowledgeYkaUploadReceipt(receipt))
+                .setNeutralButton(R.string.yka_upload_copy_case_code, null)
+                .setOnCancelListener(dialog ->
+                        acknowledgeYkaUploadReceipt(receipt))
+                .create();
+        mYkaUploadReceiptDialog.setCanceledOnTouchOutside(false);
+        mYkaUploadReceiptDialog.setOnDismissListener(dialog -> {
+            cancelYkaClipboardHandoff();
+            mYkaUploadClipboardCopyRequested = false;
+            detachYkaClipboardFocusListener();
+            mYkaUploadReceiptDialog = null;
+        });
+        mYkaUploadReceiptDialog.show();
+        attachYkaUploadClipboardFocusListener(mYkaUploadReceiptDialog,
+                receipt);
+        mYkaUploadReceiptDialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+                .setOnClickListener(view ->
+                        copyYkaUploadCaseCode(receipt));
+    }
+
+    private void acknowledgeYkaUploadReceipt(
+            YkaUploadReceiptStore.Receipt receipt) {
+        try { YkaUploadReceiptStore.acknowledge(this, receipt); }
+        catch(IOException error) {
+            Log.e(TAG, "Could not acknowledge completed upload receipt: " + error);
+        }
+    }
+
+    private void copyYkaUploadCaseCode(
+            YkaUploadReceiptStore.Receipt receipt) {
+        AlertDialog dialog = mYkaUploadReceiptDialog;
+        if(dialog == null || !dialog.isShowing() || dialog.getWindow() == null)
+            return;
+        View decor = dialog.getWindow().getDecorView();
+        mYkaUploadClipboardCopyRequested = true;
+        if(!shouldAttemptYkaUploadCaseCodeCopy(true, dialog.isShowing(),
+                decor.hasWindowFocus()) || mYkaClipboardHandoffInProgress)
+            return;
+        if(YkaClipboard.isCodeCurrent(this, receipt.caseCode)) {
+            showYkaUploadCaseCodeClipboardSuccess();
+            return;
+        }
+        cancelYkaClipboardHandoff();
+        int generation = mYkaClipboardHandoffGeneration;
+        mYkaClipboardHandoffInProgress = true;
+        attemptYkaUploadCaseCode(receipt, decor, generation, 0);
+    }
+
+    private void attemptYkaUploadCaseCode(
+            YkaUploadReceiptStore.Receipt receipt,
+            View decor,
+            int generation,
+            int attemptIndex) {
+        if(!isYkaUploadCaseClipboardEligible(decor, generation))
+            return;
+        if(!YkaClipboard.writeCode(this, "YKAPhone upload case",
+                receipt.caseCode)) {
+            scheduleYkaUploadCaseCodeRetry(receipt, decor, generation,
+                    attemptIndex);
+            return;
+        }
+        decor.postDelayed(() -> {
+            if(!isYkaUploadCaseClipboardEligible(decor, generation))
+                return;
+            if(YkaClipboard.isCodeCurrent(this, receipt.caseCode)) {
+                showYkaUploadCaseCodeClipboardSuccess();
+                return;
+            }
+            scheduleYkaUploadCaseCodeRetry(receipt, decor, generation,
+                    attemptIndex);
+        }, YKA_CLIPBOARD_VERIFY_DELAY_MS);
+    }
+
+    private void scheduleYkaUploadCaseCodeRetry(
+            YkaUploadReceiptStore.Receipt receipt,
+            View decor,
+            int generation,
+            int failedAttemptIndex) {
+        long delay = ykaClipboardRetryDelayMillis(failedAttemptIndex);
+        if(delay < 0L) {
+            if(generation == mYkaClipboardHandoffGeneration)
+                mYkaClipboardHandoffInProgress = false;
+            mYkaUploadClipboardCopyRequested = false;
+            Utils.showToastLong(this,
+                    R.string.yka_upload_receipt_copy_failure);
+            return;
+        }
+        decor.postDelayed(() -> attemptYkaUploadCaseCode(receipt, decor,
+                generation, failedAttemptIndex + 1), delay);
+    }
+
+    private boolean isYkaUploadCaseClipboardEligible(View decor,
+                                                       int generation) {
+        AlertDialog dialog = mYkaUploadReceiptDialog;
+        boolean eligible = generation == mYkaClipboardHandoffGeneration
+                && mYkaClipboardHandoffInProgress
+                && dialog != null
+                && dialog.isShowing()
+                && dialog.getWindow() != null
+                && dialog.getWindow().getDecorView() == decor
+                && decor.hasWindowFocus();
+        if(!eligible && generation == mYkaClipboardHandoffGeneration)
+            mYkaClipboardHandoffInProgress = false;
+        return eligible;
+    }
+
+    private void showYkaUploadCaseCodeClipboardSuccess() {
+        cancelYkaClipboardHandoff();
+        mYkaUploadClipboardCopyRequested = false;
+        if(shouldShowYkaClipboardSuccessToast(true,
+                Build.VERSION.SDK_INT))
+            Utils.showToast(this, R.string.copied);
+    }
+
+    private void attachYkaUploadClipboardFocusListener(
+            AlertDialog dialog,
+            YkaUploadReceiptStore.Receipt receipt) {
+        detachYkaClipboardFocusListener();
+        if(dialog.getWindow() == null) {
+            Log.w(TAG, "Upload receipt dialog window is unavailable");
+            return;
+        }
+        View decor = dialog.getWindow().getDecorView();
+        ViewTreeObserver.OnWindowFocusChangeListener listener = hasFocus -> {
+            if(shouldAttemptYkaUploadCaseCodeCopy(
+                    mYkaUploadClipboardCopyRequested,
+                    dialog == mYkaUploadReceiptDialog && dialog.isShowing(),
+                    hasFocus) && !mYkaClipboardHandoffInProgress)
+                decor.post(() -> {
+                    if(shouldAttemptYkaUploadCaseCodeCopy(
+                            mYkaUploadClipboardCopyRequested,
+                            dialog == mYkaUploadReceiptDialog
+                                    && dialog.isShowing(),
+                            decor.hasWindowFocus())
+                            && !mYkaClipboardHandoffInProgress)
+                        copyYkaUploadCaseCode(receipt);
+                });
+        };
+        mYkaClipboardFocusView = decor;
+        mYkaClipboardFocusListener = listener;
+        decor.getViewTreeObserver().addOnWindowFocusChangeListener(listener);
+    }
+
+    private void copyYkaImportCodeFromDialog(
+            YkaAutoCaptureStore.VerifiedArtifacts verified,
+            boolean showFailure) {
+        AlertDialog dialog = mYkaAutoSuccessDialog;
+        if(dialog == null || !dialog.isShowing() || dialog.getWindow() == null)
+            return;
+        View decor = dialog.getWindow().getDecorView();
+        if(!shouldAttemptYkaClipboardCopy(true,
+                mYkaAutoClipboardConfirmed, decor.hasWindowFocus()))
+            return;
+        if(mYkaClipboardHandoffInProgress && !showFailure)
+            return;
+        if(YkaClipboard.isImportCodeCurrent(this, verified.canonicalJson)) {
+            showYkaClipboardSuccess(verified, showFailure);
+            return;
+        }
+
+        cancelYkaClipboardHandoff();
+        int generation = mYkaClipboardHandoffGeneration;
+        mYkaClipboardHandoffInProgress = true;
+        attemptYkaClipboardHandoff(verified, showFailure, decor,
+                generation, 0);
+    }
+
+    private void attemptYkaClipboardHandoff(
+            YkaAutoCaptureStore.VerifiedArtifacts verified,
+            boolean showFailure,
+            View decor,
+            int generation,
+            int attemptIndex) {
+        if(!isYkaClipboardHandoffEligible(decor, generation))
+            return;
+        if(!YkaClipboard.writeImportCode(this, verified.canonicalJson)) {
+            scheduleYkaClipboardRetry(verified, showFailure, decor,
+                    generation, attemptIndex);
+            return;
+        }
+        decor.postDelayed(() -> {
+            if(!isYkaClipboardHandoffEligible(decor, generation))
+                return;
+            if(YkaClipboard.isImportCodeCurrent(this, verified.canonicalJson)) {
+                showYkaClipboardSuccess(verified, showFailure);
+                return;
+            }
+            scheduleYkaClipboardRetry(verified, showFailure, decor,
+                    generation, attemptIndex);
+        }, YKA_CLIPBOARD_VERIFY_DELAY_MS);
+    }
+
+    private void scheduleYkaClipboardRetry(
+            YkaAutoCaptureStore.VerifiedArtifacts verified,
+            boolean showFailure,
+            View decor,
+            int generation,
+            int failedAttemptIndex) {
+        long delay = ykaClipboardRetryDelayMillis(failedAttemptIndex);
+        if(delay < 0L) {
+            if(generation == mYkaClipboardHandoffGeneration)
+                mYkaClipboardHandoffInProgress = false;
+            Log.w(TAG, "Clipboard handoff could not be verified after "
+                    + ykaClipboardMaxAttempts() + " foreground attempts");
+            if(showFailure)
+                Utils.showToastLong(this,
+                        R.string.yka_auto_capture_copy_failure);
+            return;
+        }
+        decor.postDelayed(() -> attemptYkaClipboardHandoff(
+                verified, showFailure, decor, generation,
+                failedAttemptIndex + 1), delay);
+    }
+
+    private boolean isYkaClipboardHandoffEligible(View decor,
+                                                   int generation) {
+        AlertDialog dialog = mYkaAutoSuccessDialog;
+        boolean eligible = generation == mYkaClipboardHandoffGeneration
+                && mYkaClipboardHandoffInProgress
+                && dialog != null
+                && dialog.isShowing()
+                && dialog.getWindow() != null
+                && dialog.getWindow().getDecorView() == decor
+                && shouldAttemptYkaClipboardCopy(true,
+                mYkaAutoClipboardConfirmed, decor.hasWindowFocus());
+        if(!eligible && generation == mYkaClipboardHandoffGeneration)
+            mYkaClipboardHandoffInProgress = false;
+        return eligible;
+    }
+
+    private void cancelYkaClipboardHandoff() {
+        mYkaClipboardHandoffGeneration++;
+        mYkaClipboardHandoffInProgress = false;
+    }
+
+    private void attachYkaClipboardFocusListener(
+            AlertDialog dialog,
+            YkaAutoCaptureStore.VerifiedArtifacts verified) {
+        detachYkaClipboardFocusListener();
+        if(dialog.getWindow() == null) {
+            Log.w(TAG, "Automatic capture dialog window is unavailable");
+            return;
+        }
+        View decor = dialog.getWindow().getDecorView();
+        ViewTreeObserver.OnWindowFocusChangeListener listener = hasFocus -> {
+            if(shouldAttemptYkaClipboardCopy(
+                    dialog == mYkaAutoSuccessDialog && dialog.isShowing(),
+                    mYkaAutoClipboardConfirmed, hasFocus)
+                    && !mYkaClipboardHandoffInProgress)
+                decor.post(() -> {
+                    if(shouldAttemptYkaClipboardCopy(
+                            dialog == mYkaAutoSuccessDialog
+                                    && dialog.isShowing(),
+                            mYkaAutoClipboardConfirmed,
+                            decor.hasWindowFocus())
+                            && !mYkaClipboardHandoffInProgress)
+                        copyYkaImportCodeFromDialog(verified, false);
+                });
+        };
+        mYkaClipboardFocusView = decor;
+        mYkaClipboardFocusListener = listener;
+        decor.getViewTreeObserver().addOnWindowFocusChangeListener(listener);
+        decor.post(() -> {
+            if(shouldAttemptYkaClipboardCopy(
+                    dialog == mYkaAutoSuccessDialog && dialog.isShowing(),
+                    mYkaAutoClipboardConfirmed, decor.hasWindowFocus())
+                    && !mYkaClipboardHandoffInProgress)
+                copyYkaImportCodeFromDialog(verified, false);
+        });
+    }
+
+    private void detachYkaClipboardFocusListener() {
+        View view = mYkaClipboardFocusView;
+        ViewTreeObserver.OnWindowFocusChangeListener listener =
+                mYkaClipboardFocusListener;
+        mYkaClipboardFocusView = null;
+        mYkaClipboardFocusListener = null;
+        if(view == null || listener == null)
+            return;
+        ViewTreeObserver observer = view.getViewTreeObserver();
+        if(observer.isAlive())
+            observer.removeOnWindowFocusChangeListener(listener);
+    }
+
+    private void showYkaClipboardSuccess(
+            YkaAutoCaptureStore.VerifiedArtifacts verified,
+            boolean showToast) {
+        AlertDialog dialog = mYkaAutoSuccessDialog;
+        if(dialog == null || !dialog.isShowing())
+            return;
+        mYkaAutoClipboardConfirmed = true;
+        cancelYkaClipboardHandoff();
+        detachYkaClipboardFocusListener();
+        dialog.setMessage(buildYkaAutoCaptureSuccessMessage(verified, true));
+        if(shouldShowYkaClipboardSuccessToast(showToast,
+                Build.VERSION.SDK_INT))
+            Utils.showToast(this, R.string.yka_auto_capture_copy_success);
+    }
+
+    static boolean shouldAcknowledgeYkaDialogOnCancel(
+            boolean clipboardConfirmed) {
+        return clipboardConfirmed;
+    }
+
+    static boolean shouldAttemptYkaClipboardCopy(boolean dialogShowing,
+                                                  boolean clipboardConfirmed,
+                                                  boolean hasWindowFocus) {
+        return dialogShowing && !clipboardConfirmed && hasWindowFocus;
+    }
+
+    static boolean shouldAttemptYkaUploadCaseCodeCopy(boolean requested,
+                                                       boolean dialogShowing,
+                                                       boolean hasWindowFocus) {
+        return requested && dialogShowing && hasWindowFocus;
+    }
+
+    static long ykaClipboardRetryDelayMillis(int failedAttemptIndex) {
+        if(failedAttemptIndex < 0
+                || failedAttemptIndex >= YKA_CLIPBOARD_RETRY_DELAYS_MS.length)
+            return -1L;
+        return YKA_CLIPBOARD_RETRY_DELAYS_MS[failedAttemptIndex];
+    }
+
+    static int ykaClipboardMaxAttempts() {
+        return YKA_CLIPBOARD_RETRY_DELAYS_MS.length + 1;
+    }
+
+    static long ykaClipboardVerifyDelayMillis() {
+        return YKA_CLIPBOARD_VERIFY_DELAY_MS;
+    }
+
+    static boolean shouldShowYkaClipboardSuccessToast(boolean requested,
+                                                       int sdkInt) {
+        return requested && sdkInt <= Build.VERSION_CODES.S_V2;
+    }
+
+    private String buildYkaAutoCaptureSuccessMessage(
+            YkaAutoCaptureStore.VerifiedArtifacts verified,
+            boolean clipboardConfirmed) {
+        String message = getString(clipboardConfirmed
+                ? R.string.yka_auto_capture_success_copied_message
+                : R.string.yka_auto_capture_success_copy_retry_message);
+        if(!verified.warnings.isEmpty())
+            message += "\n\n" + getString(R.string.yka_auto_capture_warning_block,
+                    String.join("\n", verified.warnings));
+        if(!verified.canonicalSha256.isEmpty()) {
+            if(verified.accountId.isEmpty())
+                message += "\n\n" + getString(
+                        R.string.yka_auto_capture_consistency_unbound,
+                        verified.canonicalSha256);
+            else
+                message += "\n\n" + getString(R.string.yka_auto_capture_consistency,
+                        verified.accountId, verified.canonicalSha256);
+        }
+        return message;
     }
 
     public void startCapture() {
@@ -951,20 +1503,40 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     .setTitle(R.string.yka_target_required_title)
                     .setMessage(R.string.yka_target_required_message)
                     .setPositiveButton(R.string.select, (dialog, whichButton) ->
-                            startActivity(new Intent(this, AppFilterActivity.class)))
+                            startActivity(new Intent(this, AppFilterActivity.class)
+                                    .putExtra(AppFilterActivity.EXTRA_YKA_SINGLE_TARGET, true)))
                     .setNegativeButton(R.string.cancel_action, null)
                     .show();
             mStartPressed = false;
             return;
         }
 
-        String targetError = YkaTargetApps.validateInstalledTargets(this, targetApps);
+        String targetSource = Prefs.getYkaTargetSource(mPrefs);
+        String targetConfirmationError = YkaTargetApps.validateCustomTargetConfirmation(
+                targetSource, Prefs.getYkaCustomTargetConfirmed(mPrefs), targetApps);
+        if(targetConfirmationError != null) {
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.yka_target_required_title)
+                    .setMessage(getString(R.string.yka_target_invalid_message,
+                            targetConfirmationError))
+                    .setPositiveButton(R.string.select, (dialog, whichButton) ->
+                            startActivity(new Intent(this, AppFilterActivity.class)
+                                    .putExtra(AppFilterActivity.EXTRA_YKA_SINGLE_TARGET, true)))
+                    .setNegativeButton(R.string.cancel_action, null)
+                    .show();
+            mStartPressed = false;
+            return;
+        }
+
+        String targetError = YkaTargetApps.validateInstalledTargets(this, targetApps,
+                Prefs.YKA_TARGET_SOURCE_CUSTOM.equals(targetSource));
         if(targetError != null) {
             new AlertDialog.Builder(this)
                     .setTitle(R.string.yka_target_required_title)
                     .setMessage(getString(R.string.yka_target_invalid_message, targetError))
                     .setPositiveButton(R.string.select, (dialog, whichButton) ->
-                            startActivity(new Intent(this, AppFilterActivity.class)))
+                            startActivity(new Intent(this, AppFilterActivity.class)
+                                    .putExtra(AppFilterActivity.EXTRA_YKA_SINGLE_TARGET, true)))
                     .setNegativeButton(R.string.cancel_action, null)
                     .show();
             mStartPressed = false;
@@ -975,8 +1547,6 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         if(compatibilityWarning != null) {
             Log.w(TAG, "Continuing with target compatibility warning: "
                     + compatibilityWarning);
-            Utils.showToastLong(this, R.string.yka_target_compatibility_warning,
-                    compatibilityWarning);
         }
 
         if(Utils.getRunningVpn(this) != null) {
@@ -995,7 +1565,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private void showYkaVpnDisclosureOrStart() {
         if(mPrefs.getInt(PREF_YKA_VPN_DISCLOSURE_VERSION, 0)
                 >= YKA_VPN_DISCLOSURE_VERSION) {
-            doStartCaptureService(null);
+            showYkaUploadDisclosureOrStart();
             return;
         }
 
@@ -1024,7 +1594,68 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                                 System.currentTimeMillis())
                         .apply();
                 dialog.dismiss();
-                doStartCaptureService(null);
+                showYkaUploadDisclosureOrStart();
+            });
+        });
+        dialog.show();
+    }
+
+    private void showYkaUploadDisclosureOrStart() {
+        if(Prefs.getDumpMode(mPrefs) != Prefs.DumpMode.TCP_EXPORTER) {
+            doStartCaptureService(null);
+            return;
+        }
+
+        String collectorHost;
+        int collectorPort;
+        String route;
+        try {
+            Prefs.YkaRemoteCollectorSettings collector =
+                    Prefs.migrateYkaRemoteCollector(mPrefs);
+            collectorHost = collector.hostname;
+            collectorPort = collector.port;
+            route = collector.route;
+            new YkaCollectorEndpoint(collectorHost, collectorPort, false);
+        } catch(RuntimeException invalidCollector) {
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.yka_upload_invalid_collector_title)
+                    .setMessage(R.string.yka_upload_invalid_collector_message)
+                    .setPositiveButton(R.string.title_activity_settings, (dialog, whichButton) ->
+                            startActivity(new Intent(this, SettingsActivity.class)))
+                    .setNegativeButton(R.string.cancel_action, null)
+                    .setOnDismissListener(dialog -> mStartPressed = false)
+                    .show();
+            return;
+        }
+
+        View content = getLayoutInflater().inflate(R.layout.yka_upload_disclosure, null);
+        CheckBox consent = content.findViewById(R.id.yka_upload_disclosure_consent);
+        String fallbackHost = YkaUploadConsent.fallbackHostForRoute(route,
+                collectorHost, collectorPort);
+        int fallbackPort = fallbackHost.isEmpty() ? 0 : collectorPort;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.yka_upload_disclosure_title)
+                .setView(content)
+                .setPositiveButton(R.string.yka_upload_disclosure_accept, null)
+                .setNegativeButton(R.string.cancel_action,
+                        (ignored, whichButton) -> mStartPressed = false)
+                .setOnCancelListener(ignored -> mStartPressed = false)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            View accept = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            accept.setEnabled(false);
+            consent.setOnCheckedChangeListener((button, checked) ->
+                    accept.setEnabled(checked));
+            accept.setOnClickListener(button -> {
+                if(!consent.isChecked())
+                    return;
+                long acceptedAt = System.currentTimeMillis();
+                accept.setEnabled(false);
+                dialog.dismiss();
+                doStartCaptureService(null, acceptedAt,
+                        collectorHost, collectorPort,
+                        fallbackHost, fallbackPort,
+                        YkaUploadConsent.DISCLOSURE_VERSION);
             });
         });
         dialog.show();

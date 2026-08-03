@@ -50,6 +50,7 @@ public final class YkaConfigVerifier {
     public static final int MAX_BUNDLE_BYTES = 4 * 1024 * 1024;
     public static final int SHELL_VERSION = 1;
     public static final String TARGET_PACKAGE = "com.zulong.yslzm";
+    static final int MAX_JSON_DEPTH = 128;
     private static final String ALGORITHM = "RSA-3072-PKCS1-v1_5-SHA256";
     private static final long FUTURE_CLOCK_TOLERANCE_MILLIS = 5 * 60 * 1000L;
     private static final Pattern JSON_NUMBER = Pattern.compile(
@@ -174,11 +175,13 @@ public final class YkaConfigVerifier {
 
     static byte[] canonicalBytes(JsonElement element) {
         StringBuilder output = new StringBuilder();
-        appendCanonical(output, element);
+        appendCanonical(output, element, 0);
         return output.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private static void appendCanonical(StringBuilder output, JsonElement element) {
+    private static void appendCanonical(StringBuilder output, JsonElement element,
+                                        int depth) {
+        requireJsonDepth(depth);
         if(element == null || element.isJsonNull()) {
             output.append("null");
         } else if(element.isJsonObject()) {
@@ -191,7 +194,7 @@ public final class YkaConfigVerifier {
                 first = false;
                 appendString(output, key);
                 output.append(':');
-                appendCanonical(output, element.getAsJsonObject().get(key));
+                appendCanonical(output, element.getAsJsonObject().get(key), depth + 1);
             }
             output.append('}');
         } else if(element.isJsonArray()) {
@@ -200,7 +203,7 @@ public final class YkaConfigVerifier {
             for(JsonElement item : element.getAsJsonArray()) {
                 if(!first) output.append(',');
                 first = false;
-                appendCanonical(output, item);
+                appendCanonical(output, item, depth + 1);
             }
             output.append(']');
         } else {
@@ -313,8 +316,8 @@ public final class YkaConfigVerifier {
         return negative ? "-" + magnitude : magnitude;
     }
 
-    private static PublicKey trustedKey(JsonObject trust, String keyId,
-                                        String algorithm) {
+    static PublicKey trustedKey(JsonObject trust, String keyId,
+                                String algorithm) {
         if(requiredInt(trust, "schema_version", 1, 1) != 1)
             throw failure("unsupported trust store schema");
         JsonArray keys = requiredArray(trust, "keys");
@@ -360,8 +363,8 @@ public final class YkaConfigVerifier {
         }
     }
 
-    private static void verifySignature(PublicKey key, byte[] payload,
-                                        byte[] signatureBytes) {
+    static void verifySignature(PublicKey key, byte[] payload,
+                                byte[] signatureBytes) {
         try {
             Signature verifier = Signature.getInstance("SHA256withRSA");
             verifier.initVerify(key);
@@ -426,7 +429,7 @@ public final class YkaConfigVerifier {
         }
     }
 
-    private static JsonObject parseObject(String json, String name) {
+    static JsonObject parseObject(String json, String name) {
         try {
             validateStrictJson(json);
             JsonElement parsed = JsonParser.parseString(json);
@@ -443,7 +446,7 @@ public final class YkaConfigVerifier {
     private static void validateStrictJson(String json) {
         try(JsonReader reader = new JsonReader(new StringReader(json))) {
             reader.setStrictness(Strictness.STRICT);
-            consumeValue(reader);
+            consumeValue(reader, 0);
             if(reader.peek() != JsonToken.END_DOCUMENT)
                 throw failure("configuration has trailing JSON content");
         } catch(IOException error) {
@@ -451,7 +454,8 @@ public final class YkaConfigVerifier {
         }
     }
 
-    private static void consumeValue(JsonReader reader) throws IOException {
+    private static void consumeValue(JsonReader reader, int depth) throws IOException {
+        requireJsonDepth(depth);
         JsonToken token = reader.peek();
         switch(token) {
             case BEGIN_OBJECT:
@@ -461,13 +465,13 @@ public final class YkaConfigVerifier {
                     String key = reader.nextName();
                     if(!keys.add(key))
                         throw failure("duplicate JSON key: " + key);
-                    consumeValue(reader);
+                    consumeValue(reader, depth + 1);
                 }
                 reader.endObject();
                 break;
             case BEGIN_ARRAY:
                 reader.beginArray();
-                while(reader.hasNext()) consumeValue(reader);
+                while(reader.hasNext()) consumeValue(reader, depth + 1);
                 reader.endArray();
                 break;
             case STRING:
@@ -488,6 +492,11 @@ public final class YkaConfigVerifier {
             default:
                 throw failure("configuration contains invalid JSON");
         }
+    }
+
+    private static void requireJsonDepth(int depth) {
+        if(depth > MAX_JSON_DEPTH)
+            throw failure("configuration JSON nesting exceeds " + MAX_JSON_DEPTH);
     }
 
     private static void requireBounded(byte[] bytes, int maximum, String name) {

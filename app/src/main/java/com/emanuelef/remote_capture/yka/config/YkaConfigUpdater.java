@@ -47,6 +47,8 @@ public final class YkaConfigUpdater {
             action.run(context);
         } catch(Exception error) {
             Log.d(TAG, "Configuration update skipped", error);
+        } catch(StackOverflowError | OutOfMemoryError | LinkageError resourceError) {
+            Log.w(TAG, "Configuration update skipped: runtime resource unavailable");
         }
     }
 
@@ -55,6 +57,8 @@ public final class YkaConfigUpdater {
         if(!source.enabled) return;
         URL url = parseAllowedUrl(source.url);
         YkaConfigStore store = YkaConfigStore.open(context);
+        YkaConfigDictionaryPairStore pairStore =
+                YkaConfigDictionaryPairStore.open(context);
         String etag = store.etag();
         for(int redirects = 0; redirects <= 5; redirects++) {
             HttpURLConnection connection = (HttpURLConnection)url.openConnection();
@@ -71,6 +75,20 @@ public final class YkaConfigUpdater {
                 int status = connection.getResponseCode();
                 if(status == HttpURLConnection.HTTP_NOT_MODIFIED) {
                     validateNotModified(etag, connection.getHeaderField("ETag"));
+                    if(source.dictionaryUrl == null || source.dictionaryUrl.isEmpty())
+                        throw new IOException("C1 dictionary URL is unavailable");
+                    byte[] dictionary = download(source.dictionaryUrl, source);
+                    byte[] currentConfig;
+                    try {
+                        currentConfig =
+                                pairStore.activeManifestConfigDocumentBytes();
+                    } catch(RuntimeException error) {
+                        throw new IOException(
+                                "active configuration/dictionary manifest is unavailable",
+                                error);
+                    }
+                    activateDownloadedPair(pairStore, HttpURLConnection.HTTP_NOT_MODIFIED,
+                            currentConfig, dictionary);
                     return;
                 }
                 if(isRedirect(status)) {
@@ -90,7 +108,11 @@ public final class YkaConfigUpdater {
                     document = YkaConfigStore.readBounded(input,
                             YkaConfigVerifier.MAX_BUNDLE_BYTES);
                 }
-                store.activateRemote(document);
+                if(source.dictionaryUrl == null || source.dictionaryUrl.isEmpty())
+                    throw new IOException("C1 dictionary URL is unavailable");
+                byte[] dictionary = download(source.dictionaryUrl, source);
+                activateDownloadedPair(pairStore, HttpURLConnection.HTTP_OK,
+                        document, dictionary);
                 String responseEtag = connection.getHeaderField("ETag");
                 if(responseEtag != null) store.saveEtag(responseEtag);
                 return;
@@ -98,6 +120,62 @@ public final class YkaConfigUpdater {
                 connection.disconnect();
             }
         }
+    }
+
+    /** Package-private seam for deterministic response-order tests. */
+    static boolean activateDownloadedPair(YkaConfigDictionaryPairStore pairStore,
+                                         int configStatus, byte[] configBytes,
+                                         byte[] dictionaryBytes) throws IOException {
+        if(configStatus != HttpURLConnection.HTTP_OK
+                && configStatus != HttpURLConnection.HTTP_NOT_MODIFIED)
+            throw new IOException("configuration request returned " + configStatus);
+        if(pairStore == null || configBytes == null || dictionaryBytes == null)
+            throw new IOException("configuration/dictionary candidate is unavailable");
+        try {
+            if(configStatus == HttpURLConnection.HTTP_NOT_MODIFIED
+                    && !pairStore.hasCommittedManifest())
+                throw new IOException(
+                        "304 requires a committed configuration/dictionary manifest");
+            return pairStore.activateRemotePair(configBytes, dictionaryBytes);
+        } catch(RuntimeException error) {
+            throw new IOException("configuration/dictionary pair was rejected", error);
+        }
+    }
+
+    private static byte[] download(String value, Source source) throws IOException {
+        URL url = parseAllowedUrl(value);
+        for(int redirects = 0; redirects <= 5; redirects++) {
+            HttpURLConnection connection = (HttpURLConnection)url.openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(source.connectTimeoutMs);
+            connection.setReadTimeout(source.readTimeoutMs);
+            connection.setUseCaches(false);
+            connection.setRequestProperty("Accept", "application/json");
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            connection.setRequestProperty("User-Agent", "YKAPhone-config/1");
+            try {
+                int status = connection.getResponseCode();
+                if(isRedirect(status)) {
+                    String location = connection.getHeaderField("Location");
+                    if(location == null || redirects == 5)
+                        throw new IOException("invalid dictionary redirect");
+                    url = parseAllowedUrl(new URL(url, location).toString());
+                    continue;
+                }
+                if(status != HttpURLConnection.HTTP_OK)
+                    throw new IOException("dictionary request returned " + status);
+                int declaredLength = connection.getContentLength();
+                if(declaredLength > YkaC1Dictionary.MAX_DICTIONARY_BYTES)
+                    throw new IOException("C1 dictionary response size is invalid");
+                try(InputStream input = connection.getInputStream()) {
+                    return YkaConfigStore.readBounded(input,
+                            YkaC1Dictionary.MAX_DICTIONARY_BYTES);
+                }
+            } finally {
+                connection.disconnect();
+            }
+        }
+        throw new IOException("invalid dictionary redirect");
     }
 
     static boolean isAllowedUrl(String value) {
@@ -146,12 +224,15 @@ public final class YkaConfigUpdater {
     private static final class Source {
         final boolean enabled;
         final String url;
+        final String dictionaryUrl;
         final int connectTimeoutMs;
         final int readTimeoutMs;
 
-        Source(boolean enabled, String url, int connectTimeoutMs, int readTimeoutMs) {
+        Source(boolean enabled, String url, String dictionaryUrl,
+               int connectTimeoutMs, int readTimeoutMs) {
             this.enabled = enabled;
             this.url = url;
+            this.dictionaryUrl = dictionaryUrl;
             this.connectTimeoutMs = connectTimeoutMs;
             this.readTimeoutMs = readTimeoutMs;
         }
@@ -173,13 +254,15 @@ public final class YkaConfigUpdater {
                 throw new IOException("configuration update source schema is invalid");
             boolean enabled = bool(root, "enabled");
             String url = string(root, "url");
+            String dictionaryUrl = string(root, "dictionary_url");
             int connect = integer(root, "connect_timeout_ms", 1500);
             int read = integer(root, "read_timeout_ms", 2500);
             if(connect < 250 || connect > 30_000 || read < 250 || read > 60_000)
                 throw new IOException("configuration update timeout is invalid");
             if(enabled && (url == null || url.isEmpty()))
                 throw new IOException("enabled configuration source has no URL");
-            return new Source(enabled, url == null ? "" : url, connect, read);
+            return new Source(enabled, url == null ? "" : url,
+                    dictionaryUrl == null ? "" : dictionaryUrl, connect, read);
         }
 
         private static int integer(JsonObject source, String key, int fallback) {

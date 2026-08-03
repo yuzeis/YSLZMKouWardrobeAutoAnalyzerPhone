@@ -25,10 +25,31 @@ import java.util.Objects;
 /** MSB-first bounded bit reader used by the YKA MPPC stream. */
 public final class BitReader {
     private final byte[] data;
+    private final int byteOffset;
+    private final int byteLength;
+    private final long maxPosition;
     private long position;
 
     public BitReader(byte[] data) {
-        this.data = Arrays.copyOf(Objects.requireNonNull(data, "data"), data.length);
+        this(Arrays.copyOf(Objects.requireNonNull(data, "data"), data.length),
+                0, data.length);
+    }
+
+    BitReader(byte[] data, int byteOffset, int byteLength) {
+        this(data, byteOffset, byteLength, Long.MAX_VALUE);
+    }
+
+    BitReader(byte[] data, int byteOffset, int byteLength, long maxBits) {
+        this.data = Objects.requireNonNull(data, "data");
+        if(byteOffset < 0 || byteLength < 0
+                || byteOffset > data.length - byteLength)
+            throw new ProtocolDecodeException("bit reader view is outside input");
+        if (maxBits < 0) {
+            throw new ProtocolDecodeException("bit reader budget is negative");
+        }
+        this.byteOffset = byteOffset;
+        this.byteLength = byteLength;
+        this.maxPosition = Math.min((long) byteLength * 8, maxBits);
     }
 
     public long getPosition() {
@@ -36,7 +57,7 @@ public final class BitReader {
     }
 
     public long getRemaining() {
-        return (long) data.length * 8 - position;
+        return (long)byteLength * 8 - position;
     }
 
     /** Read at most 63 bits without crossing the input boundary. */
@@ -47,9 +68,12 @@ public final class BitReader {
         if (getRemaining() < count) {
             throw new ProtocolEndOfInputException("not enough MPPC bits");
         }
+        if (position > maxPosition - count) {
+            throw new ProtocolDecodeException("MPPC boundary work budget exceeded");
+        }
         long value = 0;
         for (int index = 0; index < count; index++) {
-            int current = data[(int) (position >>> 3)] & 0xFF;
+            int current = data[byteOffset + (int)(position >>> 3)] & 0xFF;
             int shift = 7 - (int) (position & 7);
             value = (value << 1) | ((current >>> shift) & 1);
             position++;

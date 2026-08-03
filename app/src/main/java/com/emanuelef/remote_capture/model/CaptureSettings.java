@@ -16,6 +16,7 @@ import java.util.List;
 public class CaptureSettings implements Serializable {
     public Prefs.DumpMode dump_mode;
     public HashSet<String> app_filter;
+    public String yka_target_source = Prefs.YKA_TARGET_SOURCE_AUTO;
     public String decryption_rules_json = "";
     public String collector_address;
     public int collector_port;
@@ -44,10 +45,20 @@ public class CaptureSettings implements Serializable {
     public int max_dump_size = 0;
     public int pcap_dump_tcp_port = 0;
     public String mitmproxy_opts;
+    public boolean yka_capture = false;
+    public boolean yka_upload_consented = false;
+    public long yka_upload_consented_at = 0L;
+    public String yka_upload_consented_host = "";
+    public int yka_upload_consented_port = 0;
+    public String yka_upload_consented_fallback_host = "";
+    public int yka_upload_consented_fallback_port = 0;
+    public int yka_upload_disclosure_version = 0;
+    public String yka_diagnostic_session_id = "";
 
     public CaptureSettings(Context ctx, SharedPreferences prefs) {
         dump_mode = Prefs.getDumpMode(prefs);
         app_filter = new HashSet<>(Prefs.getAppFilter(prefs));
+        yka_target_source = Prefs.getYkaTargetSource(prefs);
         collector_address = Prefs.getCollectorIp(prefs);
         collector_port = Prefs.getCollectorPort(prefs);
         http_server_port = Prefs.getHttpServerPort(prefs);
@@ -72,6 +83,8 @@ public class CaptureSettings implements Serializable {
     public CaptureSettings(Context ctx, Intent intent) {
         dump_mode = Prefs.getDumpMode(getString(intent, "pcap_dump_mode", "none"));
         app_filter = new HashSet<>(getStringList(intent, Prefs.PREF_APP_FILTER));
+        yka_target_source = getString(intent, Prefs.PREF_YKA_TARGET_SOURCE,
+                Prefs.YKA_TARGET_SOURCE_AUTO);
         collector_address = getString(intent, Prefs.PREF_COLLECTOR_IP_KEY, "127.0.0.1");
         collector_port = getInt(intent, Prefs.PREF_COLLECTOR_PORT_KEY, 1234);
         http_server_port = getInt(intent, Prefs.PREF_HTTP_SERVER_PORT, 8080);

@@ -187,6 +187,7 @@ bool pcap_dump_packet(pcap_dumper_t *dumper, const char *pkt, int pktlen, const 
 bool pcap_dump_secret(pcap_dumper_t *dumper, int8_t *sec_data, int seclen);
 int pcap_get_preamble(pcap_dumper_t *dumper, char **out);
 uint64_t pcap_get_dump_size(pcap_dumper_t *dumper);
+bool pcap_max_dump_size_reached(pcap_dumper_t *dumper);
 bool pcap_check_export(pcap_dumper_t *dumper);
 
 #endif // __PCAPDROID_DUMP_H__

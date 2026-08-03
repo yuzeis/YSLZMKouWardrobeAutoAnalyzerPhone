@@ -40,6 +40,7 @@ import com.emanuelef.remote_capture.yka.config.YkaConfigUpdater;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.Set;
 
 import cat.ereza.customactivityoncrash.config.CaocConfig;
@@ -198,9 +199,11 @@ public class PCAPdroid extends Application {
         }
     }
 
-    private void removeUninstalledAppsFromAppFilter() {
+    void removeUninstalledAppsFromAppFilter() {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-        Set<String> filter = Prefs.getAppFilter(prefs);
+        // SharedPreferences owns the StringSet instance it returns. Some Android/OEM
+        // implementations expose an immutable set, so never mutate it in place.
+        Set<String> filter = new LinkedHashSet<>(Prefs.getAppFilter(prefs));
         ArrayList<String> to_remove = new ArrayList<>();
         PackageManager pm = getPackageManager();
 
@@ -210,6 +213,9 @@ public class PCAPdroid extends Application {
             } catch (PackageManager.NameNotFoundException e) {
                 Log.i(TAG, "Package " + package_name + " uninstalled, removing from app filter");
                 to_remove.add(package_name);
+            } catch (RuntimeException e) {
+                // Package visibility/security failures must not crash Application.onCreate().
+                Log.w(TAG, "Could not verify package " + package_name + ": " + e);
             }
         }
 

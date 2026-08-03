@@ -29,6 +29,13 @@ public class YkaWechatImportTest {
         }
         fail("缺少背景池"); return null;
     }
+    private JsonObject ordinaryPool(JsonObject root, String key) {
+        for (JsonElement element : root.getAsJsonArray("pools")) {
+            JsonObject pool = element.getAsJsonObject();
+            if (key.equals(pool.get("key").getAsString())) return pool;
+        }
+        fail("缺少普通池：" + key); return null;
+    }
     private void assertCatalogRejected(JsonObject root) {
         try { YkaWechatImport.loadPoolCatalog(root.toString()); fail("应拒绝非法卡池目录"); }
         catch (YkaWechatImport.ImportDataError expected) { assertNotNull(expected.getMessage()); }
@@ -48,6 +55,27 @@ public class YkaWechatImportTest {
     private YkaWechatImport.ImportResult generate(JsonObject report) throws Exception {
         return YkaWechatImport.generateImportCodeFromReport(report, catalog(), 261, null, true);
     }
+    private YkaWechatImport.ImportResult generateCompatibility(JsonObject report)
+            throws Exception {
+        return YkaWechatImport.generateImportCodeFromReport(report, catalog(), true);
+    }
+    private void markCompatibilityCandidate(JsonObject report, String... blockers) {
+        report.addProperty("analysis_status", "partial");
+        report.addProperty("export_allowed", false);
+        JsonObject wardrobe = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("wardrobe_presence");
+        wardrobe.addProperty("snapshot_observed", true);
+        wardrobe.addProperty("snapshot_complete", false);
+        wardrobe.addProperty("standard_wardrobe_complete", false);
+        wardrobe.addProperty("snapshot_messages", 1);
+        JsonObject verdict = new JsonObject();
+        JsonArray blockerArray = new JsonArray();
+        for(String blocker : blockers)
+            blockerArray.add(blocker);
+        verdict.add("blockers", blockerArray);
+        verdict.add("limitations", new JsonArray());
+        report.add("verdict", verdict);
+    }
     private void assertRejected(JsonObject report) throws Exception {
         try { generate(report); fail("应拒绝不满足证据门槛的报告"); }
         catch (YkaWechatImport.ImportDataError expected) { assertNotNull(expected.getMessage()); }
@@ -55,6 +83,18 @@ public class YkaWechatImportTest {
     private YkaWechatImport.ImportRecord record(YkaWechatImport.ImportResult result, String key) {
         for (YkaWechatImport.ImportRecord record : result.records) if (key.equals(record.key)) return record;
         fail("缺少导入记录：" + key); return null;
+    }
+    private void addOwnedFashion(JsonObject report, long fashionId) {
+        JsonObject wardrobe = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("wardrobe_presence");
+        JsonObject fashion = new JsonObject();
+        fashion.addProperty("kind", "standard");
+        fashion.addProperty("fashion_index", fashionId);
+        fashion.addProperty("owned", true);
+        fashion.addProperty("ui_owned", true);
+        wardrobe.getAsJsonArray("fashions").add(fashion);
+        wardrobe.addProperty("standard_fashion_count",
+                wardrobe.getAsJsonArray("fashions").size());
     }
     private void addDirectDrawEvidence(JsonObject draw) {
         draw.addProperty("evidence_level", "direct");
@@ -72,6 +112,7 @@ public class YkaWechatImportTest {
         shot.add("evidence_sources", sources);
         shot.addProperty("observed_frames", 1);
         shot.addProperty("complete_frames", 1);
+        shot.addProperty("ignored_frames", 0);
         shot.addProperty("field6_value_count", 3);
         shot.addProperty("record_count", 1);
         shot.add("duplicate_tmp_ids", new JsonArray());
@@ -109,6 +150,19 @@ public class YkaWechatImportTest {
         JsonArray records = new JsonArray(); records.add(record);
         photo.add("records", records);
         report.getAsJsonObject("data_coverage").add("photo_info", photo);
+    }
+    private void addShotTriple(JsonObject report, long id) {
+        JsonObject shot = report.getAsJsonObject("data_coverage").getAsJsonObject("shot_src_unlocks");
+        JsonObject frame = shot.getAsJsonArray("records").get(0).getAsJsonObject();
+        JsonObject triple = new JsonObject();
+        triple.addProperty("tmp_id", id);
+        triple.addProperty("count", 1);
+        triple.addProperty("unlock_time", 1);
+        frame.getAsJsonArray("triples").add(triple);
+        frame.addProperty("field6_value_count", frame.getAsJsonArray("triples").size() * 3);
+        shot.addProperty("field6_value_count", frame.getAsJsonArray("triples").size() * 3);
+        shot.addProperty("record_count", frame.getAsJsonArray("triples").size());
+        shot.getAsJsonArray("owned_tmp_ids").add(id);
     }
     @Test public void catalogHas329UniqueOrderedPools() throws Exception {
         assertEquals(329, YkaWechatImport.loadPoolCatalog(catalog()).size());
@@ -244,6 +298,30 @@ public class YkaWechatImportTest {
         addShotEvidence(positive, bg7ShotId, 1, 1);
         assertEquals(1, record(generate(positive), "bg7").drawCount);
 
+        JsonObject validThenError = positive.deepCopy();
+        JsonObject validThenErrorShot = validThenError.getAsJsonObject("data_coverage")
+                .getAsJsonObject("shot_src_unlocks");
+        validThenErrorShot.addProperty("observed_frames", 2);
+        validThenErrorShot.addProperty("complete_frames", 1);
+        validThenErrorShot.addProperty("ignored_frames", 1);
+        assertEquals(1, record(generate(validThenError), "bg7").drawCount);
+
+        JsonObject twoComplete = positive.deepCopy();
+        JsonObject twoCompleteShot = twoComplete.getAsJsonObject("data_coverage")
+                .getAsJsonObject("shot_src_unlocks");
+        twoCompleteShot.addProperty("observed_frames", 2);
+        twoCompleteShot.addProperty("complete_frames", 2);
+        twoCompleteShot.addProperty("ignored_frames", 1);
+        assertEquals(1, record(generate(twoComplete), "bg7").drawCount);
+
+        JsonObject inconsistentCounts = positive.deepCopy();
+        JsonObject inconsistentShot = inconsistentCounts.getAsJsonObject("data_coverage")
+                .getAsJsonObject("shot_src_unlocks");
+        inconsistentShot.addProperty("observed_frames", 2);
+        inconsistentShot.addProperty("complete_frames", 2);
+        inconsistentShot.addProperty("ignored_frames", 0);
+        assertRejected(inconsistentCounts);
+
         JsonObject zeroCount = validReport("observed_absent");
         addShotEvidence(zeroCount, bg7ShotId, 0, 0);
         assertEquals(0, record(generate(zeroCount), "bg1").drawCount);
@@ -269,6 +347,22 @@ public class YkaWechatImportTest {
         addShotEvidence(report, 16234, 1, 1);
         YkaWechatImport.ImportResult result = generate(report);
         assertEquals(0, record(result, first.get("key").getAsString()).drawCount);
+    }
+
+    @Test public void unlockWayDomainCollisionCannotMarkBg42OrBg64() throws Exception {
+        JsonObject report = validReport("observed_absent");
+        addShotEvidence(report, 16234, 1, 1);
+        addShotTriple(report, 43466);
+        YkaWechatImport.ImportResult collision = generate(report);
+        assertEquals(0, record(collision, "bg42").drawCount);
+        assertEquals(0, record(collision, "bg64").drawCount);
+
+        JsonObject directReport = validReport("observed_absent");
+        addShotEvidence(directReport, 7361, 1, 1);
+        addShotTriple(directReport, 68994);
+        YkaWechatImport.ImportResult direct = generate(directReport);
+        assertEquals(1, record(direct, "bg42").drawCount);
+        assertEquals(1, record(direct, "bg64").drawCount);
     }
 
     @Test public void completeShotSnapshotWithoutMatchProducesZeroAndIncompleteFails() throws Exception {
@@ -351,6 +445,49 @@ public class YkaWechatImportTest {
         assertFalse(result.warnings.stream().anyMatch(value -> value.contains("ID 82")));
     }
 
+    @Test public void latestSixAndFiveStarPiecesProduceVerifiedCheckmarks()
+            throws Exception {
+        JsonObject catalog = catalogObject();
+        JsonObject lx29 = ordinaryPool(catalog, "lx29");
+        JsonObject pp29 = ordinaryPool(catalog, "pp29");
+        assertEquals("verified_complete",
+                lx29.get("piece_mapping_confidence").getAsString());
+        assertEquals(14, lx29.get("piece_count").getAsInt());
+        assertEquals(14, lx29.getAsJsonArray("piece_marks").size());
+        assertEquals("verified_complete",
+                pp29.get("piece_mapping_confidence").getAsString());
+        assertEquals(10, pp29.get("piece_count").getAsInt());
+        assertEquals(10, pp29.getAsJsonArray("piece_marks").size());
+
+        long[] lx29Ids = {12585, 12321, 13470, 13860, 13513, 13893,
+                13876, 13897, 13823, 13149, 13990, 13493, 13515, 13488};
+        long[] pp29Ids = {13830, 13858, 14651, 14645, 14659, 14630,
+                14611, 14603, 14616, 14665};
+        for(int index = 0; index < lx29Ids.length; index++)
+            assertEquals(lx29Ids[index],
+                    lx29.getAsJsonArray("piece_fashion_ids").get(index).getAsLong());
+        for(int index = 0; index < pp29Ids.length; index++)
+            assertEquals(pp29Ids[index],
+                    pp29.getAsJsonArray("piece_fashion_ids").get(index).getAsLong());
+
+        JsonObject report = validReport("observed_present");
+        for(long fashionId : lx29Ids) addOwnedFashion(report, fashionId);
+        for(long fashionId : pp29Ids) addOwnedFashion(report, fashionId);
+
+        YkaWechatImport.ImportResult result = generate(report);
+        assertEquals(java.util.Arrays.asList(
+                        8, 10, 73, 10, 139, 10, 204, 10,
+                        8, 92, 73, 92, 139, 92, 204, 92,
+                        8, 173, 73, 173, 139, 173, 204, 173,
+                        73, 255, 139, 255),
+                record(result, "lx29").points);
+        assertEquals(java.util.Arrays.asList(
+                        8, 9, 73, 9, 138, 9, 203, 9,
+                        8, 90, 73, 90, 138, 90, 203, 90,
+                        73, 171, 138, 171),
+                record(result, "pp29").points);
+    }
+
     @Test public void unmappedServerPoolIsAuditedWithoutInventingA329Row() throws Exception {
         JsonObject report = validReport("observed_absent");
         JsonObject draw = report.getAsJsonObject("data_coverage")
@@ -386,5 +523,123 @@ public class YkaWechatImportTest {
 
     @Test public void reportedDrawKeyMappingConflictIsRejected() throws Exception {
         JsonObject report = validReport("observed_absent"); JsonObject draw = report.getAsJsonObject("data_coverage").getAsJsonObject("draw_count"); draw.addProperty("status", "observed_present"); draw.addProperty("snapshot_complete", true); draw.addProperty("scope", "server_pool_snapshot"); JsonObject byId = new JsonObject(); byId.addProperty("81", 23); draw.add("by_pool_id", byId); addDirectDrawEvidence(draw); JsonObject byKey = new JsonObject(); byKey.addProperty("wxz29", 24); draw.add("by_pool_key", byKey); assertRejected(report);
+    }
+
+    @Test public void compatibilityUsesLastValidWardrobeAndBackgroundValues()
+            throws Exception {
+        JsonObject report = validReport("observed_present");
+        markCompatibilityCandidate(report, "wardrobe_snapshot_incomplete",
+                "standard_wardrobe_incomplete",
+                "draw_evidence_conflicted_or_incomplete",
+                "shot_src_snapshot_incomplete",
+                "background_ownership_unknown");
+
+        long mainFashion = ordinaryPool(catalogObject(), "lx29")
+                .getAsJsonArray("main_fashion_ids").get(0).getAsLong();
+        addOwnedFashion(report, mainFashion);
+        JsonObject lastUnowned = new JsonObject();
+        lastUnowned.addProperty("kind", "standard");
+        lastUnowned.addProperty("fashion_index", mainFashion);
+        lastUnowned.addProperty("owned", false);
+        lastUnowned.addProperty("ui_owned", false);
+        report.getAsJsonObject("data_coverage").getAsJsonObject("wardrobe_presence")
+                .getAsJsonArray("fashions").add(lastUnowned);
+
+        JsonObject draw = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("draw_count");
+        JsonObject byId = new JsonObject();
+        byId.addProperty("82", 17);
+        draw.add("by_pool_id", byId);
+        JsonObject byKey = new JsonObject();
+        byKey.addProperty("lx29", 99);
+        draw.add("by_pool_key", byKey);
+
+        JsonObject firstBackground = background(catalogObject(), 0);
+        long backgroundId = firstBackground.getAsJsonArray("shot_src_ids")
+                .get(0).getAsLong();
+        addShotEvidence(report, backgroundId, 1, 1);
+        JsonObject shotFrame = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("shot_src_unlocks")
+                .getAsJsonArray("records").get(0).getAsJsonObject();
+        JsonObject lastLocked = new JsonObject();
+        lastLocked.addProperty("tmp_id", backgroundId);
+        lastLocked.addProperty("count", 0);
+        lastLocked.addProperty("unlock_time", 2);
+        shotFrame.getAsJsonArray("triples").add(lastLocked);
+
+        YkaWechatImport.ImportResult result = generateCompatibility(report);
+
+        assertEquals(329, result.records.size());
+        assertEquals(0, record(result, "lx29").status);
+        assertEquals(17, record(result, "lx29").drawCount);
+        assertEquals(17, record(result, "pp29").drawCount);
+        assertEquals(0, record(result,
+                firstBackground.get("key").getAsString()).drawCount);
+        assertTrue(result.warnings.stream().anyMatch(value ->
+                value.contains("兼容模式")));
+    }
+
+    @Test public void compatibilityIgnoresIncompleteBackgroundRecords() throws Exception {
+        JsonObject report = validReport("observed_present");
+        markCompatibilityCandidate(report, "wardrobe_snapshot_incomplete",
+                "shot_src_snapshot_incomplete", "background_ownership_unknown");
+        JsonObject firstBackground = background(catalogObject(), 0);
+        long backgroundId = firstBackground.getAsJsonArray("shot_src_ids")
+                .get(0).getAsLong();
+        addShotEvidence(report, backgroundId, 1, 1);
+        report.getAsJsonObject("data_coverage").getAsJsonObject("shot_src_unlocks")
+                .getAsJsonArray("records").get(0).getAsJsonObject()
+                .addProperty("complete", false);
+
+        YkaWechatImport.ImportResult result = generateCompatibility(report);
+
+        assertEquals(0, record(result,
+                firstBackground.get("key").getAsString()).drawCount);
+    }
+
+    @Test public void compatibilityStillRejectsAccountConflict() throws Exception {
+        JsonObject report = validReport("observed_present");
+        markCompatibilityCandidate(report, "wardrobe_snapshot_incomplete",
+                "account_identity_conflicted");
+        try {
+            generateCompatibility(report);
+            fail("账号身份冲突不得被兼容模式放宽");
+        } catch(YkaWechatImport.ImportDataError expected) {
+            assertNotNull(expected.getMessage());
+        }
+    }
+
+    @Test public void compatibilityDoesNotTrustForgedAppliedMarker() throws Exception {
+        JsonObject report = validReport("observed_absent");
+        markCompatibilityCandidate(report, "wardrobe_snapshot_incomplete");
+        JsonObject wardrobe = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("wardrobe_presence");
+        wardrobe.addProperty("snapshot_observed", false);
+        wardrobe.addProperty("snapshot_messages", 0);
+        JsonObject forged = new JsonObject();
+        forged.addProperty("enabled", true);
+        forged.addProperty("applied", true);
+        report.add("compatibility_mode", forged);
+
+        try {
+            generateCompatibility(report);
+            fail("外部报告不得伪造兼容模式门禁");
+        } catch(YkaWechatImport.ImportDataError expected) {
+            assertNotNull(expected.getMessage());
+        }
+    }
+
+    @Test public void compatibilityRejectsMissingCatalogShaAsDataError() throws Exception {
+        JsonObject report = validReport("observed_present");
+        markCompatibilityCandidate(report, "wardrobe_snapshot_incomplete");
+        JsonObject catalog = catalogObject();
+        catalog.getAsJsonObject("game_catalog").remove("sha256");
+
+        try {
+            YkaWechatImport.generateImportCodeFromReport(report, catalog.toString(), true);
+            fail("目录 SHA 缺失时不得生成兼容导出");
+        } catch(YkaWechatImport.ImportDataError expected) {
+            assertNotNull(expected.getMessage());
+        }
     }
 }

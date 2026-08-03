@@ -1,0 +1,5 @@
+d /var/lib/ykaphone-pcap 0750 ykapcap ykapcap -
+d /var/lib/ykaphone-pcap/parts 0700 ykapcap ykapcap -
+d /var/lib/ykaphone-pcap/cases 0700 ykapcap ykapcap -
+d /var/lib/ykaphone-pcap/retained 0700 ykapcap ykapcap -
+d /var/lib/ykaphone-pcap/state 0700 ykapcap ykapcap -

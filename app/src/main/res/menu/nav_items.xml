@@ -25,6 +25,10 @@
             android:id="@+id/open_log"
             android:title="@string/app_log"
             android:icon="@drawable/ic_text_snippet" />
+        <item
+            android:id="@+id/yka_diagnostics"
+            android:title="@string/yka_diagnostics_title"
+            android:icon="@drawable/ic_text_snippet" />
     </group>
     <group android:id="@+id/group_social">
         <item

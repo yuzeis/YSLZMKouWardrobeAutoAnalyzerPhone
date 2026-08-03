@@ -20,7 +20,7 @@ public class YkaCompatibilityProfileTest {
         Assert.assertEquals("yslzm-cn-compact-mppc-v1", profile.profileId);
         Assert.assertTrue(profile.isKnownServicePort(9227));
         Assert.assertFalse(profile.isKnownServicePort(44333));
-        Assert.assertEquals("00000102", profile.catalogBundleId);
+        Assert.assertEquals("00000103", profile.catalogBundleId);
         Assert.assertEquals(1, profile.parserVersion);
     }
 
@@ -38,22 +38,27 @@ public class YkaCompatibilityProfileTest {
 
     @Test(expected = IllegalArgumentException.class)
     public void decimalOpcodeFailsClosed() throws Exception {
-        String json = bundledProfile().replace("\"fashion_info_ack\": [143]",
-                "\"fashion_info_ack\": [143.5]");
-        YkaCompatibilityProfile.load(json);
+        JsonObject document = bundledProfileDocument();
+        JsonArray invalid = new JsonArray();
+        invalid.add(143.5);
+        businessOpcodes(document).add("fashion_info_ack", invalid);
+        YkaCompatibilityProfile.load(document.toString());
     }
 
     @Test(expected = IllegalArgumentException.class)
     public void missingRequiredOpcodeFailsClosed() throws Exception {
-        String json = bundledProfile().replace("\"photo_info\": [637],", "");
-        YkaCompatibilityProfile.load(json);
+        JsonObject document = bundledProfileDocument();
+        businessOpcodes(document).remove("photo_info");
+        YkaCompatibilityProfile.load(document.toString());
     }
 
     @Test(expected = IllegalArgumentException.class)
     public void duplicateBusinessOpcodeFailsClosed() throws Exception {
-        String json = bundledProfile().replace("\"photo_info\": [637]",
-                "\"photo_info\": [576]");
-        YkaCompatibilityProfile.load(json);
+        JsonObject document = bundledProfileDocument();
+        JsonArray duplicate = new JsonArray();
+        duplicate.add(576);
+        businessOpcodes(document).add("photo_info", duplicate);
+        YkaCompatibilityProfile.load(document.toString());
     }
 
     @Test(expected = IllegalArgumentException.class)
@@ -70,5 +75,14 @@ public class YkaCompatibilityProfileTest {
         return new String(Files.readAllBytes(
                 Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
                 StandardCharsets.UTF_8);
+    }
+
+    private static JsonObject bundledProfileDocument() throws Exception {
+        return JsonParser.parseString(bundledProfile()).getAsJsonObject();
+    }
+
+    private static JsonObject businessOpcodes(JsonObject document) {
+        return document.getAsJsonArray("profiles").get(0).getAsJsonObject()
+                .getAsJsonObject("business_opcodes");
     }
 }

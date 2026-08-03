@@ -5,6 +5,7 @@ import android.util.Base64;
 
 import androidx.test.core.app.ApplicationProvider;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -39,7 +40,10 @@ import java.util.concurrent.atomic.AtomicReference;
 public class YkaConfigVerifierTest {
     private static final long VALID_NOW =
             Instant.parse("2026-07-24T00:00:00Z").toEpochMilli();
+    private static final long REAL_BUILTIN_NOW =
+            Instant.parse("2026-08-04T02:00:00Z").toEpochMilli();
     private static byte[] realBuiltin;
+    private static byte[] realDictionary;
     private static byte[] realTrust;
     private static JsonObject builtinRoot;
     private static KeyPair testKey;
@@ -51,6 +55,7 @@ public class YkaConfigVerifierTest {
         if(realBuiltin == null) {
             Context context = RuntimeEnvironment.getApplication();
             realBuiltin = readAsset(context, "yka/YKAConfigBuiltin.json");
+            realDictionary = readAsset(context, "yka/YKAC1Dictionary.json");
             realTrust = readAsset(context, "yka/YKAConfigTrust.json");
             builtinRoot = JsonParser.parseString(new String(realBuiltin,
                     StandardCharsets.UTF_8)).getAsJsonObject();
@@ -63,11 +68,57 @@ public class YkaConfigVerifierTest {
 
     @Test public void acceptsRealBuiltinSignatureAndBindings() {
         YkaConfigBundle bundle = YkaConfigVerifier.verify(realBuiltin, realTrust,
-                VALID_NOW, 10003, 1049, false);
-        Assert.assertEquals(1, bundle.configVersion());
+                REAL_BUILTIN_NOW, 10003, 1072, false);
+        Assert.assertEquals(4, bundle.configVersion());
         Assert.assertEquals("com.zulong.yslzm", bundle.targetPackage());
-        Assert.assertEquals("00000102",
+        Assert.assertEquals("00000103",
                 bundle.compatibilityProfile().catalogBundleId);
+    }
+
+    @Test public void remoteConfigMustMatchStandaloneC1Dictionary()
+            throws Exception {
+        YkaC1Dictionary dictionary =
+                YkaC1Dictionary.load(realDictionary, realTrust);
+        byte[] builtin = signedVersion(1, "pairing-builtin-v1",
+                "2026-01-01T00:00:00Z", "2030-01-01T00:00:00Z");
+        YkaConfigStore store = YkaConfigStore.forTests(
+                temporaryFolder.newFolder("pairing"), builtin, testTrust,
+                YkaConfigVerifier.SHELL_VERSION, 1072, () -> REAL_BUILTIN_NOW);
+
+        byte[] matching = signedVersion(2, "pairing-match-v2",
+                "2026-07-25T00:00:00Z", "2030-01-01T00:00:00Z");
+        Assert.assertEquals("pairing-match-v2",
+                store.validateCandidatePairing(matching, dictionary).configId());
+
+        JsonObject mismatch = builtinRoot.deepCopy();
+        mismatch.addProperty("config_version", 3);
+        mismatch.addProperty("config_id", "pairing-mismatch-v3");
+        mismatch.addProperty("issued_at", "2026-07-25T00:00:00Z");
+        mismatch.addProperty("expires_at", "2030-01-01T00:00:00Z");
+        JsonObject compact = mismatch.getAsJsonObject("compact_catalog");
+        compact.addProperty("default_width",
+                compact.get("default_width").getAsInt() + 1);
+        compact.addProperty("content_sha256", "");
+        String compactHash = sha256(compact.toString().getBytes(
+                StandardCharsets.UTF_8)).toLowerCase(Locale.ROOT);
+        compact.addProperty("content_sha256", compactHash);
+        mismatch.getAsJsonObject("compact_registry")
+                .getAsJsonObject("catalogs")
+                .addProperty(compact.get("catalog_id").getAsString(), compactHash);
+        mismatch.getAsJsonObject("content_sha256").addProperty(
+                "compact_catalog", sha256(
+                        YkaConfigVerifier.canonicalBytes(compact)));
+        mismatch.getAsJsonObject("content_sha256").addProperty(
+                "compact_registry", sha256(YkaConfigVerifier.canonicalBytes(
+                        mismatch.getAsJsonObject("compact_registry"))));
+
+        try {
+            store.validateCandidatePairing(signRoot(mismatch), dictionary);
+            Assert.fail("expected C1 dictionary pairing rejection");
+        } catch(IllegalArgumentException expected) {
+            Assert.assertTrue(expected.getMessage().contains(
+                    "does not match C1 dictionary"));
+        }
     }
 
     @Test public void rejectsTamperedSignedContent() {
@@ -112,6 +163,8 @@ public class YkaConfigVerifierTest {
         JsonObject future = builtinRoot.deepCopy();
         future.addProperty("config_version", 2);
         future.addProperty("config_id", "future-shell-v2");
+        future.addProperty("issued_at", "2026-01-01T00:00:00Z");
+        future.addProperty("expires_at", "2030-01-01T00:00:00Z");
         future.addProperty("min_shell_version", 2);
         byte[] document = signRoot(future);
         try {
@@ -214,7 +267,9 @@ public class YkaConfigVerifierTest {
 
         overwrite(new File(directory, "current.json"), new byte[]{1, 2, 3});
         Assert.assertNull(store.etag());
-        Assert.assertEquals("remote-v2", store.snapshot().configId());
+        // A lower remote rollback is not an availability fallback: only the
+        // signed builtin remains eligible below the recorded high-water mark.
+        Assert.assertEquals("builtin-v1", store.snapshot().configId());
         overwrite(new File(directory, "previous.json"), new byte[]{4, 5, 6});
         Assert.assertEquals("builtin-v1", store.snapshot().configId());
     }
@@ -268,6 +323,44 @@ public class YkaConfigVerifierTest {
         Assert.assertTrue(attempted.get());
     }
 
+    @Test public void rejectsDeepJsonBeforeParserOrCanonicalizerCanOverflow() {
+        String nestedText = "{\"value\":" + "[".repeat(256) + "null"
+                + "]".repeat(256) + "}";
+        try {
+            YkaConfigVerifier.parseObject(nestedText, "configuration");
+            Assert.fail("expected JSON depth rejection");
+        } catch(IllegalArgumentException expected) {
+            Assert.assertTrue(expected.getMessage().contains("nesting exceeds"));
+        }
+
+        JsonArray root = new JsonArray();
+        JsonArray cursor = root;
+        for(int index = 0; index < 256; index++) {
+            JsonArray child = new JsonArray();
+            cursor.add(child);
+            cursor = child;
+        }
+        try {
+            YkaConfigVerifier.canonicalBytes(root);
+            Assert.fail("expected canonical JSON depth rejection");
+        } catch(IllegalArgumentException expected) {
+            Assert.assertTrue(expected.getMessage().contains("nesting exceeds"));
+        }
+    }
+
+    @Test public void updaterContainsParserResourceFailures() {
+        Context context = RuntimeEnvironment.getApplication();
+        YkaConfigUpdater.runQuietly(context, ignored -> {
+            throw new StackOverflowError("deep JSON");
+        });
+        YkaConfigUpdater.runQuietly(context, ignored -> {
+            throw new OutOfMemoryError("oversized JSON");
+        });
+        YkaConfigUpdater.runQuietly(context, ignored -> {
+            throw new NoClassDefFoundError("optional TLS runtime unavailable");
+        });
+    }
+
     @Test public void etagGrammarRejectsLengthWhitespaceAndCrLf() {
         Assert.assertEquals("\"strong\"",
                 YkaConfigStore.normalizeEtag("\"strong\""));
@@ -297,6 +390,9 @@ public class YkaConfigVerifierTest {
         Assert.assertEquals(
                 "https://gitee.com/yuzeis/yka/raw/main/config/latest.json",
                 source.get("url").getAsString());
+        Assert.assertEquals(
+                "https://gitee.com/yuzeis/yka/raw/main/config/YKAC1Dictionary.json",
+                source.get("dictionary_url").getAsString());
     }
 
     private static byte[] signedVersion(long version, String id, String issued,

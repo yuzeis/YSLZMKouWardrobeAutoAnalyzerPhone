@@ -29,6 +29,15 @@
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/tcp_udp_exporter" app:iconSpaceReserved="false">
+        <DropDownPreference
+            app:key="yka_remote_collector_route"
+            app:title="@string/yka_remote_collector_route"
+            android:entries="@array/yka_remote_collector_route_labels"
+            android:entryValues="@array/yka_remote_collector_routes"
+            app:defaultValue="primary"
+            app:iconSpaceReserved="false"
+            app:useSimpleSummaryProvider="true" />
+
         <EditTextPreference
             app:key="collector_ip_address"
             app:title="@string/receiver_ip_address"
@@ -133,6 +142,13 @@
             app:iconSpaceReserved="false" />
 
         <SwitchPreference
+            app:key="restart_on_disconnect"
+            app:title="@string/restart_on_disconnection"
+            app:summary="@string/restart_on_disconnection_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreference
             app:key="pcapng_format"
             app:title="@string/pcapng_format"
             app:iconSpaceReserved="false"
@@ -215,6 +231,13 @@
             app:title="@string/filename_prefix"
             app:summary="@string/filename_prefix_description"
             app:defaultValue="PCAPdroid_"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreference
+            app:key="yka_compatibility_mode"
+            app:title="@string/yka_compatibility_mode"
+            app:summary="@string/yka_compatibility_mode_summary"
+            app:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <Preference

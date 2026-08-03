@@ -25,11 +25,19 @@ keystore/
 # Captures, reports, and private verification evidence
 captures/
 evidence/
-pcap/
+/pcap/
 reports/
 screenshots/
 *.pcap
 *.pcapng
+/verification/*/
+/verification/*.json
+/verification/*.md
+/docs/C1_CODEC4_SPEC.md
+/docs/C1_SINGLE_FILE_DICTIONARY.md
+/docs/LATEST_SOURCE_EVIDENCE.md
+/docs/VER12_IMPLEMENTATION_PLAN.md
+*.legacy-disabled
 Rec.md
 PLAN.md
 .codex-recovery/

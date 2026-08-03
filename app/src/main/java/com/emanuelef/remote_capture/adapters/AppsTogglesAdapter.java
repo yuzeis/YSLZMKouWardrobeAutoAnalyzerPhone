@@ -30,6 +30,7 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.widget.SwitchCompat;
+import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.emanuelef.remote_capture.Log;
@@ -45,6 +46,7 @@ import java.util.Set;
 public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.AppViewHolder> {
     private static final String TAG = "AppToggleAdapter";
     private final LayoutInflater mLayoutInflater;
+    private final android.graphics.drawable.Drawable mUnknownIcon;
     private final Set<String> mCheckedItems;
     private AppToggleListener mListener;
     private String mFilter = "";
@@ -55,6 +57,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
 
     public AppsTogglesAdapter(Context context, Set<String> checkedItems) {
         mLayoutInflater = (LayoutInflater)context.getSystemService(Context.LAYOUT_INFLATER_SERVICE);
+        mUnknownIcon = ContextCompat.getDrawable(context, R.drawable.ic_image);
         mCheckedItems = new ArraySet<>(checkedItems);
         mListener = null;
     }
@@ -100,6 +103,8 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
         view.setOnClickListener((v) -> {
             if(mRecyclerView != null) {
                 int pos = recyclerViewHolder.getAbsoluteAdapterPosition();
+                if(pos == RecyclerView.NO_POSITION)
+                    return;
                 AppDescriptor app = getItem(pos);
 
                 if (app != null) {
@@ -112,6 +117,8 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
         recyclerViewHolder.toggle.setOnClickListener((v) -> {
             if(mRecyclerView != null) {
                 int pos = recyclerViewHolder.getAbsoluteAdapterPosition();
+                if(pos == RecyclerView.NO_POSITION)
+                    return;
                 boolean checked = ((SwitchCompat)v).isChecked();
                 handleToggle(pos, checked);
             }
@@ -124,12 +131,22 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
     public void onBindViewHolder(@NonNull AppViewHolder holder, int position) {
         AppDescriptor app = getItem(position);
 
+        holder.icon.setImageDrawable(null);
+        if(app == null)
+            return;
+
         holder.appName.setText(app.getName());
         holder.packageName.setText(app.getPackageName());
         holder.toggle.setChecked(mCheckedItems.contains(app.getPackageName()));
 
-        if(app.getIcon() != null)
-            holder.icon.setImageDrawable(app.getIcon());
+        android.graphics.drawable.Drawable icon = app.getIcon();
+        holder.icon.setImageDrawable(icon != null ? icon : mUnknownIcon);
+    }
+
+    @Override
+    public void onViewRecycled(@NonNull AppViewHolder holder) {
+        holder.icon.setImageDrawable(null);
+        super.onViewRecycled(holder);
     }
 
     private boolean isFiltering() {
@@ -149,7 +166,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
     }
 
     public AppDescriptor getItem(int pos) {
-        if((pos < 0) || (pos > getItemCount()))
+        if((pos < 0) || (pos >= getItemCount()))
             return null;
 
         return getApps().get(pos);
@@ -157,6 +174,8 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
 
     private void handleToggle(int old_pos, boolean checked) {
         AppDescriptor app = getItem(old_pos);
+        if(app == null)
+            return;
         String packageName = app.getPackageName();
 
         if(checked == mCheckedItems.contains(packageName))
@@ -240,7 +259,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
     }
 
     public void setApps(List<AppDescriptor> apps) {
-        mApps = apps;
+        mApps = apps != null ? apps : new ArrayList<>();
         refreshedFiteredApps();
     }
 
@@ -256,5 +275,14 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
 
     public void setAppToggleListener(final AppToggleListener listener) {
         mListener = listener;
+    }
+
+    /** Used by YKA's target picker, which intentionally permits one package only. */
+    public void setSingleSelection(String packageName) {
+        if(packageName == null)
+            return;
+        mCheckedItems.clear();
+        mCheckedItems.add(packageName);
+        refreshedFiteredApps();
     }
 }

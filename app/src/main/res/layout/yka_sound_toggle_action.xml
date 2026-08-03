@@ -15,7 +15,7 @@
         android:layout_height="24dp"
         android:contentDescription="@string/yka_sound_icon_description"
         android:src="@drawable/ic_volume_up"
-        android:tint="@android:color/white" />
+        app:tint="@android:color/white" />
 
     <com.google.android.material.switchmaterial.SwitchMaterial
         android:id="@+id/yka_sound_switch"

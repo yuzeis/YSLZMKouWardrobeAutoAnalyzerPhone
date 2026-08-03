@@ -5,6 +5,7 @@
  */
 package com.emanuelef.remote_capture.yka.export;
 
+import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -41,12 +42,12 @@ public final class YkaCompactCodec {
     /** Parsed and hash-verified immutable compact catalog. */
     public static final class Catalog {
         private final JsonObject source;
-        private final String catalogId;
-        private final int defaultWidth;
-        private final int statusCount;
-        private final int scale;
-        private final List<OrdinaryPool> ordinary;
-        private final List<String> backgrounds;
+        final String catalogId;
+        final int defaultWidth;
+        final int statusCount;
+        final int scale;
+        final List<OrdinaryPool> ordinary;
+        final List<String> backgrounds;
 
         private Catalog(JsonObject source, String catalogId, int defaultWidth, int statusCount,
                         int scale, List<OrdinaryPool> ordinary, List<String> backgrounds) {
@@ -80,7 +81,7 @@ public final class YkaCompactCodec {
         }
     }
 
-    private static final class OrdinaryPool {
+    static final class OrdinaryPool {
         final String key;
         final int slotCount;
         final int sourceWidth;
@@ -97,7 +98,7 @@ public final class YkaCompactCodec {
         }
     }
 
-    private static final class ParsedRows {
+    static final class ParsedRows {
         final int[] statuses;
         final long[] draws;
         final List<List<Integer>> subsets;
@@ -200,8 +201,18 @@ public final class YkaCompactCodec {
                 ordinary, backgrounds);
     }
 
-    /** Encode canonical import JSON into a canonical C1 wire. */
-    public static byte[] encode(String canonicalJson, Catalog catalog, Integer targetWidth) {
+    /** Encode using the complete codec set declared by the D2 dictionary. */
+    public static byte[] encode(String canonicalJson, Catalog catalog, Integer targetWidth,
+                                int codecCount) {
+        if(codecCount != 5)
+            throw failure("C1 codec capability count is invalid");
+        byte[] legacy = encodeLegacy(canonicalJson, catalog, targetWidth);
+        byte[] codec4 = YkaCompactCodec4.encode(canonicalJson, catalog, targetWidth);
+        return codec4.length < legacy.length ? codec4 : legacy;
+    }
+
+    /** Legacy C1-H1 profiles 0..3, retained byte-for-byte for conformance. */
+    static byte[] encodeLegacy(String canonicalJson, Catalog catalog, Integer targetWidth) {
         if(catalog == null)
             throw failure("compact catalog is required");
         int width = targetWidth == null ? catalog.defaultWidth : targetWidth;
@@ -280,11 +291,20 @@ public final class YkaCompactCodec {
     }
 
     /** Decode C1 wire and reject all non-canonical encodings. */
+    public static String decode(byte[] wire, YkaC1Dictionary dictionary) {
+        if(dictionary == null)
+            throw failure("C1 dictionary is required");
+        return decode(wire, dictionary.catalogForWire(wire));
+    }
+
+    /** Decode C1 wire and reject all non-canonical encodings. */
     public static String decode(byte[] wire, Catalog catalog) {
         if(wire == null || wire.length < 9 || wire.length > YkaExportCodec.MAX_WIRE_BYTES)
             throw failure("C1 wire length is invalid");
         String catalogId = decodeCatalogId(Arrays.copyOfRange(wire, 0, 4));
         int codecId = wire[4] & 0xFF;
+        if(codecId == YkaCompactCodec4.ID)
+            return YkaCompactCodec4.decode(wire, catalog);
         if(codecId < 0 || codecId > 3)
             throw failure("C1 codec_id is unknown");
         if(!catalog.catalogId.equals(catalogId))
@@ -326,8 +346,8 @@ public final class YkaCompactCodec {
             subsets.add(readSubset(reader, pool.slotCount));
         long[] draws = new long[catalog.ordinary.size()];
         if(hasDraws) {
-            int nonzeroCount = readTruncated(reader,
-                    BigInteger.valueOf(catalog.ordinary.size() + 1L)).intValueExact();
+            int nonzeroCount = intValueExact(readTruncated(reader,
+                    BigInteger.valueOf(catalog.ordinary.size() + 1L)));
             List<Integer> nonzero = unrankCombination(catalog.ordinary.size(), nonzeroCount,
                     readTruncated(reader, combination(catalog.ordinary.size(), nonzeroCount)));
             for(int index : nonzero)
@@ -369,7 +389,7 @@ public final class YkaCompactCodec {
             }
         }
         String canonical = YkaExportCodec.canonicalJson(rows);
-        byte[] encoded = encode(canonical, catalog, width);
+        byte[] encoded = encodeLegacy(canonical, catalog, width);
         if(!Arrays.equals(encoded, wire))
             throw failure("C1 wire is not canonical");
         return canonical;
@@ -381,7 +401,7 @@ public final class YkaCompactCodec {
         return wire[4] & 0xFF;
     }
 
-    private static ParsedRows parseRows(JsonArray rows, Catalog catalog, int width) {
+    static ParsedRows parseRows(JsonArray rows, Catalog catalog, int width) {
         int ordinaryCount = catalog.ordinary.size();
         int backgroundCount = catalog.backgrounds.size();
         if(rows.size() != ordinaryCount && rows.size() != ordinaryCount + backgroundCount)
@@ -449,7 +469,7 @@ public final class YkaCompactCodec {
         return new ParsedRows(statuses, draws, subsets, backgrounds);
     }
 
-    private static List<int[]> slotPoints(OrdinaryPool pool, int width, int scale) {
+    static List<int[]> slotPoints(OrdinaryPool pool, int width, int scale) {
         int markerSize = pool.sourceWidth / 20;
         ArrayList<int[]> points = new ArrayList<>(pool.slotCount);
         HashSet<Long> unique = new HashSet<>();
@@ -475,7 +495,7 @@ public final class YkaCompactCodec {
         return ((long)x << 32) ^ (y & 0xFFFFFFFFL);
     }
 
-    private static BigInteger rankHistogram(int[] counts, int poolCount, int statusCount) {
+    static BigInteger rankHistogram(int[] counts, int poolCount, int statusCount) {
         if(counts.length != statusCount || Arrays.stream(counts).sum() != poolCount)
             throw failure("status histogram is invalid");
         BigInteger rank = BigInteger.ZERO;
@@ -491,7 +511,7 @@ public final class YkaCompactCodec {
         return rank;
     }
 
-    private static int[] unrankHistogram(int poolCount, int statusCount, BigInteger rank) {
+    static int[] unrankHistogram(int poolCount, int statusCount, BigInteger rank) {
         BigInteger total = combination(poolCount + statusCount - 1, statusCount - 1);
         requireRank(rank, total, "status histogram rank");
         int[] counts = new int[statusCount];
@@ -518,7 +538,7 @@ public final class YkaCompactCodec {
         return counts;
     }
 
-    private static BigInteger permutations(int[] counts) {
+    static BigInteger permutations(int[] counts) {
         int total = Arrays.stream(counts).sum();
         BigInteger value = factorial(total);
         for(int count : counts)
@@ -526,7 +546,7 @@ public final class YkaCompactCodec {
         return value;
     }
 
-    private static BigInteger rankSequence(int[] statuses, int[] counts) {
+    static BigInteger rankSequence(int[] statuses, int[] counts) {
         int[] remaining = counts.clone();
         BigInteger rank = BigInteger.ZERO;
         for(int status : statuses) {
@@ -546,7 +566,7 @@ public final class YkaCompactCodec {
         return rank;
     }
 
-    private static int[] unrankSequence(int[] counts, BigInteger rank) {
+    static int[] unrankSequence(int[] counts, BigInteger rank) {
         requireRank(rank, permutations(counts), "status sequence rank");
         int[] remaining = counts.clone();
         int[] statuses = new int[Arrays.stream(counts).sum()];
@@ -573,7 +593,7 @@ public final class YkaCompactCodec {
         return statuses;
     }
 
-    private static BigInteger rankCombination(int n, int k, List<Integer> selected) {
+    static BigInteger rankCombination(int n, int k, List<Integer> selected) {
         if(k < 0 || k > n || selected.size() != k)
             throw failure("combination indexes are invalid");
         ArrayList<Integer> sorted = new ArrayList<>(new HashSet<>(selected));
@@ -593,7 +613,7 @@ public final class YkaCompactCodec {
         return rank;
     }
 
-    private static List<Integer> unrankCombination(int n, int k, BigInteger rank) {
+    static List<Integer> unrankCombination(int n, int k, BigInteger rank) {
         BigInteger count = k >= 0 && k <= n ? combination(n, k) : BigInteger.ZERO;
         requireRank(rank, count, "combination rank");
         ArrayList<Integer> selected = new ArrayList<>(k);
@@ -660,7 +680,8 @@ public final class YkaCompactCodec {
             return reader.readInt(1) == 0 ? Collections.emptyList() : range(n);
         int representation = reader.readInt(1);
         if(representation == 0) {
-            int k = readTruncated(reader, BigInteger.valueOf(n - 1L)).intValueExact() + 1;
+            int k = intValueExact(readTruncated(reader,
+                    BigInteger.valueOf(n - 1L))) + 1;
             BigInteger rank = readTruncated(reader, combination(n, k));
             return unrankCombination(n, k, rank);
         }
@@ -675,7 +696,7 @@ public final class YkaCompactCodec {
         return selected;
     }
 
-    private static void writeGamma(BitWriter writer, long value) {
+    static void writeGamma(BitWriter writer, long value) {
         if(value < 1 || value > MAX_SAFE_INTEGER)
             throw failure("draw count exceeds the JavaScript safe integer range");
         int suffixWidth = 63 - Long.numberOfLeadingZeros(value);
@@ -683,21 +704,21 @@ public final class YkaCompactCodec {
         writer.write(BigInteger.valueOf(value), suffixWidth + 1);
     }
 
-    private static long readGamma(BitReader reader) {
+    static long readGamma(BitReader reader) {
         int zeroCount = 0;
         while(reader.readInt(1) == 0) {
             zeroCount++;
             if(zeroCount > 52)
                 throw failure("draw count gamma encoding exceeds the safe range");
         }
-        long suffix = reader.read(zeroCount).longValueExact();
+        long suffix = longValueExact(reader.read(zeroCount));
         long value = (1L << zeroCount) | suffix;
         if(value > MAX_SAFE_INTEGER)
             throw failure("draw count exceeds the JavaScript safe integer range");
         return value;
     }
 
-    private static void writeTruncated(BitWriter writer, BigInteger value, BigInteger count) {
+    static void writeTruncated(BitWriter writer, BigInteger value, BigInteger count) {
         requireRank(value, count, "truncated binary value");
         if(BigInteger.ONE.equals(count))
             return;
@@ -709,7 +730,7 @@ public final class YkaCompactCodec {
             writer.write(value.add(threshold), baseWidth + 1);
     }
 
-    private static BigInteger readTruncated(BitReader reader, BigInteger count) {
+    static BigInteger readTruncated(BitReader reader, BigInteger count) {
         if(count.signum() <= 0)
             throw failure("truncated binary range is invalid");
         if(BigInteger.ONE.equals(count))
@@ -722,7 +743,7 @@ public final class YkaCompactCodec {
         return prefix.shiftLeft(1).or(reader.read(1)).subtract(threshold);
     }
 
-    private static int truncatedLength(BigInteger value, BigInteger count) {
+    static int truncatedLength(BigInteger value, BigInteger count) {
         requireRank(value, count, "truncated binary value");
         if(BigInteger.ONE.equals(count))
             return 0;
@@ -731,7 +752,7 @@ public final class YkaCompactCodec {
         return value.compareTo(threshold) < 0 ? baseWidth : baseWidth + 1;
     }
 
-    private static BigInteger combination(int n, int k) {
+    static BigInteger combination(int n, int k) {
         if(k < 0 || k > n)
             return BigInteger.ZERO;
         int reduced = Math.min(k, n - k);
@@ -840,7 +861,21 @@ public final class YkaCompactCodec {
         }
     }
 
-    private static YkaTransportException failure(String message) {
+    static int intValueExact(BigInteger value) {
+        int result = value.intValue();
+        if(!BigInteger.valueOf(result).equals(value))
+            throw new ArithmeticException("BigInteger does not fit in int");
+        return result;
+    }
+
+    static long longValueExact(BigInteger value) {
+        long result = value.longValue();
+        if(!BigInteger.valueOf(result).equals(value))
+            throw new ArithmeticException("BigInteger does not fit in long");
+        return result;
+    }
+
+    static YkaTransportException failure(String message) {
         return new YkaTransportException(message);
     }
 
@@ -848,7 +883,7 @@ public final class YkaCompactCodec {
         return new YkaTransportException(message, cause);
     }
 
-    private static final class BitWriter {
+    static final class BitWriter {
         private final ByteArrayOutputStream output = new ByteArrayOutputStream();
         private int current;
         private int bitCount;
@@ -881,7 +916,7 @@ public final class YkaCompactCodec {
         }
     }
 
-    private static final class BitReader {
+    static final class BitReader {
         private final byte[] data;
         private int position;
 
@@ -904,7 +939,7 @@ public final class YkaCompactCodec {
         }
 
         int readInt(int width) {
-            return read(width).intValueExact();
+            return intValueExact(read(width));
         }
 
         void requireZeroPadding() {

@@ -23,6 +23,44 @@
 #define TEST_MAX_PKTS 8
 #define TEST_MAX_SIZE 10240
 
+static int stop_callback_count;
+static pcap_dump_stop_reason_t last_stop_reason;
+static int direct_dump_callback_count;
+static uint64_t direct_dump_bytes;
+
+static void record_dump_stop(struct pcapdroid *pd,
+                             pcap_dump_stop_reason_t reason) {
+  (void)pd;
+  stop_callback_count++;
+  last_stop_reason = reason;
+}
+
+static void record_direct_dump(struct pcapdroid *pd, const int8_t *buf,
+                               int dump_size) {
+  assert(pd != NULL);
+  assert(buf != NULL);
+  assert(dump_size > 0);
+  direct_dump_callback_count++;
+  direct_dump_bytes += dump_size;
+}
+
+static int get_pcapng_preamble_size() {
+  pcapdroid_t pd = {0};
+  pcap_dumper_t *dumper = pcap_new_dumper(PCAPNG_DUMP, false, 65535, 0,
+                                          NULL, &pd);
+  char *preamble = NULL;
+
+  assert(dumper != NULL);
+  int preamble_size = pcap_get_preamble(dumper, &preamble);
+  assert(preamble_size > 0);
+  assert(preamble != NULL);
+  assert(pcap_get_dump_size(dumper) == (uint64_t)preamble_size);
+
+  pd_free(preamble);
+  pcap_destroy_dumper(dumper);
+  return preamble_size;
+}
+
 /* ******************************************************* */
 
 /* Tests that packets are correctly truncated to honor the "snaplen"
@@ -140,12 +178,123 @@ static void max_dump_size() {
   pd_free_test(pd);
 }
 
+/* PCAPNG must flush the last valid block and stop cleanly at the limit. */
+static void max_dump_size_pcapng() {
+  pcapdroid_t *pd = pd_init_test(PCAP_PATH "/metadata.pcap");
+
+  stop_callback_count = 0;
+  last_stop_reason = PCAP_DUMP_STOP_NORMAL;
+  pd->cb.stop_pcap_dump = record_dump_stop;
+  pd->pcap_dump.pcapng_format = true;
+  pd->pcap_dump.max_dump_size = TEST_MAX_SIZE;
+  pd_dump_to_file(pd);
+  pd_run(pd);
+  pd_done_dump();
+
+  assert(pd_dump_file_size() > 0);
+  assert(pd_dump_file_size() <= TEST_MAX_SIZE);
+  assert(stop_callback_count == 1);
+  assert(last_stop_reason == PCAP_DUMP_STOP_MAX_SIZE);
+  pd_free_test(pd);
+}
+
+/* An item which ends exactly at max_dump_size is valid; only the next item
+ * stops the dump, while the valid buffered tail is still exported once. */
+static void max_dump_size_pcapng_exact() {
+  pcapdroid_t pd = {0};
+  struct timeval tv = {.tv_sec = 1, .tv_usec = 2};
+  const char packet[] = {0x45};
+  const uint64_t packet_block_size = sizeof(pcapng_enh_packet_block_t)
+      + 4 /* trailing total_length */
+      + 4 /* one-byte packet plus padding */;
+  const uint64_t max_dump_size = get_pcapng_preamble_size()
+      + packet_block_size;
+
+  direct_dump_callback_count = 0;
+  direct_dump_bytes = 0;
+  pcap_dumper_t *dumper = pcap_new_dumper(PCAPNG_DUMP, false, 65535,
+                                          max_dump_size,
+                                          record_direct_dump, &pd);
+  assert(dumper != NULL);
+  assert(!pcap_max_dump_size_reached(dumper));
+
+  assert(pcap_dump_packet(dumper, packet, sizeof(packet), &tv, -1, 0));
+  assert(pcap_get_dump_size(dumper) == max_dump_size);
+  assert(!pcap_max_dump_size_reached(dumper));
+
+  assert(!pcap_dump_packet(dumper, packet, sizeof(packet), &tv, -1, 0));
+  assert(pcap_get_dump_size(dumper) == max_dump_size);
+  assert(pcap_max_dump_size_reached(dumper));
+  assert(direct_dump_callback_count == 0);
+  assert(direct_dump_bytes == 0);
+
+  pcap_destroy_dumper(dumper);
+  assert(direct_dump_callback_count == 1);
+  assert(direct_dump_bytes == packet_block_size);
+}
+
+/* With room for the preamble only, the first packet stops the dump exactly
+ * once and the rest of the capture cannot append packet data. */
+static void max_dump_size_pcapng_preamble() {
+  pcapdroid_t *pd = pd_init_test(PCAP_PATH "/metadata.pcap");
+
+  stop_callback_count = 0;
+  last_stop_reason = PCAP_DUMP_STOP_NORMAL;
+  direct_dump_callback_count = 0;
+  direct_dump_bytes = 0;
+  pd->cb.stop_pcap_dump = record_dump_stop;
+  pd->cb.send_pcap_dump = record_direct_dump;
+  pd->pcap_dump.enabled = true;
+  pd->pcap_dump.pcapng_format = true;
+  pd->pcap_dump.max_dump_size = get_pcapng_preamble_size();
+
+  pd_run(pd);
+
+  assert(pd->pcap_dump.dumper == NULL);
+  assert(stop_callback_count == 1);
+  assert(last_stop_reason == PCAP_DUMP_STOP_MAX_SIZE);
+  assert(direct_dump_callback_count == 0);
+  assert(direct_dump_bytes == 0);
+  pd_free_test(pd);
+}
+
+/* A limit smaller than the preamble stops before packet processing and must
+ * not trigger a second stop at capture teardown. */
+static void max_dump_size_pcapng_tiny() {
+  pcapdroid_t *pd = pd_init_test(PCAP_PATH "/metadata.pcap");
+  const int preamble_size = get_pcapng_preamble_size();
+
+  assert(preamble_size > 1);
+  stop_callback_count = 0;
+  last_stop_reason = PCAP_DUMP_STOP_NORMAL;
+  direct_dump_callback_count = 0;
+  direct_dump_bytes = 0;
+  pd->cb.stop_pcap_dump = record_dump_stop;
+  pd->cb.send_pcap_dump = record_direct_dump;
+  pd->pcap_dump.enabled = true;
+  pd->pcap_dump.pcapng_format = true;
+  pd->pcap_dump.max_dump_size = preamble_size - 1;
+
+  pd_run(pd);
+
+  assert(pd->pcap_dump.dumper == NULL);
+  assert(stop_callback_count == 1);
+  assert(last_stop_reason == PCAP_DUMP_STOP_MAX_SIZE);
+  assert(direct_dump_callback_count == 0);
+  assert(direct_dump_bytes == 0);
+  pd_free_test(pd);
+}
+
 /* ******************************************************* */
 
 int main(int argc, char **argv) {
   add_test("snaplen", test_snaplen);
   add_test("max_pkts_per_flow", max_pkts_per_flow);
   add_test("max_dump_size", max_dump_size);
+  add_test("max_dump_size_pcapng", max_dump_size_pcapng);
+  add_test("max_dump_size_pcapng_exact", max_dump_size_pcapng_exact);
+  add_test("max_dump_size_pcapng_preamble", max_dump_size_pcapng_preamble);
+  add_test("max_dump_size_pcapng_tiny", max_dump_size_pcapng_tiny);
 
   run_test(argc, argv);
   return 0;

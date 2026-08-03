@@ -22,7 +22,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -37,7 +36,7 @@ public final class YkaAutoCaptureStore {
     private static final String FILE_CANONICAL = "yka-auto-import.json";
     private static final String FILE_J1 = "yka-auto-J1.txt";
     private static final String FILE_REPORT = "yka-auto-report.json";
-    private static final String FILE_WARNINGS = "yka-auto-warnings.txt";
+    private static final String FILE_WARNINGS = "yka-auto-warnings.json";
     private static final String FILE_METADATA = "yka-auto-metadata.json";
 
     private YkaAutoCaptureStore() {
@@ -49,16 +48,24 @@ public final class YkaAutoCaptureStore {
         write(context, FILE_CANONICAL, result.canonicalJson);
         write(context, FILE_J1, result.j1);
         write(context, FILE_REPORT, result.report.toString());
-        write(context, FILE_WARNINGS, String.join("\n", result.warnings));
+        write(context, FILE_WARNINGS, encodeWarnings(result.warnings));
         JsonObject metadata = new JsonObject();
-        metadata.addProperty("schema_version", 1);
+        metadata.addProperty("schema_version", 3);
         metadata.addProperty("account_id", result.accountId);
         metadata.addProperty("canonical_json_sha256", result.canonicalSha256);
         metadata.addProperty("j1_sha256", result.j1Sha256);
         metadata.addProperty("account_binding_sha256", result.accountBindingSha256);
+        metadata.addProperty("binding_mode", result.accountBindingMode);
+        metadata.addProperty("export_binding_sha256", result.accountBindingSha256);
         metadata.addProperty("warning_count", result.warnings.size());
+        metadata.addProperty("parser_mode", result.parserMode);
+        metadata.addProperty("asset_provenance", result.assetProvenance);
         metadata.addProperty("config_id", result.configId);
         metadata.addProperty("config_version", result.configVersion);
+        metadata.addProperty("config_payload_sha256", result.configPayloadSha256);
+        metadata.addProperty("dictionary_id", result.dictionaryId);
+        metadata.addProperty("dictionary_version", result.dictionaryVersion);
+        metadata.addProperty("dictionary_payload_sha256", result.dictionaryPayloadSha256);
         if(result.report.has("account_identity")
                 && result.report.get("account_identity").isJsonObject())
             metadata.add("account_identity",
@@ -100,11 +107,7 @@ public final class YkaAutoCaptureStore {
     }
 
     public static ArrayList<String> readWarnings(Context context) throws IOException {
-        String value = read(context, FILE_WARNINGS).trim();
-        if(value.isEmpty())
-            return new ArrayList<>();
-        List<String> lines = Arrays.asList(value.split("\\r?\\n"));
-        return new ArrayList<>(lines);
+        return decodeWarnings(read(context, FILE_WARNINGS));
     }
 
     public static JsonObject readMetadata(Context context) throws IOException {
@@ -141,38 +144,102 @@ public final class YkaAutoCaptureStore {
             if(!j1Sha256.equals(requiredString(metadata, "j1_sha256")))
                 throw new IllegalArgumentException("J1 SHA-256 mismatch");
 
+            long schema = requiredPositiveLong(metadata.get("schema_version"),
+                    "schema_version");
             String accountId = requiredString(metadata, "account_id");
             JsonObject identity = metadata.getAsJsonObject("account_identity");
-            if(identity == null || !"observed_present".equals(
-                    requiredString(identity, "status"))
-                    || !"framed_client_authentication".equals(
+            String bindingMode;
+            String expectedBinding;
+            if(schema == 2) {
+                if(identity == null || !"observed_present".equals(
+                        requiredString(identity, "status"))
+                        || !"framed_client_authentication".equals(
+                                requiredString(identity, "evidence_strength"))
+                        || !accountId.equals(requiredString(identity, "account_id")))
+                    throw new IllegalArgumentException("account identity metadata mismatch");
+                String fingerprint = requiredString(identity, "fingerprint_sha256");
+                if(!accountId.matches("[1-9][0-9]{5,14}")
+                        || !fingerprint.matches("[0-9A-F]{64}")
+                        || requiredPositiveInt(identity, "observation_count") < 1)
+                    throw new IllegalArgumentException("account identity evidence is invalid");
+                requireAuthenticationFrameTypes(identity);
+                bindingMode = YkaAutoCaptureProcessor.BINDING_FRAMED_ACCOUNT;
+                expectedBinding = YkaAutoCaptureProcessor.accountBindingSha256(
+                        fingerprint, canonicalSha256, j1Sha256);
+                if(!expectedBinding.equals(requiredString(metadata,
+                        "account_binding_sha256")))
+                    throw new IllegalArgumentException("account/export binding mismatch");
+            } else if(schema == 3) {
+                bindingMode = requiredString(metadata, "binding_mode");
+                String exportBinding = requiredString(metadata, "export_binding_sha256");
+                if(!exportBinding.equals(requiredString(metadata, "account_binding_sha256")))
+                    throw new IllegalArgumentException("export binding metadata mismatch");
+                if(YkaAutoCaptureProcessor.BINDING_FRAMED_ACCOUNT.equals(bindingMode)) {
+                    if(identity == null || !"observed_present".equals(
+                            requiredString(identity, "status"))
+                            || !"framed_client_authentication".equals(
                             requiredString(identity, "evidence_strength"))
-                    || !accountId.equals(requiredString(identity, "account_id")))
-                throw new IllegalArgumentException("account identity metadata mismatch");
-            String fingerprint = requiredString(identity, "fingerprint_sha256");
-            if(!accountId.matches("[1-9][0-9]{5,14}")
-                    || !fingerprint.matches("[0-9A-F]{64}")
-                    || requiredPositiveInt(identity, "observation_count") < 1)
-                throw new IllegalArgumentException("account identity evidence is invalid");
-            requireAuthenticationFrameTypes(identity);
-            String expectedBinding = YkaAutoCaptureProcessor.accountBindingSha256(
-                    fingerprint, canonicalSha256, j1Sha256);
-            if(!expectedBinding.equals(requiredString(metadata,
-                    "account_binding_sha256")))
-                throw new IllegalArgumentException("account/export binding mismatch");
+                            || !accountId.equals(requiredString(identity, "account_id")))
+                        throw new IllegalArgumentException("account identity metadata mismatch");
+                    String fingerprint = requiredString(identity, "fingerprint_sha256");
+                    if(!accountId.matches("[1-9][0-9]{5,14}")
+                            || !fingerprint.matches("[0-9A-F]{64}")
+                            || requiredPositiveInt(identity, "observation_count") < 1)
+                        throw new IllegalArgumentException("account identity evidence is invalid");
+                    requireAuthenticationFrameTypes(identity);
+                    expectedBinding = YkaAutoCaptureProcessor.accountBindingSha256(
+                            fingerprint, canonicalSha256, j1Sha256);
+                } else if(YkaAutoCaptureProcessor.BINDING_WARDROBE_ONLY.equals(bindingMode)) {
+                    if(!accountId.isEmpty() || identity == null
+                            || !"observed_absent".equals(requiredString(identity, "status"))
+                            || requiredPositiveInt(identity, "observation_count") != 0
+                            || requiredPositiveInt(identity, "unique_identity_count") != 0
+                            || identity.has("account_id") || identity.has("fingerprint_sha256")
+                            || identity.has("authentication_frame_types")
+                            || identity.has("authentication_frame_type")
+                            || identity.has("evidence_strength") || identity.has("channel")
+                            || identity.has("server_id"))
+                        throw new IllegalArgumentException("unbound account metadata is invalid");
+                    expectedBinding = YkaAutoCaptureProcessor.wardrobeBindingSha256(
+                            canonicalSha256, j1Sha256);
+                } else {
+                    throw new IllegalArgumentException("binding mode is invalid");
+                }
+                if(!expectedBinding.equals(exportBinding))
+                    throw new IllegalArgumentException("account/export binding mismatch");
+            } else {
+                throw new IllegalArgumentException(
+                        "unsupported automatic-capture metadata schema");
+            }
             if(!metadata.has("warning_count")
                     || metadata.get("warning_count").getAsInt() != warnings.size())
                 throw new IllegalArgumentException("warning metadata mismatch");
-            String configId = metadata.has("config_id")
-                    ? requiredString(metadata, "config_id") : "";
-            long configVersion = metadata.has("config_version")
-                    ? requiredNonNegativeLong(metadata.get("config_version"),
-                    "config_version") : 0;
-            if((configId.isEmpty()) != (configVersion == 0))
-                throw new IllegalArgumentException("configuration metadata is incomplete");
+            String parserMode = requiredString(metadata, "parser_mode");
+            String assetProvenance = requiredString(metadata, "asset_provenance");
+            if(!"profile".equals(parserMode)
+                    && !"content_fallback".equals(parserMode))
+                throw new IllegalArgumentException("parser mode is invalid");
+            if(!YkaAutoCaptureProcessor.SOURCE_BUILT_IN.equals(assetProvenance)
+                    && !YkaAutoCaptureProcessor.SOURCE_CONFIGURATION.equals(
+                            assetProvenance))
+                throw new IllegalArgumentException("asset provenance is invalid");
+            String configId = requiredString(metadata, "config_id");
+            long configVersion = requiredPositiveLong(
+                    metadata.get("config_version"), "config_version");
+            String configPayloadSha = requiredString(metadata,
+                    "config_payload_sha256");
+            String dictionaryId = requiredString(metadata, "dictionary_id");
+            long dictionaryVersion = requiredPositiveLong(
+                    metadata.get("dictionary_version"), "dictionary_version");
+            String dictionaryPayloadSha = requiredString(metadata,
+                    "dictionary_payload_sha256");
+            if(!configPayloadSha.matches("[0-9A-F]{64}")
+                    || !dictionaryPayloadSha.matches("[0-9A-F]{64}"))
+                throw new IllegalArgumentException("generation payload SHA is invalid");
             return new VerifiedArtifacts(canonical, j1, warnings, accountId,
                     canonicalSha256, j1Sha256, expectedBinding, configId,
-                    configVersion);
+                    configVersion, configPayloadSha, dictionaryId, dictionaryVersion,
+                    dictionaryPayloadSha, parserMode, assetProvenance, bindingMode);
         } catch(RuntimeException error) {
             throw new IOException("automatic capture artifacts failed verification: "
                     + error.getMessage(), error);
@@ -207,6 +274,36 @@ public final class YkaAutoCaptureStore {
         }
     }
 
+    static String encodeWarnings(List<String> warnings) {
+        if(warnings == null)
+            throw new IllegalArgumentException("warnings are missing");
+        JsonArray encoded = new JsonArray();
+        for(String warning : warnings) {
+            if(warning == null)
+                throw new IllegalArgumentException("warning is null");
+            encoded.add(warning);
+        }
+        return encoded.toString();
+    }
+
+    static ArrayList<String> decodeWarnings(String json) throws IOException {
+        try {
+            JsonElement root = JsonParser.parseString(json);
+            if(!root.isJsonArray())
+                throw new IllegalArgumentException("warnings must be a JSON array");
+            ArrayList<String> warnings = new ArrayList<>();
+            for(JsonElement element : root.getAsJsonArray()) {
+                if(!element.isJsonPrimitive()
+                        || !element.getAsJsonPrimitive().isString())
+                    throw new IllegalArgumentException("warning must be a string");
+                warnings.add(element.getAsString());
+            }
+            return warnings;
+        } catch(RuntimeException error) {
+            throw new IOException("automatic capture warnings are invalid", error);
+        }
+    }
+
     private static String requiredString(JsonObject object, String key) {
         if(object == null || !object.has(key) || !object.get(key).isJsonPrimitive())
             throw new IllegalArgumentException("missing metadata field: " + key);
@@ -221,11 +318,10 @@ public final class YkaAutoCaptureStore {
 
     private static void requireAuthenticationFrameTypes(JsonObject identity) {
         JsonElement typesElement = identity.get("authentication_frame_types");
-        if(typesElement == null) {
-            requiredPositiveLong(identity.get("authentication_frame_type"),
-                    "authentication_frame_type");
-            return;
-        }
+        if(identity.has("authentication_frame_type"))
+            throw new IllegalArgumentException("legacy authentication frame type is forbidden");
+        if(typesElement == null)
+            throw new IllegalArgumentException("authentication frame types are required");
         if(!typesElement.isJsonArray())
             throw new IllegalArgumentException(
                     "authentication frame types must be an array");
@@ -242,14 +338,6 @@ public final class YkaAutoCaptureStore {
                         "authentication frame types must be unique");
         }
 
-        JsonElement legacyType = identity.get("authentication_frame_type");
-        if(legacyType != null) {
-            long value = requiredPositiveLong(legacyType,
-                    "authentication_frame_type");
-            if(!seen.contains(value))
-                throw new IllegalArgumentException(
-                        "authentication frame type metadata is inconsistent");
-        }
     }
 
     private static long requiredPositiveLong(JsonElement element, String key) {
@@ -257,19 +345,6 @@ public final class YkaAutoCaptureStore {
             throw new IllegalArgumentException("missing metadata field: " + key);
         String value = element.getAsString();
         if(!value.matches("[1-9][0-9]*"))
-            throw new IllegalArgumentException("invalid metadata field: " + key);
-        try {
-            return Long.parseLong(value);
-        } catch(NumberFormatException error) {
-            throw new IllegalArgumentException("invalid metadata field: " + key, error);
-        }
-    }
-
-    private static long requiredNonNegativeLong(JsonElement element, String key) {
-        if(element == null || !element.isJsonPrimitive())
-            throw new IllegalArgumentException("missing metadata field: " + key);
-        String value = element.getAsString();
-        if(!value.matches("(?:0|[1-9][0-9]*)"))
             throw new IllegalArgumentException("invalid metadata field: " + key);
         try {
             return Long.parseLong(value);
@@ -288,12 +363,23 @@ public final class YkaAutoCaptureStore {
         public final String accountBindingSha256;
         public final String configId;
         public final long configVersion;
+        public final String configPayloadSha256;
+        public final String dictionaryId;
+        public final long dictionaryVersion;
+        public final String dictionaryPayloadSha256;
+        public final String parserMode;
+        public final String assetProvenance;
+        public final String bindingMode;
 
         private VerifiedArtifacts(String canonicalJson, String j1,
                                   ArrayList<String> warnings, String accountId,
                                   String canonicalSha256, String j1Sha256,
                                   String accountBindingSha256, String configId,
-                                  long configVersion) {
+                                  long configVersion, String configPayloadSha256,
+                                  String dictionaryId, long dictionaryVersion,
+                                  String dictionaryPayloadSha256,
+                                  String parserMode, String assetProvenance,
+                                  String bindingMode) {
             this.canonicalJson = canonicalJson;
             this.j1 = j1;
             this.warnings = new ArrayList<>(warnings);
@@ -303,6 +389,13 @@ public final class YkaAutoCaptureStore {
             this.accountBindingSha256 = accountBindingSha256;
             this.configId = configId;
             this.configVersion = configVersion;
+            this.configPayloadSha256 = configPayloadSha256;
+            this.dictionaryId = dictionaryId;
+            this.dictionaryVersion = dictionaryVersion;
+            this.dictionaryPayloadSha256 = dictionaryPayloadSha256;
+            this.parserMode = parserMode;
+            this.assetProvenance = assetProvenance;
+            this.bindingMode = bindingMode;
         }
     }
 

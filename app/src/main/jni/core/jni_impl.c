@@ -41,30 +41,36 @@ jni_enum_t enums;
 /* ******************************************************* */
 
 static void log_callback(int lvl, const char *line) {
-    pcapdroid_t *pd = global_pd;
-
     // quick path for debug logs
     if(lvl < PD_DEFAULT_LOGGER_LEVEL)
         return;
 
     pd_log_write(PD_DEFAULT_LOGGER, lvl, line);
 
+    pd_lock_runtime();
+    pcapdroid_t *pd = global_pd;
+
     // ensure that we are invoking jni from the attached thread
-    if(!pd || !(pthread_equal(jni_thread, pthread_self())))
+    if(!pd || !(pthread_equal(jni_thread, pthread_self()))) {
+        pd_unlock_runtime();
         return;
+    }
 
     if(lvl >= ANDROID_LOG_FATAL) {
         // This is a fatal error, report it to the gui
         jobject info_string = (*pd->env)->NewStringUTF(pd->env, line);
 
-        if((jniCheckException(pd->env) != 0) || (info_string == NULL))
+        if((jniCheckException(pd->env) != 0) || (info_string == NULL)) {
+            pd_unlock_runtime();
             return;
+        }
 
         (*pd->env)->CallVoidMethod(pd->env, pd->capture_service, mids.reportError, info_string);
         jniCheckException(pd->env);
 
         (*pd->env)->DeleteLocalRef(pd->env, info_string);
     }
+    pd_unlock_runtime();
 }
 
 /* ******************************************************* */
@@ -129,10 +135,11 @@ static void sendPcapDump(struct pcapdroid *pd, const int8_t *buf, int dump_size)
 
 /* ******************************************************* */
 
-static void stopPcapDump(pcapdroid_t *pd) {
+static void stopPcapDump(pcapdroid_t *pd, pcap_dump_stop_reason_t reason) {
     JNIEnv *env = pd->env;
 
-    (*env)->CallVoidMethod(env, pd->capture_service, mids.stopPcapDump);
+    (*env)->CallVoidMethod(env, pd->capture_service, mids.stopPcapDump,
+                          (jint)reason);
     jniCheckException(env);
 }
 
@@ -547,7 +554,7 @@ static void init_jni(JNIEnv *env) {
     mids.getCountryCode = jniGetMethodID(env, cls.vpn_service, "getCountryCode", "(Ljava/lang/String;)Ljava/lang/String;"),
     mids.protect = jniGetMethodID(env, cls.vpn_service, "protect", "(I)Z");
     mids.dumpPcapData = jniGetMethodID(env, cls.vpn_service, "dumpPcapData", "([B)V");
-    mids.stopPcapDump = jniGetMethodID(env, cls.vpn_service, "stopPcapDump", "()V");
+    mids.stopPcapDump = jniGetMethodID(env, cls.vpn_service, "stopPcapDump", "(I)V");
     mids.startConnectionsUpdate = jniGetMethodID(env, cls.vpn_service, "startConnectionsUpdate", "()V");
     mids.updateConnections = jniGetMethodID(env, cls.vpn_service, "updateConnections", "([Lcom/emanuelef/remote_capture/model/ConnectionDescriptor;[Lcom/emanuelef/remote_capture/model/ConnectionUpdate;)V");
     mids.sendStatsDump = jniGetMethodID(env, cls.vpn_service, "sendStatsDump", "(Lcom/emanuelef/remote_capture/model/CaptureStats;)V");
@@ -656,15 +663,19 @@ Java_com_emanuelef_remote_1capture_CaptureService_runPacketLoop(JNIEnv *env, jcl
     strcat(pd.filesdir, "/");
     pd.filesdir_len = strlen(pd.filesdir);
 
-    global_pd = &pd;
+    pd_lock_runtime();
     jni_thread = pthread_self();
+    global_pd = &pd;
+    pd_unlock_runtime();
     logcallback = log_callback;
     signal(SIGPIPE, SIG_IGN);
 
     // Run the capture
     pd_run(&pd);
 
+    pd_lock_runtime();
     global_pd = NULL;
+    pd_unlock_runtime();
     logcallback = NULL;
 
 #if 0
@@ -746,20 +757,23 @@ Java_com_emanuelef_remote_1capture_CaptureService_setDnsServer(JNIEnv *env, jcla
 
 JNIEXPORT jbyteArray JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_getPcapHeader(JNIEnv *env, jclass clazz) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd || !pd->pcap_dump.dumper) {
+        pd_unlock_runtime();
         log_e("NULL pd/dumper instance");
-        return false;
+        return NULL;
     }
 
     char *pcap_hdr = NULL;
     int hdr_size = pcap_get_preamble(pd->pcap_dump.dumper, &pcap_hdr);
+    pd_unlock_runtime();
     if((hdr_size < 0) || !pcap_hdr)
         return NULL;
 
     jbyteArray barray = (*env)->NewByteArray(env, hdr_size);
     if((barray == NULL) || jniCheckException(env)) {
-        free(pcap_hdr);
+        pd_free(pcap_hdr);
         return NULL;
     }
 
@@ -829,24 +843,29 @@ Java_com_emanuelef_remote_1capture_CaptureService_addPortMapping(JNIEnv *env, jc
 JNIEXPORT jboolean JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_reloadBlocklist(JNIEnv *env, jclass clazz,
         jobject ld) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd) {
+        pd_unlock_runtime();
         log_e("NULL pd instance");
         return false;
     }
 
     if(!pd->vpn_capture) {
+        pd_unlock_runtime();
         log_e("firewall in root mode not implemented");
         return false;
     }
 
     if(pd->firewall.new_bl != NULL) {
+        pd_unlock_runtime();
         log_e("previous blocklist not loaded yet");
         return false;
     }
 
     blacklist_t *bl = blacklist_init();
     if(!bl) {
+        pd_unlock_runtime();
         log_e("blacklist_init failed");
         return false;
     }
@@ -854,6 +873,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadBlocklist(JNIEnv *env, j
     if(blacklist_load_list_descriptor(bl, env, ld) < 0) {
         log_f("Could not load firewall rules. Check the log for more details");
         blacklist_destroy(bl);
+        pd_unlock_runtime();
         return false;
     }
 
@@ -862,6 +882,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadBlocklist(JNIEnv *env, j
     log_d("reloadBlocklist: %d apps, %d domains, %d IPs", stats.num_apps, stats.num_domains, stats.num_ips);
 
     pd->firewall.new_bl = bl;
+    pd_unlock_runtime();
     return true;
 }
 
@@ -870,30 +891,36 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadBlocklist(JNIEnv *env, j
 JNIEXPORT jboolean JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_reloadFirewallWhitelist(JNIEnv *env, jclass clazz,
          jobject whitelist) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd) {
+        pd_unlock_runtime();
         log_e("NULL pd instance");
         return false;
     }
 
     if(!pd->vpn_capture) {
+        pd_unlock_runtime();
         log_e("firewall in root mode not implemented");
         return false;
     }
 
     if(pd->firewall.new_wl != NULL) {
+        pd_unlock_runtime();
         log_e("previous firewall whitelist not loaded yet");
         return false;
     }
 
     if(whitelist == NULL) {
         pd->firewall.wl_enabled = false;
+        pd_unlock_runtime();
         log_d("firewall whitelist is disabled");
         return true;
     }
 
     blacklist_t *wl = blacklist_init();
     if(!wl) {
+        pd_unlock_runtime();
         log_e("blacklist_init failed");
         return false;
     }
@@ -901,6 +928,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadFirewallWhitelist(JNIEnv
     if(blacklist_load_list_descriptor(wl, env, whitelist) < 0) {
         log_f("Could not load firewall whitelist rules. Check the log for more details");
         blacklist_destroy(wl);
+        pd_unlock_runtime();
         return false;
     }
 
@@ -910,6 +938,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadFirewallWhitelist(JNIEnv
 
     pd->firewall.new_wl = wl;
     pd->firewall.wl_enabled = true;
+    pd_unlock_runtime();
     return true;
 }
 
@@ -918,24 +947,29 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadFirewallWhitelist(JNIEnv
 JNIEXPORT jboolean JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_reloadMalwareWhitelist(JNIEnv *env, jclass clazz,
         jobject whitelist) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd) {
+        pd_unlock_runtime();
         log_e("NULL pd instance");
         return false;
     }
 
     if(!pd->malware_detection.enabled) {
+        pd_unlock_runtime();
         log_e("malware detection not enabled");
         return false;
     }
 
     if(pd->malware_detection.new_wl != NULL) {
+        pd_unlock_runtime();
         log_e("previous malware whitelist not loaded yet");
         return false;
     }
 
     blacklist_t *wl = blacklist_init();
     if(!wl) {
+        pd_unlock_runtime();
         log_e("blacklist_init failed");
         return false;
     }
@@ -943,6 +977,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadMalwareWhitelist(JNIEnv 
     if(blacklist_load_list_descriptor(wl, env, whitelist) < 0) {
         log_f("Could not load malware whitelist rules. Check the log for more details");
         blacklist_destroy(wl);
+        pd_unlock_runtime();
         return false;
     }
 
@@ -951,6 +986,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadMalwareWhitelist(JNIEnv 
     log_d("reloadMalwareWhitelist: %d apps, %d domains, %d IPs", stats.num_apps, stats.num_domains, stats.num_ips);
 
     pd->malware_detection.new_wl = wl;
+    pd_unlock_runtime();
     return true;
 }
 
@@ -959,24 +995,29 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadMalwareWhitelist(JNIEnv 
 JNIEXPORT jboolean JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_reloadDecryptionList(JNIEnv *env,
                                                                        jclass clazz, jobject listobj) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd) {
+        pd_unlock_runtime();
         log_e("NULL pd instance");
         return false;
     }
 
     if(!pd->tls_decryption.enabled) {
+        pd_unlock_runtime();
         log_e("TLS decryption not enabled");
         return false;
     }
 
     if(pd->tls_decryption.new_list != NULL) {
+        pd_unlock_runtime();
         log_e("previous decryption list not loaded yet");
         return false;
     }
 
     blacklist_t *list = blacklist_init();
     if(!list) {
+        pd_unlock_runtime();
         log_e("blacklist_init failed");
         return false;
     }
@@ -984,6 +1025,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadDecryptionList(JNIEnv *e
     if(blacklist_load_list_descriptor(list, env, listobj) < 0) {
         log_f("Could not load decryption list. Check the log for more details");
         blacklist_destroy(list);
+        pd_unlock_runtime();
         return false;
     }
 
@@ -992,6 +1034,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadDecryptionList(JNIEnv *e
     log_d("reloadDecryptionList: %d apps, %d domains, %d IPs", stats.num_apps, stats.num_domains, stats.num_ips);
 
     pd->tls_decryption.new_list = list;
+    pd_unlock_runtime();
     return true;
 }
 
@@ -999,13 +1042,16 @@ Java_com_emanuelef_remote_1capture_CaptureService_reloadDecryptionList(JNIEnv *e
 
 JNIEXPORT void JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_nativeSetFirewallEnabled(JNIEnv *env, jclass clazz, jboolean enabled) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd) {
+        pd_unlock_runtime();
         log_e("NULL pd instance");
         return;
     }
 
     pd->firewall.enabled = enabled;
+    pd_unlock_runtime();
 }
 
 /* ******************************************************* */
@@ -1027,13 +1073,16 @@ Java_com_emanuelef_remote_1capture_CaptureService_rootCmd(JNIEnv *env, jclass cl
 
 JNIEXPORT void JNICALL
 Java_com_emanuelef_remote_1capture_CaptureService_setPayloadMode(JNIEnv *env, jclass clazz, jint mode) {
+    pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
     if(!pd) {
+        pd_unlock_runtime();
         log_e("NULL pd instance");
         return;
     }
 
     pd->payload_mode = mode;
+    pd_unlock_runtime();
 }
 
 /* ******************************************************* */
@@ -1369,9 +1418,14 @@ Java_com_emanuelef_remote_1capture_CaptureService_dumpMasterSecret(JNIEnv *env, 
                                                                    jbyteArray secret) {
     jsize sec_len = (*env)->GetArrayLength(env, secret);
     jbyte* sec_data = (*env)->GetByteArrayElements(env, secret, 0);
+    if(!sec_data)
+        return;
 
-    if(global_pd && global_pd->pcap_dump.dumper)
-        pcap_dump_secret(global_pd->pcap_dump.dumper, sec_data, sec_len);
+    pd_lock_runtime();
+    pcapdroid_t *pd = global_pd;
+    if(pd && pd->pcap_dump.dumper)
+        pcap_dump_secret(pd->pcap_dump.dumper, sec_data, sec_len);
+    pd_unlock_runtime();
 
     (*env)->ReleaseByteArrayElements(env, secret, sec_data, 0);
 }

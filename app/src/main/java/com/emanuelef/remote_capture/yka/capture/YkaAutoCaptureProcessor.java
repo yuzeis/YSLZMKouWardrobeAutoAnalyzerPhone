@@ -6,20 +6,30 @@
 package com.emanuelef.remote_capture.yka.capture;
 
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
+import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
+import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
 import com.emanuelef.remote_capture.yka.export.YkaExportCodec;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
+import com.emanuelef.remote_capture.yka.pcap.PcapNgException;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCaptureAnalyzer;
+import com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode;
+import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
 import com.google.gson.JsonObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 
 /** Pure pipeline used by the live-capture controller and JVM tests. */
 public final class YkaAutoCaptureProcessor {
     public static final String SOURCE_BUILT_IN = "built_in";
     public static final String SOURCE_CONFIGURATION = "configuration";
+    public static final String BINDING_FRAMED_ACCOUNT = "framed_account_identity";
+    public static final String BINDING_WARDROBE_ONLY = "wardrobe_payload_only";
 
     private YkaAutoCaptureProcessor() {
     }
@@ -34,53 +44,201 @@ public final class YkaAutoCaptureProcessor {
                                  String compatibilityProfileJson) {
         JsonObject report = YkaCaptureAnalyzer.analyze(pcapng, poolCatalogJson,
                 compactCatalogJson, compatibilityProfileJson);
-        return finish(report, poolCatalogJson, compatibilityProfileJson, "", 0);
+        String source = isBlank(compatibilityProfileJson)
+                ? SOURCE_BUILT_IN : SOURCE_CONFIGURATION;
+        return finish(report, poolCatalogJson, "", 0,
+                "", "", 0, "", source, source);
     }
 
     public static Result process(byte[] pcapng, YkaConfigBundle bundle) {
+        return process(pcapng, pcapng == null ? 0 : pcapng.length,
+                bundle, null);
+    }
+
+    private static Result process(byte[] pcapng, int captureLength,
+                                  YkaConfigBundle bundle,
+                                  String captureSha256) {
         if(bundle == null)
             throw new IllegalArgumentException("verified configuration is missing");
-        JsonObject report = YkaCaptureAnalyzer.analyze(pcapng, bundle);
-        return finish(report, bundle.poolCatalogJson(),
-                bundle.compatibilityProfilesJson(), bundle.configId(),
-                bundle.configVersion());
+        JsonObject report = YkaCaptureAnalyzer.analyze(
+                pcapng, captureLength, bundle, captureSha256);
+        return finish(report, bundle.poolCatalogJson(), bundle.configId(),
+                bundle.configVersion(), bundle.signedPayloadSha256(), "", 0, "",
+                SOURCE_CONFIGURATION, SOURCE_CONFIGURATION);
+    }
+
+    public static Result process(byte[] pcapng,
+                                 YkaConfigDictionaryPairStore.Snapshot pair) {
+        return process(pcapng, pcapng == null ? 0 : pcapng.length,
+                pair, null);
+    }
+
+    private static Result process(byte[] pcapng, int captureLength,
+                                  YkaConfigDictionaryPairStore.Snapshot pair,
+                                  String captureSha256) {
+        if(pair == null) throw new IllegalArgumentException("verified pair is missing");
+        YkaConfigBundle bundle = pair.config();
+        JsonObject report = YkaCaptureAnalyzer.analyze(
+                pcapng, captureLength, bundle, captureSha256);
+        YkaC1Dictionary dictionary = pair.dictionary();
+        return finish(report, bundle.poolCatalogJson(), bundle.configId(),
+                bundle.configVersion(), bundle.signedPayloadSha256(),
+                dictionary.dictionaryId(), dictionary.dictionaryVersion(),
+                dictionary.payloadSha(), SOURCE_CONFIGURATION,
+                SOURCE_CONFIGURATION);
     }
 
     private static Result finish(JsonObject report, String poolCatalogJson,
-                                 String compatibilityProfileJson,
-                                 String configId, long configVersion) {
-        if(!report.has("export_allowed")
-                || !report.get("export_allowed").getAsBoolean())
-            return null;
+                                 String configId, long configVersion,
+                                 String configPayloadSha, String dictionaryId,
+                                 long dictionaryVersion, String dictionaryPayloadSha,
+                                 String assetProvenance, String analysisSource) {
+        return finish(report, poolCatalogJson, configId, configVersion,
+                configPayloadSha, dictionaryId, dictionaryVersion,
+                dictionaryPayloadSha, assetProvenance, analysisSource, false);
+    }
 
+    private static Result finish(JsonObject report, String poolCatalogJson,
+                                 String configId, long configVersion,
+                                 String configPayloadSha, String dictionaryId,
+                                 long dictionaryVersion, String dictionaryPayloadSha,
+                                 String assetProvenance, String analysisSource,
+                                 boolean compatibilityMode) {
+        checkCancelled();
+        JsonObject strictReport = report;
+        if(compatibilityMode)
+            report = YkaCompatibilityMode.apply(report, true);
+        if(!report.has("export_allowed")
+                || !report.get("export_allowed").getAsBoolean()) {
+            AccountIdentityFailure identityFailure = identityFailure(report);
+            if(identityFailure != null)
+                throw identityFailure;
+            return null;
+        }
+
+        checkCancelled();
         YkaWechatImport.ImportResult imported =
-                YkaWechatImport.generateImportCodeFromReport(report, poolCatalogJson);
+                YkaWechatImport.generateImportCodeFromReport(strictReport,
+                        poolCatalogJson, compatibilityMode);
+        checkCancelled();
         String canonical = YkaExportCodec.canonicalizeJsonText(imported.code, false);
+        checkCancelled();
         YkaWechatImport.validateImportCode(canonical);
+        checkCancelled();
         String j1 = YkaExportCodec.encodeJ1(canonical);
+        checkCancelled();
         if(!canonical.equals(YkaExportCodec.decodeJ1(j1)))
             throw new IllegalStateException("automatic J1 self-check failed");
+        checkCancelled();
         JsonObject identity = report.has("account_identity")
                 && report.get("account_identity").isJsonObject()
                 ? report.getAsJsonObject("account_identity") : null;
-        if(identity == null || !"observed_present".equals(string(identity, "status"))
-                || !"framed_client_authentication".equals(
-                        string(identity, "evidence_strength")))
-            throw new IllegalStateException("automatic export has no account identity");
-        String accountId = string(identity, "account_id");
-        String accountFingerprint = string(identity, "fingerprint_sha256");
-        if(accountId == null || !accountId.matches("[1-9][0-9]{5,14}")
-                || accountFingerprint == null
-                || !accountFingerprint.matches("[0-9A-F]{64}"))
+        String identityStatus = identity == null ? null : string(identity, "status");
+        boolean framedIdentity = "observed_present".equals(identityStatus)
+                && "framed_client_authentication".equals(
+                        string(identity, "evidence_strength"));
+        boolean wardrobeOnly = "observed_absent".equals(identityStatus);
+        if(!framedIdentity && !wardrobeOnly)
             throw new IllegalStateException("automatic export account identity is invalid");
+        String accountId = framedIdentity ? string(identity, "account_id") : "";
+        String accountFingerprint = framedIdentity ? string(identity, "fingerprint_sha256") : "";
+        if(framedIdentity && (accountId == null || !accountId.matches("[1-9][0-9]{5,14}")
+                || accountFingerprint == null
+                || !accountFingerprint.matches("[0-9A-F]{64}")))
+            throw new IllegalStateException("automatic export account identity is invalid");
+        if(wardrobeOnly && (identity == null || !isUnboundIdentity(identity)))
+            throw new IllegalStateException("automatic export unbound identity is invalid");
+        checkCancelled();
         String canonicalSha256 = YkaExportCodec.sha256Utf8(canonical);
         String j1Sha256 = YkaExportCodec.sha256Utf8(j1);
+        checkCancelled();
+        String parserMode = string(report, "opcode_resolution");
+        if(isBlank(parserMode))
+            parserMode = "unknown";
+        if(!SOURCE_BUILT_IN.equals(assetProvenance)
+                && !SOURCE_CONFIGURATION.equals(assetProvenance))
+            throw new IllegalArgumentException("invalid analysis asset provenance");
+        if(!SOURCE_BUILT_IN.equals(analysisSource)
+                && !SOURCE_CONFIGURATION.equals(analysisSource))
+            throw new IllegalArgumentException("invalid analysis source");
+        report.addProperty("parser_mode", parserMode);
+        report.addProperty("asset_provenance", assetProvenance);
+        report.addProperty("analysis_source", analysisSource);
+        String bindingMode = framedIdentity ? BINDING_FRAMED_ACCOUNT : BINDING_WARDROBE_ONLY;
+        String binding = framedIdentity
+                ? accountBindingSha256(accountFingerprint, canonicalSha256, j1Sha256)
+                : wardrobeBindingSha256(canonicalSha256, j1Sha256);
+        if(wardrobeOnly)
+            imported.warnings.add("未捕获登录身份帧；已按同一连接内的完整衣柜数据导出，账号显示为未绑定。");
+        report.addProperty("account_binding_mode", bindingMode);
         return new Result(report, canonical, j1, imported.warnings,
                 accountId, accountFingerprint, canonicalSha256, j1Sha256,
-                accountBindingSha256(accountFingerprint, canonicalSha256, j1Sha256),
-                isBlank(compatibilityProfileJson)
-                        ? SOURCE_BUILT_IN : SOURCE_CONFIGURATION,
-                configId, configVersion);
+                binding,
+                parserMode, assetProvenance, analysisSource,
+                configId, configVersion, configPayloadSha, dictionaryId,
+                dictionaryVersion, dictionaryPayloadSha);
+    }
+
+    private static void checkCancelled() {
+        if(Thread.currentThread().isInterrupted())
+            throw new CancellationException("automatic export cancelled");
+    }
+
+    private static AccountIdentityFailure identityFailure(JsonObject report) {
+        if(report == null || !report.has("verdict")
+                || !report.get("verdict").isJsonObject())
+            return null;
+        JsonObject verdict = report.getAsJsonObject("verdict");
+        if(!verdict.has("blockers") || !verdict.get("blockers").isJsonArray())
+            return null;
+        String status = report.has("account_identity")
+                && report.get("account_identity").isJsonObject()
+                ? string(report.getAsJsonObject("account_identity"), "status") : null;
+        boolean missing = "observed_absent".equals(status);
+        boolean conflict = "conflict".equals(status);
+        boolean hasIdentityBlocker = false;
+        for(com.google.gson.JsonElement blocker : verdict.getAsJsonArray("blockers")) {
+            if(!blocker.isJsonPrimitive())
+                continue;
+            String value = blocker.getAsString();
+            if("account_identity_missing".equals(value)
+                    || "account_identity_missing_or_conflicted".equals(value)) {
+                hasIdentityBlocker = true;
+                missing = true;
+            } else if("account_identity_conflicted".equals(value)) {
+                hasIdentityBlocker = true;
+                conflict = true;
+            }
+        }
+        if(!hasIdentityBlocker)
+            return null;
+        // Only surface a dedicated identity state when all other evidence is complete.
+        int blockerCount = verdict.getAsJsonArray("blockers").size();
+        if(blockerCount != 1)
+            return null;
+        if(conflict)
+            return new AccountIdentityFailure(false);
+        return missing ? new AccountIdentityFailure(true) : null;
+    }
+
+    static boolean isAccountIdentityMissing(Throwable failure) {
+        return failure instanceof AccountIdentityFailure
+                && ((AccountIdentityFailure)failure).missing;
+    }
+
+    static boolean isAccountIdentityConflicted(Throwable failure) {
+        return failure instanceof AccountIdentityFailure
+                && !((AccountIdentityFailure)failure).missing;
+    }
+
+    private static final class AccountIdentityFailure extends IllegalStateException {
+        final boolean missing;
+
+        AccountIdentityFailure(boolean missing) {
+            super(missing ? "account identity frame is missing"
+                    : "account identity frames conflict");
+            this.missing = missing;
+        }
     }
 
     public static Result processFastest(byte[] pcapng, String poolCatalogJson,
@@ -90,10 +248,33 @@ public final class YkaAutoCaptureProcessor {
         if(isBlank(compatibilityProfileJson))
             return process(pcapng, poolCatalogJson, compactCatalogJson, null);
 
+        String captureSha256 = YkaCaptureAnalyzer.captureSha256(pcapng);
+        Set<Integer> servicePorts = new LinkedHashSet<>(
+                YkaCompatibilityProfile.builtIn().servicePorts);
+        try {
+            servicePorts.addAll(YkaCompatibilityProfile.load(
+                    compatibilityProfileJson).servicePorts);
+        } catch(RuntimeException ignoredInvalidPreferredProfile) {
+            // The configured candidate remains fail-closed while the built-in candidate runs.
+        }
+        YkaCaptureAnalyzer.PreparedCapture prepared;
+        try {
+            prepared = YkaCaptureAnalyzer.prepare(pcapng, pcapng.length,
+                    servicePorts, captureSha256);
+        } catch(PcapNgException | RuntimeException unreadableCapture) {
+            return null;
+        }
         return YkaFirstSuccessRace.firstNonNull(candidateExecutor,
-                () -> process(pcapng, poolCatalogJson, compactCatalogJson,
-                        compatibilityProfileJson),
-                () -> process(pcapng, poolCatalogJson, compactCatalogJson, null));
+                () -> finish(YkaCaptureAnalyzer.analyze(prepared, poolCatalogJson,
+                                compactCatalogJson, compatibilityProfileJson),
+                        poolCatalogJson, "", 0,
+                        "", "", 0, "", SOURCE_CONFIGURATION,
+                        SOURCE_CONFIGURATION),
+                () -> finish(YkaCaptureAnalyzer.analyze(prepared, poolCatalogJson,
+                                compactCatalogJson, null),
+                        poolCatalogJson, "", 0,
+                        "", "", 0, "", SOURCE_CONFIGURATION,
+                        SOURCE_BUILT_IN));
     }
 
     public static Result processFastest(byte[] pcapng, YkaConfigBundle bundle,
@@ -104,10 +285,99 @@ public final class YkaAutoCaptureProcessor {
         // Keep the verified configuration as the preferred candidate, but race it
         // with the content-only path so a broken profile can still produce a
         // conservative content_fallback report.
+        YkaCaptureAnalyzer.PreparedCapture prepared;
+        try {
+            prepared = prepareCapture(pcapng, pcapng == null ? 0 : pcapng.length,
+                    bundle);
+        } catch(PcapNgException | RuntimeException unreadableCapture) {
+            return null;
+        }
         return YkaFirstSuccessRace.firstNonNull(candidateExecutor,
-                () -> process(pcapng, bundle),
-                () -> process(pcapng, bundle.poolCatalogJson(),
-                        bundle.compactCatalogJson(), null));
+                () -> finish(YkaCaptureAnalyzer.analyze(prepared, bundle),
+                        bundle.poolCatalogJson(), bundle.configId(),
+                        bundle.configVersion(), bundle.signedPayloadSha256(),
+                        "", 0, "", SOURCE_CONFIGURATION,
+                        SOURCE_CONFIGURATION),
+                () -> finish(YkaCaptureAnalyzer.analyze(prepared,
+                                bundle.poolCatalogJson(),
+                                bundle.compactCatalogJson(), null),
+                        bundle.poolCatalogJson(),
+                        bundle.configId(), bundle.configVersion(), bundle.signedPayloadSha256(),
+                        "", 0, "", SOURCE_CONFIGURATION,
+                        SOURCE_BUILT_IN));
+    }
+
+    public static Result processFastest(byte[] pcapng,
+                                        YkaConfigDictionaryPairStore.Snapshot pair,
+                                        ExecutorService candidateExecutor) {
+        return processFastest(pcapng, pcapng == null ? 0 : pcapng.length,
+                pair, candidateExecutor);
+    }
+
+    static Result processFastest(byte[] pcapng, int captureLength,
+                                 YkaConfigDictionaryPairStore.Snapshot pair,
+                                 ExecutorService candidateExecutor) {
+        if(pair == null) throw new IllegalArgumentException("verified pair is missing");
+        YkaCaptureAnalyzer.PreparedCapture prepared;
+        try {
+            prepared = prepareCapture(pcapng, captureLength, pair);
+        } catch(PcapNgException | RuntimeException unreadableCapture) {
+            return null;
+        }
+        return processFastest(prepared, pair, candidateExecutor);
+    }
+
+    static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
+            byte[] pcapng, int captureLength,
+            YkaConfigDictionaryPairStore.Snapshot pair) throws PcapNgException {
+        if(pair == null)
+            throw new IllegalArgumentException("verified pair is missing");
+        return prepareCapture(pcapng, captureLength, pair.config());
+    }
+
+    private static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
+            byte[] pcapng, int captureLength, YkaConfigBundle bundle)
+            throws PcapNgException {
+        Set<Integer> servicePorts = new LinkedHashSet<>(
+                YkaCompatibilityProfile.builtIn().servicePorts);
+        if(bundle != null && bundle.compatibilityProfile() != null)
+            servicePorts.addAll(bundle.compatibilityProfile().servicePorts);
+        String captureSha256 = YkaCaptureAnalyzer.captureSha256(pcapng, captureLength);
+        return YkaCaptureAnalyzer.prepare(pcapng, captureLength,
+                servicePorts, captureSha256);
+    }
+
+    static Result processFastest(YkaCaptureAnalyzer.PreparedCapture prepared,
+                                 YkaConfigDictionaryPairStore.Snapshot pair,
+                                 ExecutorService candidateExecutor) {
+        return processFastest(prepared, pair, candidateExecutor, false);
+    }
+
+    static Result processFastest(YkaCaptureAnalyzer.PreparedCapture prepared,
+                                 YkaConfigDictionaryPairStore.Snapshot pair,
+                                 ExecutorService candidateExecutor,
+                                 boolean compatibilityMode) {
+        if(prepared == null)
+            throw new IllegalArgumentException("prepared capture is missing");
+        if(pair == null)
+            throw new IllegalArgumentException("verified pair is missing");
+        return YkaFirstSuccessRace.firstNonNull(candidateExecutor,
+                () -> finish(YkaCaptureAnalyzer.analyze(prepared, pair.config()),
+                        pair.config().poolCatalogJson(), pair.config().configId(),
+                        pair.config().configVersion(),
+                        pair.config().signedPayloadSha256(),
+                        pair.dictionary().dictionaryId(),
+                        pair.dictionary().dictionaryVersion(),
+                        pair.dictionary().payloadSha(), SOURCE_CONFIGURATION,
+                        SOURCE_CONFIGURATION, compatibilityMode),
+                () -> finish(YkaCaptureAnalyzer.analyze(prepared,
+                                pair.config().poolCatalogJson(),
+                                pair.config().compactCatalogJson(), null),
+                        pair.config().poolCatalogJson(), pair.config().configId(),
+                        pair.config().configVersion(), pair.config().signedPayloadSha256(),
+                        pair.dictionary().dictionaryId(), pair.dictionary().dictionaryVersion(),
+                        pair.dictionary().payloadSha(), SOURCE_CONFIGURATION,
+                        SOURCE_BUILT_IN, compatibilityMode));
     }
 
     public static String accountBindingSha256(String accountFingerprintSha256,
@@ -115,6 +385,24 @@ public final class YkaAutoCaptureProcessor {
                                               String j1Sha256) {
         return YkaExportCodec.sha256Utf8("YKA-ACCOUNT-BINDING-V1\n"
                 + accountFingerprintSha256 + "\n" + canonicalSha256 + "\n" + j1Sha256);
+    }
+
+    public static String wardrobeBindingSha256(String canonicalSha256,
+                                               String j1Sha256) {
+        return YkaExportCodec.sha256Utf8("YKA-WARDROBE-EXPORT-BINDING-V1\n"
+                + canonicalSha256 + "\n" + j1Sha256);
+    }
+
+    private static boolean isUnboundIdentity(JsonObject identity) {
+        if(identity.has("account_id") || identity.has("fingerprint_sha256")
+                || identity.has("authentication_frame_types")
+                || identity.has("authentication_frame_type")
+                || identity.has("evidence_strength") || identity.has("channel")
+                || identity.has("server_id"))
+            return false;
+        return "observed_absent".equals(string(identity, "status"))
+                && "0".equals(string(identity, "observation_count"))
+                && "0".equals(string(identity, "unique_identity_count"));
     }
 
     public static String clipboardPayload(Result result) {
@@ -142,16 +430,27 @@ public final class YkaAutoCaptureProcessor {
         public final String canonicalSha256;
         public final String j1Sha256;
         public final String accountBindingSha256;
+        public final String accountBindingMode;
+        public final String parserMode;
+        public final String assetProvenance;
+        /** Candidate implementation that won the configured-vs-built-in race. */
         public final String analysisSource;
         public final String configId;
         public final long configVersion;
+        public final String configPayloadSha256;
+        public final String dictionaryId;
+        public final long dictionaryVersion;
+        public final String dictionaryPayloadSha256;
 
         private Result(JsonObject report, String canonicalJson, String j1,
                        List<String> warnings, String accountId,
                        String accountFingerprintSha256, String canonicalSha256,
                        String j1Sha256, String accountBindingSha256,
+                       String parserMode, String assetProvenance,
                        String analysisSource, String configId,
-                       long configVersion) {
+                       long configVersion, String configPayloadSha256,
+                       String dictionaryId, long dictionaryVersion,
+                       String dictionaryPayloadSha256) {
             this.report = report;
             this.canonicalJson = canonicalJson;
             this.j1 = j1;
@@ -161,9 +460,17 @@ public final class YkaAutoCaptureProcessor {
             this.canonicalSha256 = canonicalSha256;
             this.j1Sha256 = j1Sha256;
             this.accountBindingSha256 = accountBindingSha256;
+            this.accountBindingMode = accountId == null || accountId.isEmpty()
+                    ? BINDING_WARDROBE_ONLY : BINDING_FRAMED_ACCOUNT;
+            this.parserMode = parserMode;
+            this.assetProvenance = assetProvenance;
             this.analysisSource = analysisSource;
             this.configId = configId == null ? "" : configId;
             this.configVersion = configVersion;
+            this.configPayloadSha256 = configPayloadSha256 == null ? "" : configPayloadSha256;
+            this.dictionaryId = dictionaryId == null ? "" : dictionaryId;
+            this.dictionaryVersion = dictionaryVersion;
+            this.dictionaryPayloadSha256 = dictionaryPayloadSha256 == null ? "" : dictionaryPayloadSha256;
         }
     }
 }

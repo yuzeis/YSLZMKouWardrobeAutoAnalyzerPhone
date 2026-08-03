@@ -1,0 +1,16 @@
+[Unit]
+Description=YKAPhone private PCAP web viewer
+After=network.target
+
+[Service]
+Type=simple
+User=ykapcap
+Group=ykapcap
+EnvironmentFile=/etc/ykaphone-pcap-web.env
+WorkingDirectory=/opt/ykaphone-pcap-web
+ExecStart=/usr/bin/python3 /opt/ykaphone-pcap-web/server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -16,6 +16,7 @@ import java.io.IOException;
 public final class YkaSoundCuePlayer {
     private static final String TAG = "YkaSoundCuePlayer";
     private static final Object LOCK = new Object();
+    private static final float RUNNING_VOLUME = 0.5f;
     private static MediaPlayer runningPlayer;
     private static MediaPlayer completionPlayer;
     private static Runnable completionFinished;
@@ -89,6 +90,8 @@ public final class YkaSoundCuePlayer {
                         afd.getStartOffset(),
                         afd.getLength());
                 player.setLooping(looping);
+                player.setVolume(looping ? RUNNING_VOLUME : 1.0f,
+                        looping ? RUNNING_VOLUME : 1.0f);
                 if (onCompletion != null)
                     player.setOnCompletionListener(onCompletion);
                 player.setOnErrorListener((ignored, what, extra) -> {

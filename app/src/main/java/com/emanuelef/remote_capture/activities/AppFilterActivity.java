@@ -25,12 +25,15 @@ import java.util.Set;
 
 public class AppFilterActivity extends BaseActivity implements MenuProvider {
     private static final String TAG = "AppFilterActivity";
+    public static final String EXTRA_YKA_SINGLE_TARGET = "yka_single_target";
+    private boolean mYkaSingleTarget;
     private AppFilterFragment mFragment;
 
     @Override
     @SuppressWarnings("deprecation")
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        mYkaSingleTarget = getIntent().getBooleanExtra(EXTRA_YKA_SINGLE_TARGET, false);
         setTitle(R.string.target_apps);
         setContentView(R.layout.fragment_activity);
         addMenuProvider(this);
@@ -67,7 +70,8 @@ public class AppFilterActivity extends BaseActivity implements MenuProvider {
         int id = item.getItemId();
 
         if (id == R.id.show_hint) {
-            Utils.showHelpDialog(this, R.string.target_apps_help);
+            Utils.showHelpDialog(this, mYkaSingleTarget
+                    ? R.string.yka_custom_target_help : R.string.target_apps_help);
             return true;
         }
 
@@ -91,11 +95,14 @@ public class AppFilterActivity extends BaseActivity implements MenuProvider {
     public static class AppFilterFragment extends AppsToggles {
         private final Set<String> mSelectedApps = new ArraySet<>();
         private @Nullable SharedPreferences mPrefs;
+        private boolean mYkaSingleTarget;
 
         @Override
         public void onAttach(@NonNull Context context) {
             super.onAttach(context);
             mPrefs = PreferenceManager.getDefaultSharedPreferences(context);
+            mYkaSingleTarget = requireActivity().getIntent()
+                    .getBooleanExtra(EXTRA_YKA_SINGLE_TARGET, false);
             assert mPrefs != null;
 
             mSelectedApps.clear();
@@ -119,13 +126,23 @@ public class AppFilterActivity extends BaseActivity implements MenuProvider {
         }
 
         @Override
+        protected boolean includeSharedUidPackages() {
+            return mYkaSingleTarget;
+        }
+
+        @Override
         public void onAppToggled(AppDescriptor app, boolean checked) {
             String packageName = app.getPackageName();
             if(mSelectedApps.contains(packageName) == checked)
                 return; // nothing to do
 
-            if(checked)
+            if(checked && mYkaSingleTarget)
+                mSelectedApps.clear();
+            if(checked) {
                 mSelectedApps.add(packageName);
+                if(mYkaSingleTarget && mAdapter != null)
+                    mAdapter.setSingleSelection(packageName);
+            }
             else
                 mSelectedApps.remove(packageName);
 
@@ -134,9 +151,19 @@ public class AppFilterActivity extends BaseActivity implements MenuProvider {
             if(mPrefs == null)
                 return;
 
-            mPrefs.edit()
-                    .putStringSet(Prefs.PREF_APP_FILTER, mSelectedApps)
-                    .apply();
+            SharedPreferences.Editor editor = mPrefs.edit()
+                    .putStringSet(Prefs.PREF_APP_FILTER, new ArraySet<>(mSelectedApps));
+            if(mYkaSingleTarget) {
+                if(checked) {
+                    editor.putString(Prefs.PREF_YKA_TARGET_SOURCE,
+                            Prefs.YKA_TARGET_SOURCE_CUSTOM)
+                            .putString(Prefs.PREF_YKA_CUSTOM_TARGET_CONFIRMED,
+                                    packageName);
+                } else {
+                    editor.remove(Prefs.PREF_YKA_CUSTOM_TARGET_CONFIRMED);
+                }
+            }
+            editor.apply();
         }
     }
 }

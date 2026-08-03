@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- YKA-specific UI is maintained in English and Simplified Chinese. -->
+    <issue id="MissingTranslation">
+        <ignore regexp="^&quot;yka_[^&quot;]+&quot; is not translated" />
+    </issue>
+</lint>

@@ -12,11 +12,22 @@ public class YkaBusinessTest {
     @Test public void wardrobeRequiresTerminalCursorAndAck() {
         byte[] detail = proto(field(1, 42), field(5, 1));
         byte[] body = proto(bytesField(2, detail), field(32, 0));
-        List<YkaProtocol.CompactFrame> frames = frames(frame(576, body), frame(143, proto(field(2, 0))));
-        JsonObject report = YkaBusiness.analyze(frames);
+        JsonObject report = YkaBusiness.analyze(
+                frames(frame(576, body)),
+                frames(frame(143, proto(field(2, 0)))));
         JsonObject w = report.getAsJsonObject("wardrobe_presence");
         Assert.assertEquals("observed_present", w.get("status").getAsString());
         Assert.assertTrue(w.get("standard_wardrobe_complete").getAsBoolean());
+    }
+
+    @Test public void serverSideAckOpcodeNeverCompletesWardrobe() {
+        byte[] detail = proto(field(1, 42), field(5, 1));
+        byte[] body = proto(bytesField(2, detail), field(32, 0));
+        JsonObject wardrobe = YkaBusiness.analyze(
+                frames(frame(576, body), frame(143, proto(field(2, 0)))),
+                frames()).getAsJsonObject("wardrobe_presence");
+        Assert.assertFalse(wardrobe.get("terminal_ack_seen").getAsBoolean());
+        Assert.assertFalse(wardrobe.get("standard_wardrobe_complete").getAsBoolean());
     }
 
     @Test public void partialSnapshotNeverClaimsComplete() {
@@ -24,6 +35,50 @@ public class YkaBusinessTest {
         JsonObject w = YkaBusiness.analyze(frames(frame(576, body))).getAsJsonObject("wardrobe_presence");
         Assert.assertEquals("partial", w.get("status").getAsString());
         Assert.assertFalse(w.get("standard_wardrobe_complete").getAsBoolean());
+    }
+
+    @Test public void unobservedBusinessValuesRemainNullInsteadOfZero() {
+        JsonObject report = YkaBusiness.analyze(frames());
+        JsonObject wardrobe = report.getAsJsonObject("wardrobe_presence");
+        Assert.assertEquals("unobserved", wardrobe.get("diy_status").getAsString());
+        Assert.assertTrue(wardrobe.get("diy_fashion_count").isJsonNull());
+        Assert.assertEquals("unavailable", wardrobe.getAsJsonObject("catalog")
+                .get("status").getAsString());
+        Assert.assertTrue(wardrobe.getAsJsonObject("catalog")
+                .get("fashion_catalog_count").isJsonNull());
+
+        JsonObject lottery = report.getAsJsonObject("lottery");
+        JsonObject draw = lottery.getAsJsonObject("draw_count");
+        Assert.assertTrue(draw.get("value").isJsonNull());
+        Assert.assertTrue(draw.get("captured_draw_count").isJsonNull());
+        Assert.assertEquals("unobserved",
+                draw.get("captured_draw_count_status").getAsString());
+        Assert.assertTrue(lottery.getAsJsonObject("gacha_history")
+                .get("value").isJsonNull());
+    }
+
+    @Test public void missingEvolutionIsNullButObservedZeroStaysZero() {
+        byte[] unknown = proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0));
+        JsonObject unknownFashion = YkaBusiness.analyze(
+                frames(frame(576, unknown)),
+                frames(frame(143, proto(field(2, 0)))))
+                .getAsJsonObject("wardrobe_presence").getAsJsonArray("fashions")
+                .get(0).getAsJsonObject();
+        Assert.assertTrue(unknownFashion.get("evolution").isJsonNull());
+        Assert.assertEquals("unobserved",
+                unknownFashion.get("evolution_status").getAsString());
+
+        byte[] observedZero = proto(bytesField(2,
+                proto(field(1, 42), field(5, 1), field(10, 0))), field(32, 0));
+        JsonObject observedFashion = YkaBusiness.analyze(
+                frames(frame(576, observedZero)),
+                frames(frame(143, proto(field(2, 0)))))
+                .getAsJsonObject("wardrobe_presence").getAsJsonArray("fashions")
+                .get(0).getAsJsonObject();
+        Assert.assertEquals(0, observedFashion.get("evolution").getAsInt());
+        Assert.assertEquals("observed",
+                observedFashion.get("evolution_status").getAsString());
     }
 
     @Test public void lotteryAndPhotoEvidenceAreRetained() {
@@ -94,6 +149,32 @@ public class YkaBusinessTest {
         Assert.assertEquals("direct", draw.get("evidence_level").getAsString());
     }
 
+    @Test public void failedLotteryResponseDoesNotPoisonCompleteSnapshot() {
+        byte[] pool = proto(field(1, 7), field(5, 3));
+        byte[] snapshot = proto(field(2, 1), field(3, 0), bytesField(7, pool));
+        byte[] failedDraw = proto(field(2, 2), field(3, 12));
+        JsonObject lottery = YkaBusiness.analyze(frames(
+                frame(737, snapshot), frame(737, failedDraw)))
+                .getAsJsonObject("lottery");
+        Assert.assertTrue(lottery.get("snapshot_complete").getAsBoolean());
+        Assert.assertEquals("observed_present", lottery.get("status").getAsString());
+        Assert.assertEquals(1, lottery.get("ignored_error_responses").getAsInt());
+        Assert.assertEquals(3, lottery.getAsJsonObject("draw_count")
+                .getAsJsonObject("by_pool_id").get("7").getAsInt());
+    }
+
+    @Test public void latestCompleteLotterySnapshotReplacesEarlierSnapshot() {
+        byte[] first = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 7), field(5, 3))));
+        byte[] second = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 7), field(5, 9))));
+        JsonObject draw = YkaBusiness.analyze(frames(frame(737, first), frame(737, second)))
+                .getAsJsonObject("data_coverage").getAsJsonObject("draw_count");
+        Assert.assertTrue(draw.get("snapshot_complete").getAsBoolean());
+        Assert.assertEquals(1, draw.get("evidence_messages").getAsInt());
+        Assert.assertEquals(9, draw.getAsJsonObject("by_pool_id").get("7").getAsInt());
+    }
+
     @Test public void photoPartialFlagNeverClaimsComplete() {
         JsonObject photo = YkaBusiness.analyze(frames(frame(637, proto(
                 bytesField(2, proto(field(1, 123))), field(4, 1)))))
@@ -126,6 +207,45 @@ public class YkaBusinessTest {
         Assert.assertEquals(0, shot.getAsJsonArray("records").get(0).getAsJsonObject()
                 .getAsJsonArray("triples").get(0).getAsJsonObject()
                 .get("count").getAsInt());
+    }
+
+    @Test public void unrelatedPhotoOperationDoesNotPoisonCompleteShotSnapshot() {
+        byte[] snapshot = proto(field(2, 1), field(3, 0),
+                field(6, 123), field(6, 1), field(6, 456));
+        byte[] unrelated = proto(field(2, 2), field(3, 0));
+        JsonObject shot = YkaBusiness.analyze(frames(
+                frame(740, snapshot), frame(740, unrelated)))
+                .getAsJsonObject("shot_src_unlocks");
+        Assert.assertTrue(shot.get("snapshot_complete").getAsBoolean());
+        Assert.assertEquals(1, shot.getAsJsonArray("records").size());
+        Assert.assertEquals(1, shot.get("ignored_frames").getAsInt());
+        Assert.assertEquals(123, shot.getAsJsonArray("owned_tmp_ids").get(0).getAsInt());
+    }
+
+    @Test public void invalidShotFrameIsAuditedWithoutPoisoningCompleteSnapshot() {
+        byte[] snapshot = proto(field(2, 1), field(3, 0),
+                field(6, 123), field(6, 1), field(6, 456));
+        byte[] invalid = proto(field(2, 1), field(3, 0),
+                field(6, 999), field(6, 1));
+        JsonObject shot = YkaBusiness.analyze(frames(
+                frame(740, snapshot), frame(740, invalid)))
+                .getAsJsonObject("shot_src_unlocks");
+        Assert.assertTrue(shot.get("snapshot_complete").getAsBoolean());
+        Assert.assertTrue(shot.getAsJsonArray("parse_errors").isEmpty());
+        Assert.assertEquals(1,
+                shot.getAsJsonArray("ignored_parse_errors").size());
+    }
+
+    @Test public void latestCompleteShotSnapshotWins() {
+        byte[] first = proto(field(2, 1), field(3, 0),
+                field(6, 123), field(6, 1), field(6, 456));
+        byte[] second = proto(field(2, 1), field(3, 0),
+                field(6, 321), field(6, 1), field(6, 654));
+        JsonObject shot = YkaBusiness.analyze(frames(frame(740, first), frame(740, second)))
+                .getAsJsonObject("shot_src_unlocks");
+        Assert.assertTrue(shot.get("snapshot_complete").getAsBoolean());
+        Assert.assertEquals(1, shot.getAsJsonArray("records").size());
+        Assert.assertEquals(321, shot.getAsJsonArray("owned_tmp_ids").get(0).getAsInt());
     }
 
     @Test public void shotSourceSnapshotFailsClosedForMissingOpOrDuplicateId() {
@@ -204,6 +324,16 @@ public class YkaBusinessTest {
         Assert.assertEquals("partial", wardrobe.get("status").getAsString());
         Assert.assertTrue(wardrobe.get("standard_wardrobe_complete").getAsBoolean());
         Assert.assertFalse(wardrobe.get("full_wardrobe_complete").getAsBoolean());
+    }
+
+    @Test public void analysisHonorsThreadCancellation() {
+        Thread.currentThread().interrupt();
+        try {
+            Assert.assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> YkaBusiness.analyze(java.util.Collections.emptyList()));
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     private static List<YkaProtocol.CompactFrame> frames(byte[]... values) {

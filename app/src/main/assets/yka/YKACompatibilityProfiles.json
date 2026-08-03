@@ -31,19 +31,39 @@
         ]
       },
       "business_opcodes": {
-        "fashion_info_ack": [143],
-        "fashion_info": [576],
-        "active_fashion": [577],
-        "fashion_expire": [609],
-        "fashion_renew": [610],
-        "photo_info": [637],
-        "diy_fashion_data": [722],
-        "fashion_obtain_suit": [734],
-        "luckydraw_operate_re": [737],
-        "photo_operate_re": [740]
+        "fashion_info_ack": [
+          143
+        ],
+        "fashion_info": [
+          576
+        ],
+        "active_fashion": [
+          577
+        ],
+        "fashion_expire": [
+          609
+        ],
+        "fashion_renew": [
+          610
+        ],
+        "photo_info": [
+          637
+        ],
+        "diy_fashion_data": [
+          722
+        ],
+        "fashion_obtain_suit": [
+          734
+        ],
+        "luckydraw_operate_re": [
+          737
+        ],
+        "photo_operate_re": [
+          740
+        ]
       },
       "business_schema_id": "yslzm-business-v1",
-      "catalog_bundle_id": "00000102",
+      "catalog_bundle_id": "00000103",
       "parser_version": 1
     }
   ]

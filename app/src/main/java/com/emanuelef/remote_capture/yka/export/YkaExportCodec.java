@@ -19,6 +19,7 @@
 
 package com.emanuelef.remote_capture.yka.export;
 
+import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -353,6 +354,28 @@ public final class YkaExportCodec {
         byte[] wire = text.charAt(0) >= BASE4096_START
                 ? decodeBase4096(text) : decodeBase64(text);
         return YkaCompactCodec.decode(wire, catalog);
+    }
+
+    /**
+     * Auto-detect a transport and resolve C1 with its standalone dictionary.
+     * Raw JSON and J1 remain available even when no dictionary is supplied.
+     */
+    public static String decodeTransportWithDictionary(
+            String input, YkaC1Dictionary dictionary) {
+        if(input == null)
+            throw error("import input is empty");
+        String text = input.trim();
+        if(text.isEmpty())
+            throw error("import input is empty");
+        if(text.startsWith("J1:"))
+            return decodeJ1(text);
+        if(text.charAt(0) == '[')
+            return canonicalizeJsonText(text, false);
+        if(dictionary == null)
+            throw error("T1/T2 import requires the standalone C1 dictionary");
+        byte[] wire = text.charAt(0) >= BASE4096_START
+                ? decodeBase4096(text) : decodeBase64(text);
+        return YkaCompactCodec.decode(wire, dictionary);
     }
 
     /** Parse and serialize an import array, optionally accepting non-canonical source formatting. */

@@ -1,0 +1,25 @@
+package com.emanuelef.remote_capture.yka.compat;
+
+/** Stable, user-facing failure categories; no vendor-private API is required. */
+public enum YkaCompatFailure {
+    NONE,
+    NOTIFICATION_PERMISSION,
+    BACKGROUND_RESTRICTED,
+    BATTERY_OPTIMIZATION,
+    VPN_PERMISSION_REQUIRED,
+    VPN_PREPARE_FAILED,
+    FGS_START_FAILED,
+    ALWAYS_ON_CONFLICT,
+    ALWAYS_ON_LOCKDOWN,
+    TUN_ESTABLISH_FAILED,
+    NATIVE_PAGE_SIZE_INCOMPATIBLE,
+    NATIVE_LOAD_FAILED,
+    NATIVE_LOOP_FAILED,
+    TARGET_IDENTITY_INVALID,
+    TARGET_UID_MISSING,
+    LOW_MEMORY,
+    LOW_STORAGE,
+    NO_FIRST_PACKET,
+    NO_YKA_FRAME,
+    UNKNOWN
+}

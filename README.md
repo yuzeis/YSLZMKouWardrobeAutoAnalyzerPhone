@@ -11,11 +11,15 @@ https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer
 ## 使用
 
 1. 安装官方发布的 APK，打开应用并同意启动提示。
-2. 在目标应用处选择《以闪亮之名》，确认本地 VPN 抓包授权。
+2. 自动识别不正确时，在“目标应用”中手动选择当前《以闪亮之名》渠道包；旧版留下的自定义目标会要求重新选择一次，防止沿用误选的美团等应用。
 3. 点击开始，随后打开或重新进入游戏。
-4. 解析成功后应用会自动断开本地 VPN、恢复游戏网络，并把原始 JSON 复制到剪贴板。
+4. 解析成功后应用会自动断开本地 VPN、恢复游戏网络，并在后台尝试复制原始 JSON；回到 YKAPhone 后会在得到窗口焦点后进行最多 5 次延迟读回校验，仍失败时保留结果并提供“复制导入码”重试。
 
-应用只通过 Android 本地 VPN 捕获用户明确选择的目标应用流量，抓包、解析和导出均在设备本地完成；PCAP、报告和导出数据不会由程序自动上传。应用会从 Gitee 拉取经过校验的可选解析配置，远程配置不可用时继续使用内置配置和内容分析算法。
+设置中的“YKA 兼容模式”默认开启：已捕获到真实衣柜证据时，冲突项采用最后一次成功解析的值，缺失项在导出层填 `0`；账号冲突、目录不兼容或协议不可读仍会拒绝导出。
+
+默认“无转储”只在本机边捕获边解析，成功后断开 VPN，不保留 PCAP。“PCAP 文件”会把所选 Android UID 的原始 PCAPNG 写入 Downloads。“上传到服务器”只在用户另行勾选当次风险告知后启用，会上传完整且不脱敏的 PCAPNG、设备/游戏/配置身份、协议帧、日志和异常；分析成功包还包含原始 canonical JSON 与 J1 导入码，分析失败包明确记录失败原因且不伪造这两项结果。上传完成后，应用会持久显示服务器分配的 `YKA-...` 名称、大小、时间、剩余次数和 SHA-256，并允许经校验后复制该名称。其中可能含有隐私信息，仅应在需要作者协助时使用。单个上传 ZIP 与未压缩内容均不超过 128 MiB，其中 PCAPNG 最多 112 MiB，其余文件（含清单）合计保留 16 MiB；超限会明确失败而不会静默裁剪诊断证据。客户端未完成会话不再按固定时长清理，但仍受应用私有存储容量上限约束；服务器已接收分片和完成诊断包不设置 24/72 小时自动到期，维护人员仍可按容量、合规或故障处理需要管理数据。用户不能通过 APP、单次码或接口删除服务器数据。
+
+YKAPhone 不读取联系人、短信或相册，也不安装系统 CA；内置 collector CA 只作为本应用 HTTPS 连接的私有信任锚。抓包范围由 Android 的应用 UID 决定，通常只包含明确选择的目标应用，但所选应用与其他包共用 UID 时可能同时包含该 UID 下其他包的流量，程序会在开始时明确提示。远程解析配置会经签名/哈希校验，读取失败不影响内置配置与内容分析。错误日志只保存在本地，只有用户主动点击复制或分享才会离开应用，可用于确定是否卡在 VPN、目标应用、协议帧或导出阶段。
 
 ## 从源码构建
 
@@ -36,14 +40,14 @@ git submodule update --init --recursive
 Windows 下可运行：
 
 ```powershell
-.\gradlew.bat testStandardDebugUnitTest testWithoutUsharkDebugUnitTest
-.\gradlew.bat assembleStandardRelease assembleWithoutUsharkRelease
+.\gradlew.bat testStandardDebugUnitTest testStandardReleaseUnitTest
+.\gradlew.bat lintStandardRelease assembleStandardRelease
 ```
 
-`standard` 变体需要 `PCAPdroid-ushark-bin` 子模块；不需要 ushark 时可只构建 `withoutUshark`。
+项目仅保留带 uShark 的 `standard` 变体，构建时需要 `PCAPdroid-ushark-bin` 子模块。
 
 ## 发布边界
 
-仓库只保存可复现所需源码、资源、构建脚本和子模块固定引用，不保存 APK、Gradle 缓存、PCAP、真实账号、剪贴板内容、设备日志、签名材料或内部验证证据。APK 应通过 GitHub Releases 单独发布并附 SHA-256。
+仓库只保存可复现所需源码、资源、构建脚本、子模块固定引用和公开校验脚本，不保存 APK、Gradle 缓存、私人/真实抓包、真实账号、剪贴板内容、设备日志、签名材料或机器本地原始验证输出；上游项目自带的合成测试 PCAP 仍按其测试套件保留。APK 应通过 GitHub Releases 单独发布并附 SHA-256。
 
 许可证范围见 `LICENSE_SCOPE.md`，上游与第三方信息见 `UPSTREAM.md`、`UPSTREAM.lock` 和 `THIRD_PARTY_NOTICES.md`，媒体资源条款见 `AUDIO_LICENSES.md` 与 `ICONS_LICENSE/`。

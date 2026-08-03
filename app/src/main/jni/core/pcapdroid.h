@@ -21,6 +21,7 @@
 #define __PCAPDROID_H__
 
 #include <stdbool.h>
+#include <pthread.h>
 #include "zdtun.h"
 #include "ip_lru.h"
 #include "blacklist.h"
@@ -180,6 +181,16 @@ struct ushark;
 
 struct pcapdroid;
 
+typedef enum {
+    PCAP_DUMP_STOP_NORMAL = 0,
+    PCAP_DUMP_STOP_MAX_SIZE = 1,
+    PCAP_DUMP_STOP_ERROR = 2,
+} pcap_dump_stop_reason_t;
+
+/* Serializes JNI access to the stack-owned runtime and PCAP dumper lifetime. */
+void pd_lock_runtime(void);
+void pd_unlock_runtime(void);
+
 // Used to decouple pcapdroid.c from the JNI calls
 typedef struct {
     void (*get_libprog_path)(struct pcapdroid *pd, const char *prog_name, char *buf, int bufsize);
@@ -187,7 +198,8 @@ typedef struct {
     void (*send_stats_dump)(struct pcapdroid *pd);
     void (*send_connections_dump)(struct pcapdroid *pd);
     void (*send_pcap_dump)(struct pcapdroid *pd, const int8_t *buf, int dump_size);
-    void (*stop_pcap_dump)(struct pcapdroid *pd);
+    void (*stop_pcap_dump)(struct pcapdroid *pd,
+                           pcap_dump_stop_reason_t reason);
     void (*notify_service_status)(struct pcapdroid *pd, const char *status);
     void (*notify_blacklists_loaded)(struct pcapdroid *pd, bl_status_arr_t *status_arr);
     bool (*dump_payload_chunk)(struct pcapdroid *pd, pd_conn_t *conn, bool is_tx, uint64_t ms, uint32_t stream_id, const char *dump_data, int dump_size);

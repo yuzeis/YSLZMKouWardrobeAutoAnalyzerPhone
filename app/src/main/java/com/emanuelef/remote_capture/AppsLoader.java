@@ -44,10 +44,16 @@ public class AppsLoader implements LoaderManager.LoaderCallbacks<ArrayList<AppDe
     private static final int OPERATION_LOAD_APPS_INFO = 23;
     private AppsLoadListener mListener;
     private final AppCompatActivity mContext;
+    private final boolean mIncludeSharedUidPackages;
     private static final String TERMUX_PACKAGE = "com.termux";
 
     public AppsLoader(AppCompatActivity context) {
+        this(context, false);
+    }
+
+    public AppsLoader(AppCompatActivity context, boolean includeSharedUidPackages) {
         mContext = context;
+        mIncludeSharedUidPackages = includeSharedUidPackages;
     }
 
     public AppsLoader setAppsLoadListener(AppsLoadListener listener) {
@@ -56,7 +62,7 @@ public class AppsLoader implements LoaderManager.LoaderCallbacks<ArrayList<AppDe
     }
 
     @SuppressLint("QueryPermissionsNeeded")
-    private ArrayList<AppDescriptor> asyncLoadAppsInfo() {
+    ArrayList<AppDescriptor> asyncLoadAppsInfo() {
         final PackageManager pm = mContext.getPackageManager();
         ArrayList<AppDescriptor> apps = new ArrayList<>();
         ArrayMap<Integer, Integer> uid_to_pos = new ArrayMap<>();
@@ -75,23 +81,27 @@ public class AppsLoader implements LoaderManager.LoaderCallbacks<ArrayList<AppDe
         // The VPNService in android works with UID, so this choice is not restrictive.
         for (int i = 0; i < packs.size(); i++) {
             PackageInfo p = packs.get(i);
+            if (p == null || p.applicationInfo == null || p.applicationInfo.packageName == null)
+                continue;
             String package_name = p.applicationInfo.packageName;
 
             if (package_name.equals(TERMUX_PACKAGE))
                 termuxPkgInfo = p;
 
-            if(!uid_to_pos.containsKey(p.applicationInfo.uid) && !package_name.equals(app_package)) {
+            if((mIncludeSharedUidPackages || !uid_to_pos.containsKey(p.applicationInfo.uid))
+                    && !package_name.equals(app_package)) {
                 int uid = p.applicationInfo.uid;
                 AppDescriptor app = new AppDescriptor(pm, p);
 
-                uid_to_pos.put(uid, apps.size());
+                if(!mIncludeSharedUidPackages)
+                    uid_to_pos.put(uid, apps.size());
                 apps.add(app);
 
                 //Log.d(TAG, appName + " - " + package_name + " [" + uid + "]" + (is_system ? " - SYS" : " - USR"));
             }
         }
 
-        if (termuxPkgInfo != null) {
+        if (!mIncludeSharedUidPackages && termuxPkgInfo != null) {
             // termux packages share the same UID. Use the main package if available. See #253
             int uid = termuxPkgInfo.applicationInfo.uid;
             Integer pos = uid_to_pos.get(uid);

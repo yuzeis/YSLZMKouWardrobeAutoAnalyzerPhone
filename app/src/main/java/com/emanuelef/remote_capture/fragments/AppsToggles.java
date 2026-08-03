@@ -54,7 +54,7 @@ public abstract class AppsToggles extends Fragment implements AppsLoadListener,
         AppsTogglesAdapter.AppToggleListener, MenuProvider, SearchView.OnQueryTextListener {
     private static final String TAG = "AppsToggles";
     private static boolean sShowSystemApps;
-    private AppsTogglesAdapter mAdapter;
+    protected AppsTogglesAdapter mAdapter;
     private SearchView mSearchView;
     private TextView mEmptyText;
     private String mQueryToApply;
@@ -89,9 +89,14 @@ public abstract class AppsToggles extends Fragment implements AppsLoadListener,
 
         Log.d(TAG, "mQueryToApply: " + mQueryToApply);
 
-        (new AppsLoader((AppCompatActivity) requireActivity()))
+        (new AppsLoader((AppCompatActivity) requireActivity(), includeSharedUidPackages()))
                 .setAppsLoadListener(this)
                 .loadAllApps();
+    }
+
+    /** Specialized selectors may need every package even when Android maps them to one UID. */
+    protected boolean includeSharedUidPackages() {
+        return false;
     }
 
     @Override

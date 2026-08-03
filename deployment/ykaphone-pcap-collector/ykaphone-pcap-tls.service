@@ -1,0 +1,50 @@
+[Unit]
+Description=YKAPhone TLS PCAP collector v1
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/ykaphone-pcap/collector.py
+User=ykapcap
+Group=ykapcap
+WorkingDirectory=/var/lib/ykaphone-pcap
+EnvironmentFile=-/etc/ykaphone-pcap/collector.env
+ExecStartPre=/usr/local/lib/ykaphone-pcap/collector.py --check-config
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=25
+MemoryMax=768M
+MemoryHigh=640M
+CPUQuota=150%
+TasksMax=32
+LimitNOFILE=256
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+ReadWritePaths=/var/lib/ykaphone-pcap
+ReadOnlyPaths=/etc/ykaphone-pcap
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @network-io
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

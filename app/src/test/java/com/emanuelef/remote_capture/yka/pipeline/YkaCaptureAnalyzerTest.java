@@ -4,6 +4,11 @@ import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.emanuelef.remote_capture.yka.export.YkaExportCodec;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureProcessor;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
+import com.emanuelef.remote_capture.yka.pcap.PcapNgReader;
+import com.emanuelef.remote_capture.yka.pcap.YkaTcpFlow;
+import com.emanuelef.remote_capture.yka.pcap.YkaTcpReassembler;
+import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
+import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -18,8 +23,30 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Collections;
+import java.util.concurrent.CancellationException;
 
 public class YkaCaptureAnalyzerTest {
+    @Test public void logicalCaptureHashIgnoresReusableBufferTail() {
+        Assert.assertEquals(
+                YkaCaptureAnalyzer.captureSha256(new byte[]{1, 2}),
+                YkaCaptureAnalyzer.captureSha256(
+                        new byte[]{1, 2, 99, 100}, 2));
+    }
+
+    @Test public void invalidPrecomputedHashReturnsAuditableFailure() {
+        byte[] invalidCapture = new byte[]{1, 2, 3};
+        JsonObject report = YkaCaptureAnalyzer.analyze(invalidCapture,
+                null, null, null, "not-a-sha256");
+
+        Assert.assertEquals("instrumentation_unreadable",
+                string(report, "analysis_status"));
+        Assert.assertEquals(YkaCaptureAnalyzer.captureSha256(invalidCapture),
+                report.getAsJsonObject("capture").get("sha256").getAsString());
+        Assert.assertFalse(report.get("export_allowed").getAsBoolean());
+    }
+
     @Test public void emptyPcapAndNon9227AreNotTriggered() {
         JsonObject empty = YkaCaptureAnalyzer.analyze(pcap());
         Assert.assertEquals("not_triggered", string(empty, "analysis_status"));
@@ -31,6 +58,136 @@ public class YkaCaptureAnalyzerTest {
                 0x18, 9000, new byte[]{1, 2, 3})));
         Assert.assertEquals("not_triggered", string(unrelated, "analysis_status"));
         Assert.assertFalse(unrelated.get("export_allowed").getAsBoolean());
+    }
+
+    @Test public void firstFrameProbeRejectsHandshakeAndIncompletePayload() {
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.builtIn();
+        byte[] handshakeOnly = pcap(
+                tcp(true, 100, 0x02, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 9227, new byte[0]),
+                tcp(true, 101, 0x10, 9227, new byte[0]));
+        byte[] incompleteFrame = gameCaptureRaw(new byte[]{1}, new byte[0]);
+
+        Assert.assertFalse(YkaCaptureAnalyzer.hasRecognizedYkaFrame(
+                handshakeOnly, handshakeOnly.length, profile));
+        Assert.assertFalse(YkaCaptureAnalyzer.hasRecognizedYkaFrame(
+                incompleteFrame, incompleteFrame.length, profile));
+    }
+
+    @Test public void preparedCaptureReusesDecodedStreamsAcrossAnalyses() throws Exception {
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.builtIn();
+        byte[] capture = gameCaptureRaw(frame(1, new byte[0]), frame(3,
+                concat(compact("100000000000001$fixture@1".length()),
+                        "100000000000001$fixture@1".getBytes(StandardCharsets.US_ASCII))));
+        YkaCaptureAnalyzer.PreparedCapture prepared = YkaCaptureAnalyzer.prepare(
+                capture, capture.length, profile.servicePorts);
+        YkaCaptureAnalyzer.analyze(prepared, null, null, null);
+        int afterFirst = prepared.decodeCacheSize();
+        YkaCaptureAnalyzer.analyze(prepared, null, null, null);
+        Assert.assertEquals(afterFirst, prepared.decodeCacheSize());
+        Assert.assertEquals(1, afterFirst);
+        Assert.assertTrue(prepared.decodeCacheHits() > 0);
+    }
+
+    @Test public void preparedCaptureReusesBusinessBaseWithoutCrossCandidateMutation()
+            throws Exception {
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.builtIn();
+        byte[] capture = gameCaptureRaw(frame(1, new byte[0]), frame(3,
+                concat(compact("100000000000001$fixture@1".length()),
+                        "100000000000001$fixture@1".getBytes(StandardCharsets.US_ASCII))));
+        YkaCaptureAnalyzer.PreparedCapture prepared = YkaCaptureAnalyzer.prepare(
+                capture, capture.length, profile.servicePorts);
+        JsonObject first = YkaCaptureAnalyzer.analyze(prepared, null, null, null);
+        JsonObject second = YkaCaptureAnalyzer.analyze(prepared, null, null, null);
+        JsonObject captureStats = first.getAsJsonObject("capture");
+        Assert.assertTrue(captureStats.has("business_cache_entries"));
+        Assert.assertTrue(captureStats.has("business_cache_hits"));
+        Assert.assertTrue(captureStats.has("business_cache_builds"));
+        Assert.assertTrue(captureStats.has("protobuf_cache_retained_bytes"));
+        Assert.assertEquals(1, prepared.businessCacheBuilds());
+        Assert.assertTrue(prepared.businessCacheHits() > 0);
+        first.addProperty("candidate_only", true);
+        first.getAsJsonObject("wardrobe_presence").addProperty("candidate_count", 1);
+        Assert.assertFalse(second.has("candidate_only"));
+        Assert.assertFalse(second.getAsJsonObject("wardrobe_presence")
+                .has("candidate_count"));
+    }
+
+    @Test public void businessCacheKeyIncludesFrameOffsetAndTransport() throws Exception {
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.builtIn();
+        byte[] capture = gameCaptureRaw(frame(1, new byte[0]), new byte[0]);
+        YkaCaptureAnalyzer.PreparedCapture prepared = YkaCaptureAnalyzer.prepare(
+                capture, capture.length, profile.servicePorts);
+        YkaProtocol.CompactFrame first = YkaProtocol.normalizedFrame(
+                10, 576, new byte[0], "direct");
+        YkaProtocol.CompactFrame second = YkaProtocol.normalizedFrame(
+                11, 576, new byte[0], "direct");
+        prepared.businessReport(Collections.singletonList(first), Collections.emptyList());
+        prepared.businessReport(Collections.singletonList(second), Collections.emptyList());
+        Assert.assertEquals(2, prepared.businessCacheBuilds());
+        Assert.assertEquals(2, prepared.businessCacheSize());
+        Assert.assertNotEquals(YkaCaptureAnalyzer.businessContentKey(
+                Collections.singletonList(first), Collections.emptyList()),
+                YkaCaptureAnalyzer.businessContentKey(
+                        Collections.singletonList(second), Collections.emptyList()));
+    }
+
+    @Test public void frameEvidenceIsBoundedWithoutChangingFrameCounts() throws Exception {
+        ByteArrayOutputStream client = new ByteArrayOutputStream();
+        byte[] small = frame(143, proto(field(2, 0)));
+        for(int i = 0; i < 4100; i++)
+            client.write(small);
+        JsonObject report = YkaCaptureAnalyzer.analyze(
+                gameCaptureRaw(frame(1, new byte[0]), client.toByteArray()),
+                (String) null, (String) null);
+        JsonObject capture = report.getAsJsonObject("capture");
+        Assert.assertEquals(4100, capture.get("client_frame_count").getAsInt());
+        Assert.assertEquals(4101, capture.get("frame_evidence_total_count").getAsInt());
+        Assert.assertEquals(4096, capture.get("frame_evidence_included_count").getAsInt());
+        Assert.assertEquals(5, capture.get("frame_evidence_truncated_count").getAsInt());
+        Assert.assertTrue(capture.get("frame_evidence_truncated").getAsBoolean());
+        Assert.assertEquals(4096, capture.getAsJsonArray("frames").size());
+    }
+
+    @Test public void opcodeResolutionEvidenceIsBoundedWithoutChangingResolvedFrames()
+            throws Exception {
+        ByteArrayOutputStream client = new ByteArrayOutputStream();
+        byte[] ack = frame(143, proto(field(2, 0)));
+        for(int i = 0; i < 4100; i++)
+            client.write(ack);
+        byte[] wardrobe = frame(576, proto(
+                bytesField(2, proto(field(1, 7), field(5, 1))), field(32, 0)));
+        JsonObject report = YkaCaptureAnalyzer.analyze(gameCaptureRaw(
+                concat(frame(1, new byte[0]), wardrobe), client.toByteArray()),
+                (String) null, (String) null);
+        Assert.assertEquals(4101,
+                report.get("observed_opcode_map_total_count").getAsInt());
+        Assert.assertEquals(4096,
+                report.get("observed_opcode_map_included_count").getAsInt());
+        Assert.assertEquals(5,
+                report.get("observed_opcode_map_truncated_count").getAsInt());
+        Assert.assertTrue(report.get("observed_opcode_map_truncated").getAsBoolean());
+        Assert.assertEquals(4096, report.getAsJsonArray("observed_opcode_map").size());
+    }
+
+    @Test public void firstFrameProbeRejectsArbitraryCompactLikeTraffic() {
+        byte[] arbitrary = gameCaptureRaw(frame(1, new byte[0]), new byte[0]);
+        byte[] malformedWrapper = gameCaptureRaw(frame(34, new byte[]{1}), new byte[0]);
+
+        Assert.assertFalse(YkaCaptureAnalyzer.hasRecognizedYkaFrame(
+                arbitrary, arbitrary.length, YkaCompatibilityProfile.builtIn()));
+        Assert.assertFalse(YkaCaptureAnalyzer.hasRecognizedYkaFrame(
+                malformedWrapper, malformedWrapper.length,
+                YkaCompatibilityProfile.builtIn()));
+    }
+
+    @Test public void firstFrameProbeAcceptsOpcodeAgnosticBusinessWrapper() {
+        byte[] capture = gameCaptureRaw(concat(
+                frame(1, new byte[0]),
+                frame(34, wrapped(65530, new byte[0]))), new byte[0]);
+
+        Assert.assertTrue(YkaCaptureAnalyzer.hasRecognizedYkaFrame(
+                capture, capture.length, YkaCompatibilityProfile.builtIn()));
     }
 
     @Test public void protocolSignatureFindsGameFlowAfterServicePortMoves()
@@ -55,6 +212,25 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertEquals("protocol_signature", flow.get("locator").getAsString());
     }
 
+    @Test public void tcpGapCountsReachAnalyzerDiagnostics() throws Exception {
+        byte[] capture = pcap(
+                tcp(true, 100, 0x02, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 9227, new byte[0]),
+                tcp(true, 101, 0x10, 9227, new byte[0]),
+                tcp(false, 201, 0x18, 9227, new byte[]{1}),
+                tcp(false, 203, 0x18, 9227, new byte[]{3}));
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+        JsonObject flow = report.getAsJsonObject("capture")
+                .getAsJsonArray("flows").get(0).getAsJsonObject();
+        Assert.assertEquals(1, flow.get("server_gap_bytes").getAsLong());
+        Assert.assertEquals(1, flow.get("gap_bytes").getAsLong());
+        Assert.assertTrue(report.getAsJsonObject("capture")
+                .getAsJsonArray("decode_errors").toString()
+                .contains("missing bytes"));
+    }
+
     @Test public void unrelatedTlsFlowOnUnknownPortIsNotAProtocolCandidate()
             throws Exception {
         int httpsPort = 443;
@@ -74,6 +250,20 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertEquals(1, evidence.get("observed_tcp_flow_count").getAsInt());
         Assert.assertEquals(0, evidence.get("candidate_flow_count").getAsInt());
         Assert.assertFalse(evidence.get("target_traffic_observed").getAsBoolean());
+    }
+
+    @Test public void compactLikeUnknownPortFlowWithoutWardrobeIsNotCandidate()
+            throws Exception {
+        byte[] server = concat(frame(9002, proto(field(1, 7))),
+                frame(9003, proto(field(4, 9))));
+        JsonObject report = YkaCaptureAnalyzer.analyze(
+                gameCaptureRaw(44333, server, frame(9001, proto(field(3, 1)))),
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+
+        Assert.assertEquals("not_triggered", string(report, "analysis_status"));
+        Assert.assertEquals(0, report.getAsJsonObject("capture")
+                .get("candidate_flow_count").getAsInt());
     }
 
     @Test public void contentFallbackHandlesFullyShiftedLoginOpcodes()
@@ -103,8 +293,19 @@ public class YkaCaptureAnalyzerTest {
                 frame(shiftedAuth, concat(compact(identity.length), identity, field(1, 1))),
                 frame(shiftedAck, proto(field(2, 0))));
 
+        byte[] capture = gameCaptureRaw(movedPort, server, client);
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.load(
+                asset("YKACompatibilityProfiles.json"));
+        List<YkaTcpFlow> transportFlows = YkaTcpReassembler.reassembleAll(
+                PcapNgReader.read(capture), profile.servicePorts);
+        Assert.assertEquals(1, transportFlows.size());
+        YkaProtocol.DecodedServerStream decodedServer = YkaProtocol.decodeServerStream(
+                new YkaProtocol.TcpReassembly(0, 0,
+                        transportFlows.get(0).serverToClient, 1, 0, 0), profile);
+        Assert.assertEquals(decodedServer.getDecodeError(), "plaintext+mppc",
+                decodedServer.getTransportMode());
         JsonObject report = YkaCaptureAnalyzer.analyze(
-                gameCaptureRaw(movedPort, server, client),
+                capture,
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
                 asset("YKACompatibilityProfiles.json"));
 
@@ -112,8 +313,8 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertEquals("content_fallback", string(report, "opcode_resolution"));
         Assert.assertEquals(1, report.getAsJsonObject("capture")
                 .get("candidate_flow_count").getAsInt());
-        Assert.assertEquals(shiftedAuth, report.getAsJsonObject("account_identity")
-                .get("authentication_frame_type").getAsInt());
+        Assert.assertEquals("observed_absent", string(
+                report.getAsJsonObject("account_identity"), "status"));
         Assert.assertTrue(report.getAsJsonObject("data_coverage")
                 .getAsJsonObject("wardrobe_presence")
                 .get("standard_wardrobe_complete").getAsBoolean());
@@ -122,21 +323,389 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertTrue(report.getAsJsonObject("data_coverage")
                 .getAsJsonObject("shot_src_unlocks")
                 .get("snapshot_complete").getAsBoolean());
+        YkaAutoCaptureProcessor.Result automatic = YkaAutoCaptureProcessor.process(
+                capture, asset("YKAPoolCatalog.json"),
+                asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+        Assert.assertNotNull(automatic);
+        Assert.assertEquals("content_fallback", automatic.parserMode);
+        Assert.assertEquals(YkaAutoCaptureProcessor.BINDING_WARDROBE_ONLY,
+                automatic.accountBindingMode);
+        Assert.assertEquals(YkaAutoCaptureProcessor.SOURCE_CONFIGURATION,
+                automatic.assetProvenance);
     }
 
-    @Test public void contentFallbackRejectsBusinessWithoutAccountIdentity()
+    @Test public void contentFallbackAcceptsWardrobeWithoutAccountIdentityAsCandidate()
             throws Exception {
         byte[] wardrobe = proto(bytesField(2, proto(field(1, 42), field(5, 1))),
                 field(32, 0));
-        byte[] server = concat(frame(902, new byte[0]),
-                frame(903, wrapped(1600, wardrobe)));
+        byte[] server = concat(frame(902, new byte[0]), frame(904, new byte[0]),
+                mppcLiterals(frame(903, wrapped(1600, wardrobe))));
+        byte[] capture = gameCaptureRaw(44333, server,
+                frame(901, proto(field(2, 0))));
         JsonObject report = YkaCaptureAnalyzer.analyze(
-                gameCaptureRaw(44333, server, frame(901, proto(field(2, 0)))),
+                capture,
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
                 asset("YKACompatibilityProfiles.json"));
-        Assert.assertEquals("not_triggered", string(report, "analysis_status"));
-        Assert.assertEquals(0, report.getAsJsonObject("capture")
+        Assert.assertEquals("partial", string(report, "analysis_status"));
+        Assert.assertEquals(1, report.getAsJsonObject("capture")
                 .get("candidate_flow_count").getAsInt());
+        Assert.assertEquals("observed_absent", string(
+                report.getAsJsonObject("account_identity"), "status"));
+        Assert.assertFalse(report.getAsJsonObject("verdict").getAsJsonArray("blockers")
+                .toString().contains("account_identity_missing"));
+    }
+
+    @Test public void contentFallbackExportsCompleteWardrobeWithoutAccountIdentity()
+            throws Exception {
+        byte[] wardrobe = proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0));
+        byte[] lottery = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7))));
+        byte[] shot = proto(field(2, 1), bytesField(6,
+                packed(7361, 0, 0, 68994, 0, 0)));
+        byte[] compressedBusiness = concat(
+                frame(903, wrapped(1600, wardrobe)),
+                frame(903, wrapped(1601, lottery)),
+                frame(903, wrapped(1602, shot)));
+        byte[] server = concat(frame(902, new byte[0]), frame(904, new byte[0]),
+                mppcLiterals(compressedBusiness));
+        byte[] capture = gameCaptureRaw(44333, server,
+                frame(901, proto(field(2, 0))));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        Assert.assertTrue(report.toString(), report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("content_fallback", string(report, "opcode_resolution"));
+        Assert.assertEquals("observed_absent", string(
+                report.getAsJsonObject("account_identity"), "status"));
+        Assert.assertEquals("wardrobe_flow_quality", string(report
+                .getAsJsonObject("capture").getAsJsonObject("analysis_selection"),
+                "selection_basis"));
+        YkaAutoCaptureProcessor.Result automatic = YkaAutoCaptureProcessor.process(
+                capture, asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+        Assert.assertNotNull(automatic);
+        Assert.assertEquals("", automatic.accountId);
+        Assert.assertEquals(YkaAutoCaptureProcessor.BINDING_WARDROBE_ONLY,
+                automatic.accountBindingMode);
+    }
+
+    @Test public void truncatedMppcTailAfterCompleteBusinessCanExport()
+            throws Exception {
+        byte[] wardrobe = proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0));
+        byte[] lottery = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7))));
+        byte[] shot = proto(field(2, 1), bytesField(6,
+                packed(7361, 0, 0, 68994, 0, 0)));
+        byte[] compressed = mppcLiterals(concat(
+                frame(903, wrapped(1600, wardrobe)),
+                frame(903, wrapped(1601, lottery)),
+                frame(903, wrapped(1602, shot))));
+        byte[] server = concat(frame(902, new byte[0]), frame(904, new byte[0]),
+                compressed, new byte[]{(byte)0x80});
+        byte[] capture = gameCaptureRaw(44333, server,
+                frame(901, proto(field(2, 0))));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertTrue(selection.get("recoverable_trailing_truncation")
+                .getAsBoolean());
+        Assert.assertTrue(report.getAsJsonObject("verdict")
+                .getAsJsonArray("limitations").toString()
+                .contains("capture_ended_mid_mppc_tail_after_complete_frames"));
+    }
+
+    @Test public void largeWardrobeAsFirstUnknownPortFrameExportsWithoutIdentity()
+            throws Exception {
+        byte[] wardrobe = proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0),
+                bytesField(50, new byte[8192]));
+        byte[] lottery = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7))));
+        byte[] shot = proto(field(2, 1), field(6, 25571),
+                field(6, 0), field(6, 0));
+        byte[] capture = gameCaptureRaw(44333,
+                concat(frame(576, wardrobe), frame(737, lottery), frame(740, shot)),
+                frame(143, proto(field(2, 0))));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        Assert.assertTrue(report.toString(), report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("observed_absent", string(
+                report.getAsJsonObject("account_identity"), "status"));
+        Assert.assertEquals("plaintext-content-probe", report.getAsJsonObject("capture")
+                .getAsJsonArray("flows").get(0).getAsJsonObject()
+                .get("server_transport").getAsString());
+    }
+
+    @Test public void identityFromEarlierFlowCannotBindLaterWardrobeFlow()
+            throws Exception {
+        byte[] identity = "100000000000001$fixture@1"
+                .getBytes(StandardCharsets.US_ASCII);
+        byte[] identityClient = frame(3, concat(compact(identity.length), identity));
+        byte[] wardrobeServer = concat(
+                frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] capture = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 101, 0x18, 40000, 9227, identityClient),
+                tcp(false, 201, 0x18, 40000, 9227, frame(1, new byte[0])),
+                tcp(true, 300, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 40001, 9227, frame(143, proto(field(2, 0)))),
+                tcp(false, 401, 0x18, 40001, 9227, wardrobeServer));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        Assert.assertEquals("observed_absent", string(
+                report.getAsJsonObject("account_identity"), "status"));
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertEquals("wardrobe_flow_quality", string(selection, "selection_basis"));
+        Assert.assertEquals(1, selection.get("selected_flow_count").getAsInt());
+        JsonArray flows = report.getAsJsonObject("capture").getAsJsonArray("flows");
+        Assert.assertFalse(flows.get(0).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+        Assert.assertTrue(flows.get(1).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+    }
+
+    @Test public void laterNonWardrobeFlowCannotCompleteEarlierWardrobeFlow()
+            throws Exception {
+        byte[] identity = "100000000000001$fixture@1"
+                .getBytes(StandardCharsets.US_ASCII);
+        byte[] firstClient = frame(3, concat(compact(identity.length), identity));
+        byte[] firstServer = concat(frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))));
+        byte[] secondServer = concat(frame(1, new byte[0]),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] capture = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 101, 0x18, 40000, 9227, firstClient),
+                tcp(false, 201, 0x18, 40000, 9227, firstServer),
+                tcp(true, 300, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 40001, 9227, new byte[0]),
+                tcp(false, 401, 0x18, 40001, 9227, secondServer));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals("partial", string(report, "analysis_status"));
+        Assert.assertFalse(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("observed_present", string(
+                report.getAsJsonObject("account_identity"), "status"));
+        JsonArray flows = report.getAsJsonObject("capture").getAsJsonArray("flows");
+        Assert.assertTrue(flows.get(0).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+        Assert.assertFalse(flows.get(1).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+    }
+
+    @Test public void wardrobeSelectionUsesLastPayloadPacketNotFlowCreationOrder()
+            throws Exception {
+        byte[] wardrobe = frame(576, proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] complete = concat(frame(1, new byte[0]), wardrobe,
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] olderPayload = concat(frame(1, new byte[0]), wardrobe);
+        byte[] capture = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 300, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 40001, 9227, frame(143, proto(field(2, 0)))),
+                tcp(false, 401, 0x18, 40001, 9227, olderPayload),
+                tcp(true, 101, 0x18, 40000, 9227, frame(143, proto(field(2, 0)))),
+                tcp(false, 201, 0x18, 40000, 9227, complete));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertEquals("quality_then_last_payload_packet_index",
+                string(selection, "selection_order"));
+        JsonArray flows = report.getAsJsonObject("capture").getAsJsonArray("flows");
+        Assert.assertTrue(flows.get(0).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+        Assert.assertFalse(flows.get(1).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+    }
+
+    @Test public void earlierCompleteWardrobeBeatsLaterIncompleteWardrobe()
+            throws Exception {
+        byte[] wardrobe = frame(576, proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] complete = concat(frame(1, new byte[0]), wardrobe,
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] incomplete = concat(frame(1, new byte[0]), wardrobe,
+                new byte[]{(byte)0x80});
+        byte[] ack = frame(143, proto(field(2, 0)));
+        byte[] capture = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 101, 0x18, 40000, 9227, ack),
+                tcp(false, 201, 0x18, 40000, 9227, complete),
+                tcp(true, 300, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 40001, 9227, ack),
+                tcp(false, 401, 0x18, 40001, 9227, incomplete));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        JsonArray flows = report.getAsJsonObject("capture").getAsJsonArray("flows");
+        Assert.assertTrue(flows.get(0).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+        Assert.assertFalse(flows.get(1).getAsJsonObject()
+                .get("selected_for_analysis").getAsBoolean());
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertTrue(selection.get("selected_wardrobe_quality").getAsInt()
+                > flows.get(1).getAsJsonObject()
+                .get("wardrobe_selection_quality").getAsInt());
+    }
+
+    @Test public void completeKnownPortCaptureWithoutSynCanExport()
+            throws Exception {
+        byte[] server = concat(frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] capture = pcap(
+                tcp(false, 201, 0x18, 40000, 9227, server),
+                tcp(true, 101, 0x18, 40000, 9227,
+                        frame(143, proto(field(2, 0)))));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        JsonObject flow = report.getAsJsonObject("capture")
+                .getAsJsonArray("flows").get(0).getAsJsonObject();
+        Assert.assertFalse(flow.get("handshake_complete").getAsBoolean());
+        Assert.assertTrue(flow.get("selected_for_analysis").getAsBoolean());
+    }
+
+    @Test public void newestUnknownPortWardrobeSurvivesProbeFlowBudget()
+            throws Exception {
+        java.util.ArrayList<byte[]> packets = new java.util.ArrayList<>();
+        for(int index = 0; index < 33; index++) {
+            int clientPort = 30000 + index;
+            int serverPort = 50000 + index;
+            packets.add(tcp(true, 100, 0x02, clientPort, serverPort, new byte[0]));
+            packets.add(tcp(false, 200, 0x12, clientPort, serverPort, new byte[0]));
+            packets.add(tcp(false, 201, 0x18, clientPort, serverPort,
+                    new byte[]{(byte)0xFF}));
+        }
+        byte[] server = concat(frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        packets.add(tcp(true, 100, 0x02, 40000, 44333, new byte[0]));
+        packets.add(tcp(false, 200, 0x12, 40000, 44333, new byte[0]));
+        packets.add(tcp(true, 101, 0x18, 40000, 44333,
+                frame(143, proto(field(2, 0)))));
+        packets.add(tcp(false, 201, 0x18, 40000, 44333, server));
+        byte[] capture = pcap(packets.toArray(new byte[packets.size()][]));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+
+        Assert.assertEquals(report.toString(), "readable",
+                string(report, "analysis_status"));
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals(1, report.getAsJsonObject("capture")
+                .get("candidate_flow_count").getAsInt());
+    }
+
+    @Test public void unknownAckCannotBorrowWardrobeEvidenceFromAnotherTcpFlow()
+            throws Exception {
+        byte[] identity = "100000000000001$fixture@1"
+                .getBytes(StandardCharsets.US_ASCII);
+        byte[] wardrobe = proto(bytesField(2,
+                proto(field(1, 42), field(5, 1))), field(32, 0));
+        byte[] flowAServer = concat(
+                frame(1, new byte[0]), frame(9000, wardrobe));
+        byte[] flowAClient = frame(3,
+                concat(compact(identity.length), identity));
+        byte[] flowBServer = frame(1, new byte[0]);
+        byte[] flowBClient = frame(9001, proto(field(2, 0)));
+        byte[] capture = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 101, 0x10, 40000, 9227, new byte[0]),
+                tcp(false, 201, 0x18, 40000, 9227, flowAServer),
+                tcp(true, 101, 0x18, 40000, 9227, flowAClient),
+                tcp(true, 1000, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 2000, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 1001, 0x10, 40001, 9227, new byte[0]),
+                tcp(false, 2001, 0x18, 40001, 9227, flowBServer),
+                tcp(true, 1001, 0x18, 40001, 9227, flowBClient));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(
+                capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"),
+                asset("YKACompatibilityProfiles.json"));
+        JsonObject wardrobeCoverage = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("wardrobe_presence");
+
+        Assert.assertEquals(2, report.getAsJsonObject("capture")
+                .get("candidate_flow_count").getAsInt());
+        Assert.assertTrue(wardrobeCoverage.get("terminal_cursor_seen").getAsBoolean());
+        Assert.assertFalse(wardrobeCoverage.get("terminal_ack_seen").getAsBoolean());
+        Assert.assertFalse(wardrobeCoverage.get("standard_wardrobe_complete").getAsBoolean());
     }
 
     @Test public void malformedCaptureIsInstrumentationUnreadable() {
@@ -145,6 +714,18 @@ public class YkaCaptureAnalyzerTest {
                 string(report, "analysis_status"));
         Assert.assertFalse(report.get("export_allowed").getAsBoolean());
         Assert.assertTrue(report.has("failure"));
+    }
+
+    @Test public void cancellationIsPropagatedInsteadOfSerializedAsFailure() {
+        Thread.currentThread().interrupt();
+        try {
+            YkaCaptureAnalyzer.analyze(pcap());
+            Assert.fail("expected cancellation");
+        } catch(CancellationException expected) {
+            Assert.assertTrue(expected.getMessage().contains("cancelled"));
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test public void automaticProcessorWaitsUntilExportGatePasses() throws Exception {
@@ -211,8 +792,10 @@ public class YkaCaptureAnalyzerTest {
         byte[] good = frame(576, proto(
                 bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
         byte[] photo = frame(637, proto(bytesField(2, proto(field(1, 123)))));
+        byte[] lottery = frame(737, proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7)))));
         JsonObject report = analyzeGameCapture(
-                concat(frame(1, new byte[0]), bad, good, photo),
+                concat(frame(1, new byte[0]), bad, good, photo, lottery),
                 frame(143, proto(field(2, 0))));
         Assert.assertEquals("readable", string(report, "analysis_status"));
         Assert.assertTrue(report.get("export_allowed").getAsBoolean());
@@ -264,7 +847,9 @@ public class YkaCaptureAnalyzerTest {
         JsonObject selection = report.getAsJsonObject("capture")
                 .getAsJsonObject("analysis_selection");
         Assert.assertEquals(1, selection.get("stream_start_index").getAsInt());
-        Assert.assertTrue(selection.get("recovered_after_closed_decode_error").getAsBoolean());
+        Assert.assertFalse(selection.get("recovered_after_closed_decode_error").getAsBoolean());
+        Assert.assertEquals(1,
+                selection.get("ignored_non_identity_decode_error_count").getAsInt());
         Assert.assertFalse(report.getAsJsonObject("capture")
                 .getAsJsonArray("decode_errors").isEmpty());
     }
@@ -310,6 +895,110 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertFalse(report.get("export_allowed").getAsBoolean());
     }
 
+    @Test public void openNonIdentityDecodeFailureDoesNotPoisonValidLogin()
+            throws Exception {
+        byte[] identity = "100000000000001$fixture@1"
+                .getBytes(StandardCharsets.US_ASCII);
+        byte[] client = concat(frame(3, concat(compact(identity.length), identity)),
+                frame(143, proto(field(2, 0))));
+        byte[] server = concat(
+                frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))),
+                frame(637, proto(bytesField(2, proto(field(1, 123))))),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(3, 0),
+                        field(6, 25571), field(6, 1), field(6, 0))));
+        byte[] pcap = pcap(
+                tcp(true, 100, 0x02, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 9227, new byte[0]),
+                tcp(true, 101, 0x18, 9227, client),
+                tcp(false, 201, 0x18, 9227, server),
+                tcp(true, 300, 0x02, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 9227, new byte[0]),
+                tcp(false, 401, 0x18, 9227, new byte[]{(byte)0xFF}));
+        JsonObject report = YkaCaptureAnalyzer.analyze(pcap,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        Assert.assertEquals("readable", string(report, "analysis_status"));
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertEquals(1,
+                selection.get("ignored_non_identity_decode_error_count").getAsInt());
+        Assert.assertFalse(report.getAsJsonObject("capture").getAsJsonArray("flows")
+                .get(1).getAsJsonObject().get("selected_for_analysis").getAsBoolean());
+    }
+
+    @Test public void openBadFlowDoesNotPoisonLaterUnboundWardrobeFlow()
+            throws Exception {
+        byte[] server = concat(
+                frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] pcap = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 101, 0x18, 40000, 9227, new byte[0]),
+                tcp(false, 201, 0x18, 40000, 9227, new byte[]{(byte)0xFF}),
+                tcp(true, 300, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 40001, 9227, frame(143, proto(field(2, 0)))),
+                tcp(false, 401, 0x18, 40001, 9227, server));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(pcap,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals("readable", string(report, "analysis_status"));
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertEquals("wardrobe_flow_quality", string(selection, "selection_basis"));
+        Assert.assertEquals(1, selection.get("selected_flow_count").getAsInt());
+        Assert.assertFalse(report.getAsJsonObject("capture").getAsJsonArray("flows")
+                .get(0).getAsJsonObject().get("selected_for_analysis").getAsBoolean());
+    }
+
+    @Test public void unboundFlowsNeverCombineWardrobeWithOtherBusinessData()
+            throws Exception {
+        byte[] wardrobeServer = concat(frame(1, new byte[0]),
+                frame(576, proto(bytesField(2,
+                        proto(field(1, 42), field(5, 1))), field(32, 0))));
+        byte[] otherServer = concat(frame(1, new byte[0]),
+                frame(737, proto(field(2, 1), field(3, 0),
+                        bytesField(7, proto(field(1, 81), field(5, 7))))),
+                frame(740, proto(field(2, 1), field(6, 25571),
+                        field(6, 0), field(6, 0))));
+        byte[] pcap = pcap(
+                tcp(true, 100, 0x02, 40000, 9227, new byte[0]),
+                tcp(false, 200, 0x12, 40000, 9227, new byte[0]),
+                tcp(true, 101, 0x18, 40000, 9227, frame(143, proto(field(2, 0)))),
+                tcp(false, 201, 0x18, 40000, 9227, wardrobeServer),
+                tcp(true, 300, 0x02, 40001, 9227, new byte[0]),
+                tcp(false, 400, 0x12, 40001, 9227, new byte[0]),
+                tcp(true, 301, 0x18, 40001, 9227, new byte[0]),
+                tcp(false, 401, 0x18, 40001, 9227, otherServer));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(pcap,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals("partial", string(report, "analysis_status"));
+        Assert.assertFalse(report.get("export_allowed").getAsBoolean());
+        JsonObject selection = report.getAsJsonObject("capture")
+                .getAsJsonObject("analysis_selection");
+        Assert.assertEquals(1, selection.get("selected_flow_count").getAsInt());
+        Assert.assertFalse(report.getAsJsonObject("capture").getAsJsonArray("flows")
+                .get(1).getAsJsonObject().get("selected_for_analysis").getAsBoolean());
+        String blockers = report.getAsJsonObject("verdict").getAsJsonArray("blockers")
+                .toString();
+        Assert.assertTrue(blockers.contains("draw_count_unobserved"));
+        Assert.assertTrue(blockers.contains("shot_src_snapshot_incomplete"));
+    }
+
     @Test public void incompleteBusinessEvidenceIsPartial() throws Exception {
         byte[] wardrobe = frame(576, proto(
                 bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
@@ -341,6 +1030,9 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertTrue(report.getAsJsonObject("verdict")
                 .getAsJsonArray("blockers").toString()
                 .contains("shot_src_snapshot_incomplete"));
+        Assert.assertEquals("REPORT_ONLY", string(report.getAsJsonObject("verdict"),
+                "data_quality"));
+        Assert.assertFalse(report.get("export_allowed").getAsBoolean());
     }
 
     @Test public void completeBusinessEvidenceWithoutCatalogCannotExport() {
@@ -355,6 +1047,8 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertFalse(report.getAsJsonObject("verdict")
                 .getAsJsonObject("requirements")
                 .get("catalog_metadata_compatible").getAsBoolean());
+        Assert.assertEquals("REPORT_ONLY", string(report.getAsJsonObject("verdict"),
+                "data_quality"));
     }
 
     @Test public void completeCaptureIsReadableAndCatalogAudited() throws Exception {
@@ -370,6 +1064,10 @@ public class YkaCaptureAnalyzerTest {
         JsonObject report = analyzeGameCapture(server, client);
         Assert.assertEquals("readable", string(report, "analysis_status"));
         Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("COMPLETE", string(report.getAsJsonObject("verdict"),
+                "data_quality"));
+        Assert.assertEquals("FULL", string(report.getAsJsonObject("verdict"),
+                "export_policy"));
         JsonObject identity = report.getAsJsonObject("account_identity");
         Assert.assertEquals("observed_present", string(identity, "status"));
         Assert.assertEquals("100000000000001", string(identity, "account_id"));
@@ -378,7 +1076,8 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertEquals("framed_client_authentication",
                 string(identity, "evidence_strength"));
         Assert.assertTrue(identity.get("observation_count").getAsInt() > 0);
-        Assert.assertEquals(3, identity.get("authentication_frame_type").getAsInt());
+        Assert.assertEquals(3, identity.getAsJsonArray("authentication_frame_types")
+                .get(0).getAsInt());
         Assert.assertTrue(report.getAsJsonObject("verdict")
                 .getAsJsonObject("requirements")
                 .get("account_identity_consistent").getAsBoolean());
@@ -395,7 +1094,7 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertEquals("01577A460786FB65978EAA9A11B9511726CF659BEFE3F937D2CD8FF17D536F18",
                 string(catalog, "sha256"));
         Assert.assertEquals(9530, catalog.get("fashion_catalog_count").getAsInt());
-        Assert.assertEquals("96B541485183E2E8DB6F80D799F3749336481AD2FEB765B115D1190C5E342D12",
+        Assert.assertEquals("ADF051C3EBD36A2510FB1C88E1CCDD6AB08A603F79700B561A607A87530BF2ED",
                 string(catalog, "pool_catalog_sha256"));
 
         JsonObject draw = report.getAsJsonObject("data_coverage")
@@ -423,7 +1122,7 @@ public class YkaCaptureAnalyzerTest {
 
         YkaCompactCodec.Catalog compactCatalog = YkaCompactCodec.loadCatalog(
                 asset("YKACompactCatalog.json"), asset("YKACompactRegistry.json"));
-        byte[] wire = YkaCompactCodec.encode(canonical, compactCatalog, null);
+        byte[] wire = YkaCompactCodec.encode(canonical, compactCatalog, null, 5);
         Assert.assertEquals(canonical, YkaCompactCodec.decode(wire, compactCatalog));
         Assert.assertArrayEquals(wire,
                 YkaExportCodec.decodeBase64(YkaExportCodec.encodeBase64(wire)));
@@ -450,6 +1149,108 @@ public class YkaCaptureAnalyzerTest {
                 YkaAutoCaptureProcessor.accountBindingSha256(
                         automatic.accountFingerprintSha256,
                         automatic.canonicalSha256, automatic.j1Sha256));
+        Assert.assertEquals("profile", automatic.parserMode);
+        Assert.assertEquals(YkaAutoCaptureProcessor.SOURCE_BUILT_IN,
+                automatic.assetProvenance);
+    }
+
+    @Test public void missingPhotoIsSafeDegradedAndAutomaticExportSucceeds()
+            throws Exception {
+        byte[] wardrobe = frame(576, proto(
+                bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] pool = proto(field(1, 81), field(5, 7));
+        byte[] lottery = frame(737, proto(field(2, 1), field(3, 0),
+                bytesField(7, pool)));
+        byte[] shot = frame(740, proto(field(2, 1), field(6, 25571),
+                field(6, 0), field(6, 0)));
+        byte[] client = frame(143, proto(field(2, 0)));
+        byte[] capture = gameCapture(concat(frame(1, new byte[0]), wardrobe,
+                lottery, shot), client);
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        JsonObject verdict = report.getAsJsonObject("verdict");
+        Assert.assertEquals("readable", string(report, "analysis_status"));
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("DEGRADED_SAFE", string(verdict, "data_quality"));
+        Assert.assertEquals("SAFE_DEGRADED", string(verdict, "export_policy"));
+        Assert.assertTrue(verdict.getAsJsonArray("limitations").toString()
+                .contains("photo_snapshot_incomplete"));
+        YkaWechatImport.validateImportCode(YkaWechatImport.generateImportCodeFromReport(
+                report, asset("YKAPoolCatalog.json")).code);
+        Assert.assertNotNull(YkaAutoCaptureProcessor.process(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
+    }
+
+    @Test public void selectedShotSnapshotKeepsAnalyzerAndImporterConsistent()
+            throws Exception {
+        byte[] wardrobe = frame(576, proto(
+                bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] lottery = frame(737, proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7)))));
+        byte[] validShot = frame(740, proto(field(2, 1), field(6, 25571),
+                field(6, 1), field(6, 0)));
+        byte[] errorShot = frame(740, proto(field(2, 1), field(3, 12)));
+        byte[] client = frame(143, proto(field(2, 0)));
+        byte[] validThenError = gameCapture(concat(frame(1, new byte[0]),
+                wardrobe, lottery, validShot, errorShot), client);
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(validThenError,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        JsonObject shot = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("shot_src_unlocks");
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals(2, shot.get("observed_frames").getAsInt());
+        Assert.assertEquals(1, shot.get("complete_frames").getAsInt());
+        Assert.assertEquals(1, shot.get("ignored_frames").getAsInt());
+        Assert.assertNotNull(YkaAutoCaptureProcessor.process(validThenError,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
+
+        byte[] earlierShot = frame(740, proto(field(2, 1), field(6, 25571),
+                field(6, 0), field(6, 0)));
+        byte[] twoComplete = gameCapture(concat(frame(1, new byte[0]), wardrobe,
+                lottery, earlierShot, validShot), client);
+        JsonObject twoCompleteReport = YkaCaptureAnalyzer.analyze(twoComplete,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        JsonObject twoCompleteEvidence = twoCompleteReport
+                .getAsJsonObject("data_coverage")
+                .getAsJsonObject("shot_src_unlocks");
+        Assert.assertEquals(2, twoCompleteEvidence.get("complete_frames").getAsInt());
+        Assert.assertEquals(1, twoCompleteEvidence.getAsJsonArray("records").size());
+        Assert.assertNotNull(YkaAutoCaptureProcessor.process(twoComplete,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
+    }
+
+    @Test public void unobservedDrawCountIsReportOnlyAndCannotReachImporter()
+            throws Exception {
+        byte[] wardrobe = frame(576, proto(
+                bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] photo = frame(637, proto(bytesField(2, proto(field(1, 123)))));
+        byte[] shot = frame(740, proto(field(2, 1), field(6, 25571),
+                field(6, 0), field(6, 0)));
+        byte[] capture = gameCapture(concat(frame(1, new byte[0]), wardrobe,
+                photo, shot), frame(143, proto(field(2, 0))));
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        JsonObject verdict = report.getAsJsonObject("verdict");
+        Assert.assertEquals("partial", string(report, "analysis_status"));
+        Assert.assertFalse(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("REPORT_ONLY", string(verdict, "data_quality"));
+        Assert.assertTrue(verdict.getAsJsonArray("limitations").toString()
+                .contains("draw_count_unobserved"));
+        Assert.assertTrue(verdict.getAsJsonArray("blockers").toString()
+                .contains("draw_count_unobserved"));
+        Assert.assertFalse(verdict.getAsJsonObject("requirements")
+                .get("draw_snapshot_observed").getAsBoolean());
+        Assert.assertNull(YkaAutoCaptureProcessor.process(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
+        try {
+            YkaWechatImport.generateImportCodeFromReport(report,
+                    asset("YKAPoolCatalog.json"));
+            Assert.fail("unobserved draw count must not reach the importer");
+        } catch(IllegalArgumentException expected) {
+            Assert.assertTrue(expected.getMessage().contains("导出门槛"));
+        }
     }
 
     @Test public void realCapture4_3FinalGameLoginAutoIsReadableAndDeterministic()
@@ -504,14 +1305,30 @@ public class YkaCaptureAnalyzerTest {
                 pcapng, asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
         Assert.assertNotNull(automatic);
         Assert.assertEquals("profile", string(automatic.report, "opcode_resolution"));
-        Assert.assertEquals(9541,
+        JsonArray runtimeRows = com.google.gson.JsonParser.parseString(
+                automatic.canonicalJson).getAsJsonArray();
+        JsonArray lx29 = null;
+        JsonArray pp29 = null;
+        for(JsonElement rowElement : runtimeRows) {
+            JsonArray row = rowElement.getAsJsonArray();
+            String key = row.get(0).getAsString();
+            if("lx29".equals(key))
+                lx29 = row;
+            else if("pp29".equals(key))
+                pp29 = row;
+        }
+        Assert.assertEquals(com.google.gson.JsonParser.parseString(
+                "[\"lx29\",40,0,\"\",[73,92,73,173,73,255]]"), lx29);
+        Assert.assertEquals(com.google.gson.JsonParser.parseString(
+                "[\"pp29\",40,1,\"\",[8,9,73,9,8,90]]"), pp29);
+        Assert.assertEquals(9585,
                 automatic.canonicalJson.getBytes(StandardCharsets.UTF_8).length);
         Assert.assertEquals(
-                "F3EB41A084FDBE4B294E46896FF58ABBE90081A6316FC7BF079655CAC0A93A90",
+                "375D7F1380EED595319B77660DEE8704A1BBA2041C2FE9733C3583D08530BCC4",
                 automatic.canonicalSha256);
     }
 
-    @Test public void completeCaptureWithoutAccountIdentityCannotExport() throws Exception {
+    @Test public void missingIdentityDoesNotReplaceOtherContentBlockers() throws Exception {
         byte[] wardrobe = frame(576, proto(
                 bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
         byte[] photo = frame(637, proto(bytesField(2, proto(field(1, 123)))));
@@ -523,9 +1340,66 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertFalse(report.get("export_allowed").getAsBoolean());
         Assert.assertEquals("observed_absent", string(
                 report.getAsJsonObject("account_identity"), "status"));
-        Assert.assertFalse(report.getAsJsonObject("verdict")
+        Assert.assertTrue(report.getAsJsonObject("verdict")
                 .getAsJsonObject("requirements")
                 .get("account_identity_consistent").getAsBoolean());
+        Assert.assertFalse(report.getAsJsonObject("verdict")
+                .getAsJsonObject("requirements")
+                .get("account_identity_required").getAsBoolean());
+        Assert.assertEquals("REPORT_ONLY", string(report.getAsJsonObject("verdict"),
+                "data_quality"));
+        Assert.assertFalse(report.getAsJsonObject("verdict").getAsJsonArray("blockers")
+                .toString().contains("account_identity_missing"));
+        Assert.assertTrue(report.getAsJsonObject("verdict").getAsJsonArray("limitations")
+                .toString().contains("account_identity_unobserved"));
+    }
+
+    @Test public void completeCaptureWithoutAccountIdentityExportsAsUnbound()
+            throws Exception {
+        byte[] wardrobe = frame(576, proto(
+                bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] lottery = frame(737, proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7)))));
+        byte[] shot = frame(740, proto(field(2, 1), field(6, 25571),
+                field(6, 0), field(6, 0)));
+        byte[] capture = gameCaptureRaw(concat(frame(1, new byte[0]), wardrobe,
+                lottery, shot), frame(143, proto(field(2, 0))));
+
+        JsonObject report = YkaCaptureAnalyzer.analyze(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+
+        Assert.assertEquals("readable", string(report, "analysis_status"));
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals("observed_absent", string(
+                report.getAsJsonObject("account_identity"), "status"));
+        Assert.assertEquals("DEGRADED_SAFE", string(report.getAsJsonObject("verdict"),
+                "data_quality"));
+        YkaAutoCaptureProcessor.Result automatic = YkaAutoCaptureProcessor.process(
+                capture, asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        Assert.assertNotNull(automatic);
+        Assert.assertEquals("", automatic.accountId);
+        Assert.assertEquals("", automatic.accountFingerprintSha256);
+        Assert.assertEquals(YkaAutoCaptureProcessor.BINDING_WARDROBE_ONLY,
+                automatic.accountBindingMode);
+        Assert.assertEquals(automatic.accountBindingSha256,
+                YkaAutoCaptureProcessor.wardrobeBindingSha256(
+                        automatic.canonicalSha256, automatic.j1Sha256));
+    }
+
+    @Test public void conflictingAccountIdentitiesUseDedicatedBlocker() throws Exception {
+        byte[] first = "100000000000001$fixture@1".getBytes(StandardCharsets.US_ASCII);
+        byte[] second = "100000000000002$fixture@1".getBytes(StandardCharsets.US_ASCII);
+        byte[] client = concat(frame(3, concat(compact(first.length), first)),
+                frame(3, concat(compact(second.length), second)));
+        JsonObject report = YkaCaptureAnalyzer.analyze(
+                gameCaptureRaw(frame(1, new byte[0]), client),
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        Assert.assertEquals("conflict", string(report.getAsJsonObject("account_identity"),
+                "status"));
+        String blockers = report.getAsJsonObject("verdict").getAsJsonArray("blockers")
+                .toString();
+        Assert.assertTrue(blockers.contains("account_identity_conflicted"));
+        Assert.assertFalse(blockers.contains("account_identity_missing\""));
     }
 
     @Test public void unframedAccountTextCannotBindExport() throws Exception {
@@ -558,12 +1432,14 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertFalse(report.getAsJsonObject("verdict")
                 .getAsJsonObject("requirements")
                 .get("draw_evidence_non_conflicting").getAsBoolean());
+        Assert.assertEquals("REPORT_ONLY", string(report.getAsJsonObject("verdict"),
+                "data_quality"));
     }
 
     @Test public void invalidBundledCatalogIsInstrumentationUnreadable() throws Exception {
         String compact = asset("YKACompactCatalog.json");
         String invalid = compact.replace(
-                "1bb7c176273646800933c686e8a3c57ca021b981a03cad3030f0c547203a0ec3",
+                "377c55d2b12941003b2d59e1b0fa600342f1d5ba946ea69153644eb943f40c17",
                 "0000000000000000000000000000000000000000000000000000000000000000");
         byte[] server = concat(frame(1, new byte[0]),
                 frame(576, proto(bytesField(2, proto(field(1, 42), field(5, 1))),
@@ -578,7 +1454,7 @@ public class YkaCaptureAnalyzerTest {
 
     @Test public void profileCannotBindDifferentCatalogBundle() throws Exception {
         String profile = asset("YKACompatibilityProfiles.json")
-                .replace("00000102", "00000101");
+                .replace("00000103", "00000101");
         JsonObject report = YkaCaptureAnalyzer.analyze(
                 gameCapture(frame(1, new byte[0]), new byte[0]),
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"), profile);
@@ -624,10 +1500,20 @@ public class YkaCaptureAnalyzerTest {
         Path cwd = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         Path local = cwd.resolve("evidence").resolve("mumu")
                 .resolve("instance9-yslzm-20260721").resolve(name);
-        Path selected = Files.isRegularFile(local) ? local
-                : cwd.getParent() == null ? local
-                : cwd.getParent().resolve("evidence").resolve("mumu")
-                        .resolve("instance9-yslzm-20260721").resolve(name);
+        Path selected = local;
+        if(!Files.isRegularFile(selected) && cwd.getParent() != null)
+            selected = cwd.getParent().resolve("evidence").resolve("mumu")
+                    .resolve("instance9-yslzm-20260721").resolve(name);
+        if(!Files.isRegularFile(selected) && cwd.getParent() != null)
+            selected = cwd.getParent().resolve("YKAPhone-ver1.0-Preview")
+                    .resolve("evidence").resolve("mumu")
+                    .resolve("instance9-yslzm-20260721").resolve(name);
+        if(!Files.isRegularFile(selected) && cwd.getParent() != null
+                && cwd.getParent().getParent() != null)
+            selected = cwd.getParent().getParent()
+                    .resolve("YKAPhone-ver1.0-Preview")
+                    .resolve("evidence").resolve("mumu")
+                    .resolve("instance9-yslzm-20260721").resolve(name);
         Assume.assumeTrue("private integration evidence is not in the source repository",
                 Files.isRegularFile(selected));
         return selected;
@@ -639,11 +1525,30 @@ public class YkaCaptureAnalyzerTest {
                 .resolve("instance9-yslzm-20260722-beta3-final")
                 .resolve("archive").resolve("superseded-runtime-runs")
                 .resolve("runtime-final").resolve("YKAPhone-live-final.pcapng");
-        Path selected = Files.isRegularFile(local) ? local
-                : cwd.getParent() == null ? local : cwd.getParent().resolve("evidence")
-                .resolve("mumu").resolve("instance9-yslzm-20260722-beta3-final")
-                .resolve("archive").resolve("superseded-runtime-runs")
-                .resolve("runtime-final").resolve("YKAPhone-live-final.pcapng");
+        Path selected = local;
+        if(!Files.isRegularFile(selected) && cwd.getParent() != null)
+            selected = cwd.getParent().resolve("evidence")
+                    .resolve("mumu")
+                    .resolve("instance9-yslzm-20260722-beta3-final")
+                    .resolve("archive").resolve("superseded-runtime-runs")
+                    .resolve("runtime-final").resolve(
+                            "YKAPhone-live-final.pcapng");
+        if(!Files.isRegularFile(selected) && cwd.getParent() != null)
+            selected = cwd.getParent().resolve("YKAPhone-ver1.0-Preview")
+                    .resolve("evidence").resolve("mumu")
+                    .resolve("instance9-yslzm-20260722-beta3-final")
+                    .resolve("archive").resolve("superseded-runtime-runs")
+                    .resolve("runtime-final").resolve(
+                            "YKAPhone-live-final.pcapng");
+        if(!Files.isRegularFile(selected) && cwd.getParent() != null
+                && cwd.getParent().getParent() != null)
+            selected = cwd.getParent().getParent()
+                    .resolve("YKAPhone-ver1.0-Preview")
+                    .resolve("evidence").resolve("mumu")
+                    .resolve("instance9-yslzm-20260722-beta3-final")
+                    .resolve("archive").resolve("superseded-runtime-runs")
+                    .resolve("runtime-final").resolve(
+                            "YKAPhone-live-final.pcapng");
         Assume.assumeTrue("private integration evidence is not in the source repository",
                 Files.isRegularFile(selected));
         return selected;
@@ -658,7 +1563,7 @@ public class YkaCaptureAnalyzerTest {
         writeInt(output, 0x0A0D0D0A);
         writeInt(output, 28);
         writeInt(output, 0x1A2B3C4D);
-        writeInt(output, 0x00010000);
+        writeInt(output, 1);
         writeInt(output, -1);
         writeInt(output, -1);
         writeInt(output, 28);
@@ -686,6 +1591,11 @@ public class YkaCaptureAnalyzerTest {
 
     private static byte[] tcp(boolean fromClient, int sequence, int flags,
                               int serverPort, byte[] body) {
+        return tcp(fromClient, sequence, flags, 40000, serverPort, body);
+    }
+
+    private static byte[] tcp(boolean fromClient, int sequence, int flags,
+                              int clientPort, int serverPort, byte[] body) {
         byte[] packet = new byte[20 + 20 + body.length];
         packet[0] = 0x45;
         packet[2] = (byte)(packet.length >>> 8);
@@ -697,8 +1607,8 @@ public class YkaCaptureAnalyzerTest {
         System.arraycopy(source, 0, packet, 12, 4);
         System.arraycopy(destination, 0, packet, 16, 4);
         int tcp = 20;
-        int sourcePort = fromClient ? 40000 : serverPort;
-        int destinationPort = fromClient ? serverPort : 40000;
+        int sourcePort = fromClient ? clientPort : serverPort;
+        int destinationPort = fromClient ? serverPort : clientPort;
         packet[tcp] = (byte)(sourcePort >>> 8);
         packet[tcp + 1] = (byte)sourcePort;
         packet[tcp + 2] = (byte)(destinationPort >>> 8);

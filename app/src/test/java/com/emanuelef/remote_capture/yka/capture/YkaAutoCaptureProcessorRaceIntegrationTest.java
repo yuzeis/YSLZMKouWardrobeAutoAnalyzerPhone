@@ -33,10 +33,16 @@ public class YkaAutoCaptureProcessorRaceIntegrationTest {
 
         Assert.assertNotNull(result);
         Assert.assertEquals(
-                "F3EB41A084FDBE4B294E46896FF58ABBE90081A6316FC7BF079655CAC0A93A90",
+                "375D7F1380EED595319B77660DEE8704A1BBA2041C2FE9733C3583D08530BCC4",
                 result.canonicalSha256);
+        Assert.assertTrue(YkaAutoCaptureProcessor.SOURCE_CONFIGURATION.equals(
+                result.analysisSource)
+                || YkaAutoCaptureProcessor.SOURCE_BUILT_IN.equals(
+                result.analysisSource));
         Assert.assertEquals(YkaAutoCaptureProcessor.SOURCE_CONFIGURATION,
-                result.analysisSource);
+                result.assetProvenance);
+        Assert.assertEquals(result.analysisSource,
+                result.report.get("analysis_source").getAsString());
         Assert.assertTrue("analysis took " + elapsedMillis + " ms",
                 elapsedMillis < 5000);
     }
@@ -47,15 +53,30 @@ public class YkaAutoCaptureProcessorRaceIntegrationTest {
     }
 
     private static Path finalRuntimeEvidence() {
+        String override = System.getProperty("yka.integration.capture");
+        if(override != null && !override.isBlank())
+            return Path.of(override).toAbsolutePath().normalize();
         Path cwd = Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         Path local = cwd.resolve("evidence").resolve("mumu")
                 .resolve("instance9-yslzm-20260722-beta3-final")
                 .resolve("archive").resolve("superseded-runtime-runs")
                 .resolve("runtime-final").resolve("YKAPhone-live-final.pcapng");
-        if(Files.exists(local))
+        if(Files.isRegularFile(local))
             return local;
-        return cwd.getParent() == null ? local : cwd.getParent().resolve("evidence")
+        if(cwd.getParent() == null)
+            return local;
+        Path parent = cwd.getParent().resolve("evidence")
                 .resolve("mumu").resolve("instance9-yslzm-20260722-beta3-final")
+                .resolve("archive").resolve("superseded-runtime-runs")
+                .resolve("runtime-final").resolve("YKAPhone-live-final.pcapng");
+        if(Files.isRegularFile(parent))
+            return parent;
+        Path projectRoot = cwd.getParent().getParent();
+        if(projectRoot == null)
+            return parent;
+        return projectRoot.resolve("YKAPhone-ver1.0-Preview")
+                .resolve("evidence").resolve("mumu")
+                .resolve("instance9-yslzm-20260722-beta3-final")
                 .resolve("archive").resolve("superseded-runtime-runs")
                 .resolve("runtime-final").resolve("YKAPhone-live-final.pcapng");
     }

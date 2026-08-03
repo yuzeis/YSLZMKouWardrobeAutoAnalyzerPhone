@@ -48,6 +48,7 @@ void pd_free_test(pcapdroid_t *pd);
 // PCAP dump
 void pd_dump_to_file(pcapdroid_t *pd);
 void pd_done_dump();
+long pd_dump_file_size();
 void assert_pcap_header(pcap_hdr_t *hdr);
 u_char* next_pcap_record(pcap_rec_t *rec);
 

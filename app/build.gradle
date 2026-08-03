@@ -10,8 +10,8 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10100
-        versionName "Ver1.1 - Gottesgnade"
+        versionCode 10305
+        versionName "Ver1.3-rc4-Geschlossenheit"
 
         // only include full translations
         // NOTE: keep in sync with locales_config.xml
@@ -22,12 +22,7 @@ android {
     flavorDimensions = ["type"]
 
     productFlavors {
-        /* Note: alphabetical order determines the default flavor, which is standard */
         standard {
-            dimension "type"
-        }
-
-        withoutUshark {
             dimension "type"
         }
     }

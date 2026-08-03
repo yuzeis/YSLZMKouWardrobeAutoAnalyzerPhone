@@ -27,6 +27,8 @@ import android.net.VpnService;
 
 import com.emanuelef.remote_capture.interfaces.CaptureStartListener;
 import com.emanuelef.remote_capture.model.CaptureSettings;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticState;
 
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResult;
@@ -55,11 +57,22 @@ public class CaptureHelper {
     }
 
     private void captureServiceResult(final ActivityResult result) {
-        if(result.getResultCode() == Activity.RESULT_OK)
+        if(result.getResultCode() == Activity.RESULT_OK) {
+            if(mSettings != null && mSettings.yka_capture) {
+                YkaDiagnosticManager.setVpnPermission(mContext, true, false);
+                YkaDiagnosticManager.transition(mContext,
+                        YkaDiagnosticState.VPN_PERMISSION, "granted");
+            }
             startCaptureOk();
-        else if(mListener != null) {
+        } else {
+            if(mSettings != null && mSettings.yka_capture) {
+                YkaDiagnosticManager.setVpnPermission(mContext, false, false);
+                YkaDiagnosticManager.fail(mContext, "VPN_PERMISSION_DENIED",
+                        "Android VPN authorization was denied", null);
+            }
             Utils.showToastLong(mContext, R.string.vpn_setup_failed);
-            mListener.onCaptureStartResult(false);
+            if(mListener != null)
+                mListener.onCaptureStartResult(false);
         }
     }
 
@@ -67,9 +80,18 @@ public class CaptureHelper {
         final Intent intent = new Intent(mContext, CaptureService.class);
         intent.putExtra("settings", mSettings);
 
-        ContextCompat.startForegroundService(mContext, intent);
-        if(mListener != null)
-            mListener.onCaptureStartResult(true);
+        try {
+            ContextCompat.startForegroundService(mContext, intent);
+            if(mListener != null)
+                mListener.onCaptureStartResult(true);
+        } catch(RuntimeException error) {
+            if(mSettings != null && mSettings.yka_capture)
+                YkaDiagnosticManager.fail(mContext, "FGS_START_REJECTED",
+                        "Android rejected the capture foreground service start", error);
+            Utils.showToastLong(mContext, R.string.vpn_setup_failed);
+            if(mListener != null)
+                mListener.onCaptureStartResult(false);
+        }
     }
 
     public void startCapture(CaptureSettings settings) {
@@ -88,22 +110,48 @@ public class CaptureHelper {
             vpnPrepareIntent = VpnService.prepare(mContext);
         } catch (RuntimeException e) {
             e.printStackTrace();
+            if(settings.yka_capture) {
+                YkaDiagnosticManager.setVpnPermission(mContext, false, true);
+                YkaDiagnosticManager.fail(mContext, "VPN_PREPARE_FAILED",
+                        "VpnService.prepare failed", e);
+            }
+            if(mListener != null)
+                mListener.onCaptureStartResult(false);
+            return;
         }
 
         if(vpnPrepareIntent != null) {
+            if(settings.yka_capture) {
+                YkaDiagnosticManager.setVpnPermission(mContext, false, false);
+                YkaDiagnosticManager.transition(mContext,
+                        YkaDiagnosticState.VPN_PERMISSION, "authorization_required");
+            }
             if (mLauncher != null) {
                 try {
                     mLauncher.launch(vpnPrepareIntent);
                 } catch (ActivityNotFoundException e) {
+                    if(settings.yka_capture)
+                        YkaDiagnosticManager.fail(mContext, "VPN_PERMISSION_UI_MISSING",
+                                "No activity can display Android VPN authorization", e);
                     Utils.showToastLong(mContext, R.string.no_intent_handler_found);
                     if(mListener != null)
                         mListener.onCaptureStartResult(false);
                 }
-            } else if (mListener != null) {
-                mListener.onCaptureStartResult(false);
+            } else {
+                if(settings.yka_capture)
+                    YkaDiagnosticManager.fail(mContext, "VPN_PERMISSION_UI_UNAVAILABLE",
+                            "VPN authorization requires an Activity context", null);
+                if (mListener != null)
+                    mListener.onCaptureStartResult(false);
             }
-        } else
+        } else {
+            if(settings.yka_capture) {
+                YkaDiagnosticManager.setVpnPermission(mContext, true, false);
+                YkaDiagnosticManager.transition(mContext,
+                        YkaDiagnosticState.VPN_PERMISSION, "already_granted");
+            }
             startCaptureOk();
+        }
     }
 
     public void setListener(CaptureStartListener listener) {

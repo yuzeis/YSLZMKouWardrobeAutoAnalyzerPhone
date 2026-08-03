@@ -31,6 +31,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 
 /**
  * Pure-JVM YKA transport decoder.
@@ -41,13 +44,28 @@ import java.util.Set;
  * {@link FrameParseResult#getConsumed()} when a partial frame is reported.</p>
  */
 public final class YkaProtocol {
+    private static final int CANCELLATION_CHECK_MASK = 0xFF;
+    private static final int INTERRUPTIBLE_COPY_CHUNK_BYTES = 64 * 1024;
     public static final int GAME_SERVICE_PORT = 9227;
     public static final int MAX_TCP_SPAN = 64 * 1024 * 1024;
     public static final int MAX_MPPC_OUTPUT = 64 * 1024 * 1024;
+    /**
+     * Boundary probing is intentionally fail-closed.  Every candidate starts a fresh MPPC
+     * history, so candidates cannot share a decoder state; bound the total suffix work instead
+     * of allowing a capture with thousands of plaintext frames to trigger an O(n^2) scan.
+     */
+    static final int MAX_MPPC_BOUNDARY_CANDIDATES = 256;
+    static final int MPPC_BOUNDARY_WORK_MULTIPLIER = 4;
+    static final long MAX_MPPC_BOUNDARY_INPUT =
+            (long)MPPC_BOUNDARY_WORK_MULTIPLIER * MAX_MPPC_OUTPUT;
     public static final int MAX_FRAME_SIZE = 64 * 1024 * 1024;
     public static final int MPPC_HISTORY_SIZE = 8192;
 
     private static final BigInteger BIG_INTEGER_SEVEN = BigInteger.valueOf(7);
+    private static final BigInteger BIG_INTEGER_TWO_TO_64 = BigInteger.ONE.shiftLeft(64);
+    /** Explicitly reviewed non-business tail commands; unknown commands stay fail-closed. */
+    private static final Set<Long> RECOVERABLE_PARTIAL_TAIL_COMMAND_IDS =
+            Collections.unmodifiableSet(Collections.singleton(786L));
 
     private YkaProtocol() {
     }
@@ -59,7 +77,22 @@ public final class YkaProtocol {
     /** Decode one MPPC byte stream with an absolute 64 MiB safety ceiling. */
     public static MppcResult decompressMppc(byte[] data, int outputLimit) {
         Objects.requireNonNull(data, "data");
-        if(data.length > MAX_TCP_SPAN) {
+        return decompressMppc(data, 0, data.length, outputLimit);
+    }
+
+    private static MppcResult decompressMppc(byte[] data, int inputOffset,
+                                             int inputLength, int outputLimit) {
+        return decompressMppc(data, inputOffset, inputLength, outputLimit, Long.MAX_VALUE);
+    }
+
+    private static MppcResult decompressMppc(byte[] data, int inputOffset,
+                                             int inputLength, int outputLimit,
+                                             long inputBitBudget) {
+        Objects.requireNonNull(data, "data");
+        if(inputOffset < 0 || inputLength < 0
+                || inputOffset > data.length - inputLength)
+            throw new ProtocolDecodeException("MPPC input view is outside input");
+        if(inputLength > MAX_TCP_SPAN) {
             throw new ProtocolDecodeException("MPPC input exceeds the 64 MiB limit");
         }
         if (outputLimit < 0 || outputLimit > MAX_MPPC_OUTPUT) {
@@ -67,7 +100,7 @@ public final class YkaProtocol {
                     "MPPC output limit must be between 0 and " + MAX_MPPC_OUTPUT + " bytes");
         }
 
-        BitReader reader = new BitReader(data);
+        BitReader reader = new BitReader(data, inputOffset, inputLength, inputBitBudget);
         // One extra byte preserves the desktop oracle's result on a literal that crosses 8 KiB:
         // the offending byte is returned together with the explicit history error.
         byte[] history = new byte[MPPC_HISTORY_SIZE + 1];
@@ -79,6 +112,7 @@ public final class YkaProtocol {
 
         try {
             while (reader.getRemaining() != 0) {
+                checkInterrupted();
                 if (reader.peek(1) == 0) {
                     byte literal = (byte) reader.take(8);
                     history[historyLength++] = literal;
@@ -162,6 +196,8 @@ public final class YkaProtocol {
                                     + ", length=" + length + ", history=" + historyLength + ")");
                 }
                 for (int index = 0; index < length; index++) {
+                    if((index & 0x3FFF) == 0)
+                        checkInterrupted();
                     history[historyLength] = history[historyLength - offset];
                     historyLength++;
                 }
@@ -238,6 +274,7 @@ public final class YkaProtocol {
         List<CompactFrame> frames = new ArrayList<>();
         int position = 0;
         while (position < data.length) {
+            checkInterrupted();
             int frameOffset = position;
             long typeId;
             long declaredLength;
@@ -262,14 +299,15 @@ public final class YkaProtocol {
                         frames,
                         new PartialCompactFrame(
                                 frameOffset, typeId, declaredLength,
-                                Arrays.copyOfRange(data, position, data.length), transport),
+                                Arrays.copyOfRange(data, position, data.length), transport,
+                                false),
                         position,
                         null);
             }
             int payloadEnd = (int) payloadEndLong;
             frames.add(new CompactFrame(
                     frameOffset, typeId, declaredLength,
-                    Arrays.copyOfRange(data, position, payloadEnd), transport));
+                    Arrays.copyOfRange(data, position, payloadEnd), transport, false));
             position = payloadEnd;
         }
         return new FrameParseResult(frames, null, position, null);
@@ -293,7 +331,7 @@ public final class YkaProtocol {
                 | ((frame.payload[length.nextOffset + 1] & 0xFF) << 8);
         return new GameMessage(commandId,
                 Arrays.copyOfRange(frame.payload, length.nextOffset + 2, frame.payload.length),
-                frame.offset, "gamedata_candidate", frame.transport);
+                frame.offset, "gamedata_candidate", frame.transport, false);
     }
 
     /** Return only verified wrapped messages or explicitly permitted direct command frames. */
@@ -308,7 +346,7 @@ public final class YkaProtocol {
                 messages.add(wrapped);
             } else if(directCommandIds.contains(frame.typeId)) {
                 messages.add(new GameMessage((int)frame.typeId, frame.payload, frame.offset,
-                        "direct", frame.transport));
+                        "direct", frame.transport, false));
             }
         }
         return Collections.unmodifiableList(messages);
@@ -321,7 +359,7 @@ public final class YkaProtocol {
         for(GameMessage message : gameMessages(frames, directCommandIds)) {
             normalized.add(new CompactFrame(message.frameOffset, message.commandId,
                     message.payload.length, message.payload,
-                    message.source + ":" + message.transport));
+                    message.source + ":" + message.transport, false));
         }
         return Collections.unmodifiableList(normalized);
     }
@@ -350,8 +388,7 @@ public final class YkaProtocol {
         byte[] payload = reassembly.payload;
         FrameParseResult wholePlaintext = parseCompactFrames(payload, "plaintext");
         boolean confidentWholePlaintext = !wholePlaintext.frames.isEmpty()
-                && (isPlaintextHandshake(wholePlaintext.frames.get(0).typeId, profile)
-                || profile != null)
+                && isPlaintextHandshake(wholePlaintext.frames.get(0).typeId, profile)
                 && wholePlaintext.error == null
                 && wholePlaintext.partial == null
                 && wholePlaintext.consumed == payload.length;
@@ -376,20 +413,43 @@ public final class YkaProtocol {
         List<Integer> candidateBoundaries = new ArrayList<>();
         if (firstKeyExchange < 0) {
             candidateBoundaries.add(0);
-            for (Boundary boundary : plaintextBoundaries) candidateBoundaries.add(boundary.end);
+            for (Boundary boundary : plaintextBoundaries)
+                candidateBoundaries.add(boundary.end);
         } else {
-            for (int index = firstKeyExchange; index < plaintextBoundaries.size(); index++) {
+            for (int index = firstKeyExchange;
+                 index < plaintextBoundaries.size(); index++) {
                 candidateBoundaries.add(plaintextBoundaries.get(index).end);
             }
         }
 
         Candidate best = null;
+        long boundaryInputBits = 0;
+        long boundaryInputBudget = Math.min(
+                MAX_MPPC_BOUNDARY_INPUT * 8L,
+                (long)payload.length * MPPC_BOUNDARY_WORK_MULTIPLIER * 8L);
+        int boundaryAttempts = 0;
+        boolean boundaryBudgetExceeded = false;
         for (int boundary : candidateBoundaries) {
+            checkInterrupted();
             if (boundary >= payload.length) {
                 continue;
             }
-            MppcResult mppc = decompressMppc(Arrays.copyOfRange(payload, boundary, payload.length));
-            if (mppc.error != null || mppc.blockCount == 0) {
+            if (boundaryAttempts >= MAX_MPPC_BOUNDARY_CANDIDATES
+                    || boundaryInputBits >= boundaryInputBudget) {
+                boundaryBudgetExceeded = true;
+                break;
+            }
+            boundaryAttempts++;
+            MppcResult mppc = decompressMppc(payload, boundary,
+                    payload.length - boundary, MAX_MPPC_OUTPUT,
+                    boundaryInputBudget - boundaryInputBits);
+            boundaryInputBits += mppc.bitsConsumed;
+            boolean truncatedTail = "truncated MPPC symbol".equals(mppc.error);
+            if ((mppc.error != null && !truncatedTail) || mppc.blockCount == 0) {
+                if ("MPPC boundary work budget exceeded".equals(mppc.error)) {
+                    boundaryBudgetExceeded = true;
+                    break;
+                }
                 continue;
             }
             FrameParseResult parsed = parseCompactFrames(mppc.data, "mppc");
@@ -404,10 +464,16 @@ public final class YkaProtocol {
             }
         }
 
+        if (boundaryBudgetExceeded) {
+            return new DecodedServerStream(
+                    reassembly, "unresolved", 0, 0, 0, 0,
+                    Collections.emptyList(), null,
+                    "MPPC boundary candidate budget exceeded");
+        }
+
         if (best == null) {
             boolean confidentPlaintext = !wholePlaintext.frames.isEmpty()
-                    && (isPlaintextHandshake(wholePlaintext.frames.get(0).typeId, profile)
-                    || profile != null);
+                    && isPlaintextHandshake(wholePlaintext.frames.get(0).typeId, profile);
             if (payload.length != 0 && !confidentPlaintext) {
                 return new DecodedServerStream(
                         reassembly, "unresolved", 0, 0, 0, 0,
@@ -425,12 +491,19 @@ public final class YkaProtocol {
         if (plaintext.partial != null) {
             decodeError = "security boundary interrupts a plaintext frame";
         }
+        if(decodeError == null && best.mppc.error != null)
+            decodeError = best.mppc.error;
         if (decodeError == null && (best.parsed.partial != null
                 || best.parsed.consumed != best.mppc.data.length)) {
             decodeError = "MPPC output ends in an incomplete compact frame";
         }
         List<CompactFrame> frames = new ArrayList<>(plaintext.frames);
         frames.addAll(best.parsed.frames);
+        boolean recoverableTrailingTruncation =
+                "truncated MPPC symbol".equals(best.mppc.error)
+                && best.mppc.blockCount > 0
+                && !best.parsed.frames.isEmpty()
+                && isRecoverableMppcTail(best.parsed, best.mppc, profile);
         return new DecodedServerStream(
                 reassembly,
                 "plaintext+mppc",
@@ -440,7 +513,56 @@ public final class YkaProtocol {
                 best.mppc.blockCount,
                 frames,
                 best.parsed.partial,
-                decodeError);
+                decodeError,
+                recoverableTrailingTruncation);
+    }
+
+    /**
+     * A capture may stop after a complete MPPC block while a non-YKA wrapper is
+     * being received. Only a fully consumed compact stream, or a partial wrapper
+     * whose command id is complete, explicitly allowlisted, and outside every
+     * profile business opcode, is recoverable. Unknown or business commands remain
+     * fail-closed.
+     */
+    private static boolean isRecoverableMppcTail(
+            FrameParseResult parsed, MppcResult mppc, YkaCompatibilityProfile profile) {
+        if (parsed.error != null) return false;
+        if (parsed.partial == null) {
+            return parsed.consumed == mppc.data.length;
+        }
+        if (profile == null) return false;
+        PartialCompactFrame partial = parsed.partial;
+        if (!profile.serverBusinessWrapperTypeIds.contains(partial.getTypeId())) return false;
+        if (isBusinessOpcode(profile, partial.getTypeId())) return false;
+        Integer commandId = partialWrapperCommandId(partial);
+        return commandId != null
+                && RECOVERABLE_PARTIAL_TAIL_COMMAND_IDS.contains(commandId.longValue())
+                && !isBusinessOpcode(profile, commandId.longValue());
+    }
+
+    private static boolean isBusinessOpcode(YkaCompatibilityProfile profile, long commandId) {
+        for (Set<Long> opcodes : profile.businessOpcodes.values()) {
+            if (opcodes.contains(commandId)) return true;
+        }
+        return false;
+    }
+
+    /** Returns a wrapper command only when its compact length and two-byte id are present. */
+    private static Integer partialWrapperCommandId(PartialCompactFrame partial) {
+        try {
+            byte[] payload = partial.getPayload();
+            CompactUIntRead innerLength = readCompactUInt(payload, 0);
+            if (innerLength.value < 2
+                    || (long) innerLength.nextOffset + innerLength.value
+                    != partial.getDeclaredLength()
+                    || payload.length < innerLength.nextOffset + 2) {
+                return null;
+            }
+            return (payload[innerLength.nextOffset] & 0xFF)
+                    | ((payload[innerLength.nextOffset + 1] & 0xFF) << 8);
+        } catch (ProtocolEndOfInputException | ProtocolDecodeException error) {
+            return null;
+        }
     }
 
     public static DecodedClientStream decodeClientStream(TcpReassembly reassembly) {
@@ -477,6 +599,7 @@ public final class YkaProtocol {
         List<Boundary> boundaries = new ArrayList<>();
         int position = 0;
         while (position < data.length) {
+            checkInterrupted();
             try {
                 CompactUIntRead type = readCompactUInt(data, position);
                 CompactUIntRead length = readCompactUInt(data, type.nextOffset);
@@ -501,19 +624,25 @@ public final class YkaProtocol {
         if (offset < 0) {
             throw new ProtocolDecodeException("protobuf varint offset is negative");
         }
-        BigInteger value = BigInteger.ZERO;
+        long value = 0L;
         int currentOffset = offset;
-        int shift = 0;
         for (int count = 0; count < 10; count++) {
             if (currentOffset >= data.length) {
                 throw new ProtocolEndOfInputException("truncated protobuf varint");
             }
             int current = data[currentOffset++] & 0xFF;
-            value = value.or(BigInteger.valueOf(current & 0x7F).shiftLeft(shift));
-            if (current < 0x80) {
-                return new VarintRead(value, currentOffset);
+            // A protobuf uint64 is at most ten bytes; the tenth byte carries only bit 63.
+            if (count == 9 && (current & 0x7E) != 0) {
+                throw new ProtocolDecodeException("protobuf varint exceeds uint64");
             }
-            shift += 7;
+            value |= ((long) (current & 0x7F)) << (count * 7);
+            if (current < 0x80) {
+                BigInteger unsignedValue = BigInteger.valueOf(value);
+                if (value < 0) {
+                    unsignedValue = unsignedValue.add(BIG_INTEGER_TWO_TO_64);
+                }
+                return new VarintRead(unsignedValue, currentOffset);
+            }
         }
         throw new ProtocolDecodeException("protobuf varint exceeds 10 bytes");
     }
@@ -525,8 +654,11 @@ public final class YkaProtocol {
         }
         List<ProtobufField> fields = new ArrayList<>();
         int position = 0;
+        int varintReadCount = 0;
         try {
             while (position < data.length) {
+                checkInterrupted();
+                varintReadCount++;
                 VarintRead key = readProtobufVarint(data, position);
                 position = key.nextOffset;
                 BigInteger number = key.value.shiftRight(3);
@@ -537,6 +669,7 @@ public final class YkaProtocol {
 
                 Object value;
                 if (wireType == 0) {
+                    varintReadCount++;
                     VarintRead varint = readProtobufVarint(data, position);
                     value = varint.value;
                     position = varint.nextOffset;
@@ -548,15 +681,16 @@ public final class YkaProtocol {
                     value = littleEndianUnsigned(data, position, 8);
                     position = end;
                 } else if (wireType == 2) {
+                    varintReadCount++;
                     VarintRead length = readProtobufVarint(data, position);
                     position = length.nextOffset;
                     BigInteger remaining = BigInteger.valueOf(data.length - position);
                     if (length.value.compareTo(remaining) > 0) {
                         throw new ProtocolEndOfInputException("truncated protobuf bytes field");
                     }
-                    int byteLength = length.value.intValueExact();
+                    int byteLength = length.value.intValue();
                     int end = position + byteLength;
-                    value = Arrays.copyOfRange(data, position, end);
+                    value = copyOfRangeInterruptibly(data, position, end);
                     position = end;
                 } else if (wireType == 5) {
                     if (data.length - position < 4) {
@@ -572,9 +706,182 @@ public final class YkaProtocol {
                 fields.add(new ProtobufField(number, wireType, value));
             }
         } catch (ProtocolEndOfInputException | ProtocolDecodeException error) {
-            return new ProtobufParseResult(fields, false, position, error.getMessage());
+            return new ProtobufParseResult(fields, false, position, error.getMessage(),
+                    varintReadCount);
         }
-        return new ProtobufParseResult(fields, true, position, null);
+        return new ProtobufParseResult(fields, true, position, null, varintReadCount);
+    }
+
+    /**
+     * Strict raw-plaintext fallback used only after the caller has bounded an unknown-port
+     * probe. Semantic validation remains the caller's responsibility.
+     */
+    public static DecodedServerStream decodeServerPlaintextStream(
+            TcpReassembly reassembly) {
+        Objects.requireNonNull(reassembly, "reassembly");
+        if(reassembly.gapBytes != 0 || reassembly.conflictBytes != 0) {
+            List<String> problems = new ArrayList<>(2);
+            if(reassembly.gapBytes != 0)
+                problems.add(reassembly.gapBytes + " missing bytes");
+            if(reassembly.conflictBytes != 0)
+                problems.add(reassembly.conflictBytes + " conflicting bytes");
+            return new DecodedServerStream(reassembly, "unresolved", 0, 0, 0, 0,
+                    Collections.emptyList(), null,
+                    "TCP stream has " + String.join(" and ", problems));
+        }
+        FrameParseResult parsed = parseCompactFrames(reassembly.payload,
+                "plaintext-content-probe");
+        return new DecodedServerStream(reassembly, "plaintext-content-probe",
+                parsed.consumed, 0, 0, 0, parsed.frames, parsed.partial, parsed.error);
+    }
+
+    /**
+     * Per-capture, bounded protobuf parse cache. Keys are exact byte-content snapshots;
+     * failed parses are cached as well so malformed payloads cannot be reparsed by each
+     * parallel candidate. The cache is deliberately not static/global.
+     */
+    public static final class ProtobufParseCache {
+        public static final int DEFAULT_MAX_ENTRIES = 1024;
+        public static final long DEFAULT_MAX_INPUT_BYTES = 8L * 1024L * 1024L;
+        public static final long DEFAULT_MAX_RETAINED_BYTES = 8L * 1024L * 1024L;
+        private final int maxEntries;
+        private final long maxInputBytes;
+        private final long maxRetainedBytes;
+        private long inputBytes;
+        private long retainedBytes;
+        private long hitCount;
+        private long missCount;
+        private long parsedVarintCount;
+        private final LinkedHashMap<ByteKey, ProtobufParseResult> entries =
+                new LinkedHashMap<ByteKey, ProtobufParseResult>(16, 0.75f, true);
+
+        public ProtobufParseCache() {
+            this(DEFAULT_MAX_ENTRIES, DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_RETAINED_BYTES);
+        }
+
+        public ProtobufParseCache(int maxEntries, long maxInputBytes) {
+            this(maxEntries, maxInputBytes, DEFAULT_MAX_RETAINED_BYTES);
+        }
+
+        public ProtobufParseCache(int maxEntries, long maxInputBytes, long maxRetainedBytes) {
+            if (maxEntries <= 0 || maxInputBytes <= 0 || maxRetainedBytes <= 0)
+                throw new IllegalArgumentException("protobuf cache limits must be positive");
+            this.maxEntries = maxEntries;
+            this.maxInputBytes = maxInputBytes;
+            this.maxRetainedBytes = maxRetainedBytes;
+        }
+
+        public synchronized ProtobufParseResult parse(byte[] data) {
+            Objects.requireNonNull(data, "data");
+            checkInterrupted();
+            ByteKey lookup = new ByteKey(data, false);
+            ProtobufParseResult hit = entries.get(lookup);
+            if (hit != null) {
+                hitCount++;
+                checkInterrupted();
+                return hit;
+            }
+            missCount++;
+            ProtobufParseResult parsed = parseProtobuf(data);
+            parsedVarintCount += parsed.getVarintReadCount();
+            checkInterrupted();
+            if (data.length <= maxInputBytes) {
+                ByteKey key = new ByteKey(data, true);
+                long entryBytes = estimateRetainedBytes(key, parsed);
+                if (entryBytes <= maxRetainedBytes) {
+                    entries.put(key, parsed);
+                    inputBytes = saturatingAdd(inputBytes, data.length);
+                    retainedBytes = saturatingAdd(retainedBytes, entryBytes);
+                    trimToBudget();
+                }
+            }
+            return parsed;
+        }
+
+        public synchronized int size() { return entries.size(); }
+        public synchronized long inputBytes() { return inputBytes; }
+        public synchronized long retainedBytes() { return retainedBytes; }
+        public synchronized long hitCount() { return hitCount; }
+        public synchronized long missCount() { return missCount; }
+        public synchronized long parsedVarintCount() { return parsedVarintCount; }
+        public int maxEntries() { return maxEntries; }
+        public long maxInputBytes() { return maxInputBytes; }
+        public long maxRetainedBytes() { return maxRetainedBytes; }
+
+        private void trimToBudget() {
+            Iterator<Map.Entry<ByteKey, ProtobufParseResult>> iterator =
+                    entries.entrySet().iterator();
+            while ((entries.size() > maxEntries || inputBytes > maxInputBytes
+                    || retainedBytes > maxRetainedBytes)
+                    && iterator.hasNext()) {
+                Map.Entry<ByteKey, ProtobufParseResult> eldest = iterator.next();
+                inputBytes -= eldest.getKey().length;
+                retainedBytes -= estimateRetainedBytes(eldest.getKey(), eldest.getValue());
+                iterator.remove();
+            }
+        }
+
+        private static long estimateRetainedBytes(ByteKey key, ProtobufParseResult result) {
+            long estimate = 0;
+            estimate = saturatingAdd(estimate, 64); // ByteKey, map entry, and key-array header
+            estimate = saturatingAdd(estimate, key.length);
+            estimate = saturatingAdd(estimate, 40); // ProtobufParseResult
+            estimate = saturatingAdd(estimate, 40); // list wrapper and backing array
+            for (ProtobufField field : result.fields) {
+                estimate = saturatingAdd(estimate, 40); // field object
+                estimate = saturatingAdd(estimate, estimateBigInteger(field.number));
+                if (field.value instanceof BigInteger) {
+                    estimate = saturatingAdd(estimate, estimateBigInteger((BigInteger) field.value));
+                } else if (field.value instanceof byte[]) {
+                    byte[] payload = (byte[]) field.value;
+                    estimate = saturatingAdd(estimate, 16); // byte-array header
+                    estimate = saturatingAdd(estimate, payload.length);
+                }
+            }
+            if (result.error != null) {
+                estimate = saturatingAdd(estimate, 56); // String and char-array headers
+                estimate = saturatingAdd(estimate, saturatingMultiply(result.error.length(), 2L));
+            }
+            return estimate;
+        }
+
+        private static long estimateBigInteger(BigInteger value) {
+            long words = ((long) value.bitLength() + 31L) / 32L;
+            return saturatingAdd(40L, saturatingMultiply(words, 4L));
+        }
+
+        private static long saturatingAdd(long left, long right) {
+            if (right > 0 && left > Long.MAX_VALUE - right) return Long.MAX_VALUE;
+            return left + right;
+        }
+
+        private static long saturatingMultiply(long left, long right) {
+            if (left <= 0 || right <= 0) return 0;
+            if (left > Long.MAX_VALUE / right) return Long.MAX_VALUE;
+            return left * right;
+        }
+    }
+
+    private static final class ByteKey {
+        private final byte[] bytes;
+        private final int hash;
+        private final int length;
+
+        private ByteKey(byte[] source, boolean copy) {
+            bytes = copy ? Arrays.copyOf(source, source.length) : source;
+            length = bytes.length;
+            hash = Arrays.hashCode(bytes);
+        }
+
+        @Override public int hashCode() { return hash; }
+        @Override public boolean equals(Object other) {
+            return other instanceof ByteKey && Arrays.equals(bytes, ((ByteKey) other).bytes);
+        }
+    }
+
+    private static void checkInterrupted() {
+        if(Thread.currentThread().isInterrupted())
+            throw new CancellationException("YKA protocol parsing cancelled");
     }
 
     public static List<BigInteger> protobufVarints(
@@ -582,11 +889,14 @@ public final class YkaProtocol {
         Objects.requireNonNull(parsed, "parsed");
         Objects.requireNonNull(fieldNumber, "fieldNumber");
         List<BigInteger> values = new ArrayList<>();
-        for (ProtobufField field : parsed.fields) {
+        for (int index = 0; index < parsed.fields.size(); index++) {
+            checkInterruptedPeriodically(index);
+            ProtobufField field = parsed.fields.get(index);
             if (field.number.equals(fieldNumber) && field.wireType == 0) {
                 values.add((BigInteger) field.value);
             }
         }
+        checkInterrupted();
         return Collections.unmodifiableList(values);
     }
 
@@ -599,11 +909,14 @@ public final class YkaProtocol {
         Objects.requireNonNull(parsed, "parsed");
         Objects.requireNonNull(fieldNumber, "fieldNumber");
         List<byte[]> values = new ArrayList<>();
-        for (ProtobufField field : parsed.fields) {
+        for (int index = 0; index < parsed.fields.size(); index++) {
+            checkInterruptedPeriodically(index);
+            ProtobufField field = parsed.fields.get(index);
             if (field.number.equals(fieldNumber) && field.wireType == 2) {
-                values.add(Arrays.copyOf((byte[]) field.value, ((byte[]) field.value).length));
+                values.add(copyInterruptibly((byte[]) field.value));
             }
         }
+        checkInterrupted();
         return Collections.unmodifiableList(values);
     }
 
@@ -621,6 +934,27 @@ public final class YkaProtocol {
 
     private static byte[] copy(byte[] data) {
         return Arrays.copyOf(data, data.length);
+    }
+
+    private static void checkInterruptedPeriodically(int index) {
+        if((index & CANCELLATION_CHECK_MASK) == 0)
+            checkInterrupted();
+    }
+
+    private static byte[] copyInterruptibly(byte[] data) {
+        return copyOfRangeInterruptibly(data, 0, data.length);
+    }
+
+    private static byte[] copyOfRangeInterruptibly(byte[] data, int start, int end) {
+        int length = end - start;
+        byte[] result = new byte[length];
+        for(int offset = 0; offset < length; offset += INTERRUPTIBLE_COPY_CHUNK_BYTES) {
+            checkInterrupted();
+            int chunkLength = Math.min(INTERRUPTIBLE_COPY_CHUNK_BYTES, length - offset);
+            System.arraycopy(data, start + offset, result, offset, chunkLength);
+        }
+        checkInterrupted();
+        return result;
     }
 
     public static final class CompactUIntRead {
@@ -666,7 +1000,7 @@ public final class YkaProtocol {
         private final String error;
 
         private MppcResult(byte[] data, int blockCount, long bitsConsumed, String error) {
-            this.data = copy(data);
+            this.data = data;
             this.blockCount = blockCount;
             this.bitsConsumed = bitsConsumed;
             this.error = error;
@@ -698,10 +1032,16 @@ public final class YkaProtocol {
 
         private CompactFrame(
                 int offset, long typeId, long declaredLength, byte[] payload, String transport) {
+            this(offset, typeId, declaredLength, payload, transport, true);
+        }
+
+        private CompactFrame(
+                int offset, long typeId, long declaredLength, byte[] payload,
+                String transport, boolean copyPayload) {
             this.offset = offset;
             this.typeId = typeId;
             this.declaredLength = declaredLength;
-            this.payload = copy(payload);
+            this.payload = copyPayload ? copy(payload) : payload;
             this.transport = transport;
         }
 
@@ -742,8 +1082,13 @@ public final class YkaProtocol {
 
         private GameMessage(int commandId, byte[] payload, int frameOffset, String source,
                             String transport) {
+            this(commandId, payload, frameOffset, source, transport, true);
+        }
+
+        private GameMessage(int commandId, byte[] payload, int frameOffset, String source,
+                            String transport, boolean copyPayload) {
             this.commandId = commandId;
-            this.payload = copy(payload);
+            this.payload = copyPayload ? copy(payload) : payload;
             this.frameOffset = frameOffset;
             this.source = source;
             this.transport = transport;
@@ -774,6 +1119,12 @@ public final class YkaProtocol {
         private PartialCompactFrame(
                 int offset, long typeId, long declaredLength, byte[] payload, String transport) {
             super(offset, typeId, declaredLength, payload, transport);
+        }
+
+        private PartialCompactFrame(
+                int offset, long typeId, long declaredLength, byte[] payload,
+                String transport, boolean copyPayload) {
+            super(offset, typeId, declaredLength, payload, transport, copyPayload);
         }
     }
 
@@ -827,16 +1178,43 @@ public final class YkaProtocol {
                 int segmentCount,
                 long gapBytes,
                 long conflictBytes) {
+            this(streamId, sequenceStart, payload, segmentCount, gapBytes,
+                    conflictBytes, true);
+        }
+
+        private TcpReassembly(
+                int streamId,
+                long sequenceStart,
+                byte[] payload,
+                int segmentCount,
+                long gapBytes,
+                long conflictBytes,
+                boolean copyPayload) {
             this.streamId = streamId;
             this.sequenceStart = sequenceStart;
             Objects.requireNonNull(payload, "payload");
             if(payload.length > MAX_TCP_SPAN) {
                 throw new ProtocolDecodeException("TCP payload exceeds the 64 MiB limit");
             }
-            this.payload = copy(payload);
+            this.payload = copyPayload ? copy(payload) : payload;
             this.segmentCount = segmentCount;
             this.gapBytes = gapBytes;
             this.conflictBytes = conflictBytes;
+        }
+
+        /**
+         * Adopts an already-private TCP reassembly buffer without another full-stream copy.
+         * The caller must not mutate the supplied array after this call.
+         */
+        public static TcpReassembly adoptReassembledStream(
+                int streamId,
+                long sequenceStart,
+                byte[] payload,
+                int segmentCount,
+                long gapBytes,
+                long conflictBytes) {
+            return new TcpReassembly(streamId, sequenceStart, payload, segmentCount,
+                    gapBytes, conflictBytes, false);
         }
 
         public int getStreamId() {
@@ -874,6 +1252,7 @@ public final class YkaProtocol {
         private final List<CompactFrame> frames;
         private final PartialCompactFrame partialFrame;
         private final String decodeError;
+        private final boolean recoverableTrailingTruncation;
 
         private DecodedServerStream(
                 TcpReassembly reassembly,
@@ -885,6 +1264,22 @@ public final class YkaProtocol {
                 List<CompactFrame> frames,
                 PartialCompactFrame partialFrame,
                 String decodeError) {
+            this(reassembly, transportMode, plaintextBytes, compressedBytes,
+                    decompressedBytes, mppcBlocks, frames, partialFrame,
+                    decodeError, false);
+        }
+
+        private DecodedServerStream(
+                TcpReassembly reassembly,
+                String transportMode,
+                int plaintextBytes,
+                int compressedBytes,
+                int decompressedBytes,
+                int mppcBlocks,
+                List<CompactFrame> frames,
+                PartialCompactFrame partialFrame,
+                String decodeError,
+                boolean recoverableTrailingTruncation) {
             this.reassembly = reassembly;
             this.transportMode = transportMode;
             this.plaintextBytes = plaintextBytes;
@@ -894,6 +1289,7 @@ public final class YkaProtocol {
             this.frames = Collections.unmodifiableList(new ArrayList<>(frames));
             this.partialFrame = partialFrame;
             this.decodeError = decodeError;
+            this.recoverableTrailingTruncation = recoverableTrailingTruncation;
         }
 
         public TcpReassembly getReassembly() {
@@ -930,6 +1326,11 @@ public final class YkaProtocol {
 
         public String getDecodeError() {
             return decodeError;
+        }
+
+        /** True only when complete MPPC blocks/frames precede an in-flight tail symbol. */
+        public boolean hasRecoverableTrailingTruncation() {
+            return recoverableTrailingTruncation;
         }
     }
 
@@ -982,7 +1383,7 @@ public final class YkaProtocol {
         private ProtobufField(BigInteger number, int wireType, Object value) {
             this.number = number;
             this.wireType = wireType;
-            this.value = value instanceof byte[] ? copy((byte[]) value) : value;
+            this.value = value;
         }
 
         public BigInteger getNumber() {
@@ -1013,13 +1414,16 @@ public final class YkaProtocol {
         private final boolean complete;
         private final int consumed;
         private final String error;
+        private final int varintReadCount;
 
         private ProtobufParseResult(
-                List<ProtobufField> fields, boolean complete, int consumed, String error) {
+                List<ProtobufField> fields, boolean complete, int consumed, String error,
+                int varintReadCount) {
             this.fields = Collections.unmodifiableList(new ArrayList<>(fields));
             this.complete = complete;
             this.consumed = consumed;
             this.error = error;
+            this.varintReadCount = varintReadCount;
         }
 
         public List<ProtobufField> getFields() {
@@ -1036,6 +1440,10 @@ public final class YkaProtocol {
 
         public String getError() {
             return error;
+        }
+
+        public int getVarintReadCount() {
+            return varintReadCount;
         }
     }
 

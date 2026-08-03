@@ -49,6 +49,31 @@ char *pd_os = (char*) "";
 
 static ndpi_protocol_bitmask_struct_t masterProtos;
 static bool masterProtosInit = false;
+static pthread_once_t runtime_mutex_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t runtime_mutex;
+
+static void init_runtime_mutex(void) {
+    pthread_mutexattr_t attr;
+    int rv = pthread_mutexattr_init(&attr);
+    assert(rv == 0);
+    rv = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    assert(rv == 0);
+    rv = pthread_mutex_init(&runtime_mutex, &attr);
+    assert(rv == 0);
+    pthread_mutexattr_destroy(&attr);
+}
+
+void pd_lock_runtime(void) {
+    int rv = pthread_once(&runtime_mutex_once, init_runtime_mutex);
+    assert(rv == 0);
+    rv = pthread_mutex_lock(&runtime_mutex);
+    assert(rv == 0);
+}
+
+void pd_unlock_runtime(void) {
+    int rv = pthread_mutex_unlock(&runtime_mutex);
+    assert(rv == 0);
+}
 
 /* ******************************************************* */
 
@@ -1020,12 +1045,20 @@ static int check_blacklisted_conn_cb(pcapdroid_t *pd, const zdtun_5tuple_t *tupl
 
 /* ******************************************************* */
 
-static void stop_pcap_dump(pcapdroid_t *pd) {
+static void stop_pcap_dump(pcapdroid_t *pd, pcap_dump_stop_reason_t reason) {
+    pd_lock_runtime();
+    if(!pd || !pd->pcap_dump.dumper) {
+        pd_unlock_runtime();
+        return;
+    }
+    if(pcap_max_dump_size_reached(pd->pcap_dump.dumper))
+        reason = PCAP_DUMP_STOP_MAX_SIZE;
     pcap_destroy_dumper(pd->pcap_dump.dumper);
     pd->pcap_dump.dumper = NULL;
+    pd_unlock_runtime();
 
     if(pd->cb.stop_pcap_dump)
-        pd->cb.stop_pcap_dump(pd);
+        pd->cb.stop_pcap_dump(pd, reason);
 }
 
 /* ******************************************************* */
@@ -1184,7 +1217,7 @@ void pd_dump_packet(pcapdroid_t *pd, const char *pktbuf, int pktlen, const struc
         return;
 
     if(!pcap_dump_packet(pd->pcap_dump.dumper, pktbuf, pktlen, tv, uid, ifidx))
-        stop_pcap_dump(pd);
+        stop_pcap_dump(pd, PCAP_DUMP_STOP_ERROR);
 }
 
 /* ******************************************************* */
@@ -1270,14 +1303,19 @@ int pd_run(pcapdroid_t *pd) {
         bool dump_extensions = pd->pcap_dump.dump_extensions;
 
         log_d("dump_mode: %d - extensions: %u", dump_fmt, dump_extensions);
+        pd_lock_runtime();
         pd->pcap_dump.dumper = pcap_new_dumper(dump_fmt, dump_extensions,
                                                pd->pcap_dump.snaplen,
                                                pd->pcap_dump.max_dump_size,
                                                pd->cb.send_pcap_dump, pd);
+        bool preamble_exceeds_limit = pd->pcap_dump.dumper
+                && pcap_max_dump_size_reached(pd->pcap_dump.dumper);
+        pd_unlock_runtime();
         if(!pd->pcap_dump.dumper) {
             log_f("Could not initialize the PCAP dumper");
             running = false;
-        }
+        } else if(preamble_exceeds_limit)
+            stop_pcap_dump(pd, PCAP_DUMP_STOP_MAX_SIZE);
     }
 
     memset(&pd->stats, 0, sizeof(pd->stats));
@@ -1338,7 +1376,7 @@ int pd_run(pcapdroid_t *pd) {
 #endif
 
     if(pd->pcap_dump.dumper)
-        stop_pcap_dump(pd);
+        stop_pcap_dump(pd, PCAP_DUMP_STOP_NORMAL);
 
     uid_to_app_t *e, *tmp;
     HASH_ITER(hh, pd->uid2app, e, tmp) {

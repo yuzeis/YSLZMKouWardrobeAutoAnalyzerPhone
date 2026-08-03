@@ -23,21 +23,286 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** End-to-end offline analysis of a YKAPhone PCAPNG capture. */
 public final class YkaCaptureAnalyzer {
     public static final int MAX_CAPTURE_BYTES = 64 * 1024 * 1024;
+    private static final int UNKNOWN_PORT_CLIENT_PROBE_BYTES = 4096;
+    private static final int UNKNOWN_PORT_SERVER_PROBE_BYTES = 32 * 1024;
+    private static final int MAX_UNKNOWN_PORT_PROBE_FLOWS = 32;
+    private static final int MAX_UNKNOWN_PORT_PROBE_TOTAL_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_DECODE_CACHE_ENTRIES = 8;
+    private static final int MAX_BUSINESS_CACHE_ENTRIES = 2;
+    private static final int MAX_FRAME_EVIDENCE = 4096;
+    private static final int MAX_OPCODE_EVIDENCE = 4096;
     private static final Pattern ACCOUNT_IDENTITY_PATTERN = Pattern.compile(
             "([1-9][0-9]{5,14})\\$([A-Za-z0-9_-]{1,32})@([1-9][0-9]{0,9})");
 
     private YkaCaptureAnalyzer() {
+    }
+
+    /** Per-analysis budget: unknown app traffic must not turn content probing into a scan. */
+    private static final class UnknownPortProbeBudget {
+        private int flowCount;
+        private int byteCount;
+
+        boolean reserve(YkaTcpFlow flow) {
+            if(flowCount >= MAX_UNKNOWN_PORT_PROBE_FLOWS)
+                return false;
+            int bytes = Math.min(flow.clientToServer.length,
+                    UNKNOWN_PORT_CLIENT_PROBE_BYTES)
+                    + Math.min(flow.serverToClient.length,
+                    UNKNOWN_PORT_SERVER_PROBE_BYTES);
+            if(bytes <= 0 || byteCount > MAX_UNKNOWN_PORT_PROBE_TOTAL_BYTES - bytes)
+                return false;
+            flowCount++;
+            byteCount += bytes;
+            return true;
+        }
+    }
+
+    /**
+     * Reserve the bounded unknown-port probe budget for the most recently active
+     * connections first. A reconnect can otherwise sit behind many older download
+     * flows and never reach the content resolver.
+     */
+    private static Set<Integer> selectUnknownPortProbeFlows(
+            List<YkaTcpFlow> flows, YkaCompatibilityProfile profile) {
+        ArrayList<YkaTcpFlow> candidates = new ArrayList<>();
+        for(YkaTcpFlow flow : flows) {
+            checkCancelled();
+            if(!profile.isKnownServicePort(flow.serverPort)
+                    && flow.reassemblyError == null
+                    && (flow.clientToServer.length != 0
+                    || flow.serverToClient.length != 0))
+                candidates.add(flow);
+        }
+        Collections.sort(candidates, (left, right) -> {
+            int packetOrder = Integer.compare(right.lastPayloadPacketIndex,
+                    left.lastPayloadPacketIndex);
+            if(packetOrder != 0)
+                return packetOrder;
+            return Integer.compare(right.connectionIndex, left.connectionIndex);
+        });
+        UnknownPortProbeBudget budget = new UnknownPortProbeBudget();
+        LinkedHashSet<Integer> selected = new LinkedHashSet<>();
+        for(YkaTcpFlow flow : candidates) {
+            checkCancelled();
+            if(!budget.reserve(flow))
+                continue;
+            selected.add(flow.connectionIndex);
+        }
+        return selected;
+    }
+
+    /**
+     * Immutable parse/reassembly snapshot shared by the configured and content-fallback
+     * candidates. The packet list is deliberately discarded after TCP reassembly so the
+     * parallel semantic passes retain one stream copy instead of two complete PCAP parses.
+     */
+    public static final class PreparedCapture {
+        private final int captureLength;
+        private final String captureSha256;
+        private final int packetCount;
+        private final List<String> packetErrors;
+        private final List<YkaTcpFlow> observedFlows;
+        private final Set<Integer> servicePorts;
+        private final ConcurrentHashMap<String, DecodedPair> decodeCache =
+                new ConcurrentHashMap<>();
+        private final AtomicInteger decodeCacheHits = new AtomicInteger();
+        private final YkaProtocol.ProtobufParseCache protobufParseCache =
+                new YkaProtocol.ProtobufParseCache();
+        /**
+         * Business decoding is the largest allocation in a candidate pass. Keep only
+         * the immutable base report here; callers receive a fork before any analyzer
+         * or catalog metadata is appended.
+         */
+        private final Object businessCacheLock = new Object();
+        private final LinkedHashMap<String, JsonObject> businessCache =
+                new LinkedHashMap<String, JsonObject>(MAX_BUSINESS_CACHE_ENTRIES, 0.75f, true);
+        private int businessCacheHits;
+        private int businessCacheBuilds;
+
+        private PreparedCapture(int captureLength,
+                                String captureSha256, int packetCount,
+                                List<String> packetErrors,
+                                List<YkaTcpFlow> observedFlows,
+                                Set<Integer> servicePorts) {
+            this.captureLength = captureLength;
+            this.captureSha256 = captureSha256;
+            this.packetCount = packetCount;
+            this.packetErrors = Collections.unmodifiableList(
+                    new ArrayList<>(packetErrors));
+            this.observedFlows = Collections.unmodifiableList(
+                    new ArrayList<>(observedFlows));
+            this.servicePorts = Collections.unmodifiableSet(
+                    new LinkedHashSet<>(servicePorts));
+        }
+
+        public int packetCount() {
+            return packetCount;
+        }
+
+        public int observedFlowCount() {
+            return observedFlows.size();
+        }
+
+        int decodeCacheSize() {
+            return decodeCache.size();
+        }
+
+        int decodeCacheHits() {
+            return decodeCacheHits.get();
+        }
+
+        YkaProtocol.ProtobufParseCache protobufParseCache() {
+            return protobufParseCache;
+        }
+
+        int businessCacheSize() {
+            synchronized(businessCacheLock) {
+                return businessCache.size();
+            }
+        }
+
+        int businessCacheHits() {
+            synchronized(businessCacheLock) {
+                return businessCacheHits;
+            }
+        }
+
+        int businessCacheBuilds() {
+            synchronized(businessCacheLock) {
+                return businessCacheBuilds;
+            }
+        }
+
+        JsonObject businessReport(List<YkaProtocol.CompactFrame> serverFrames,
+                                  List<YkaProtocol.CompactFrame> clientFrames) {
+            String key = businessContentKey(serverFrames, clientFrames);
+            synchronized(businessCacheLock) {
+                JsonObject base = businessCache.get(key);
+                if(base == null) {
+                    checkCancelled();
+                    // Holding the small lock while building is intentional: two race
+                    // candidates with the same resolved content must never duplicate
+                    // the large wardrobe JsonArray on the heap.
+                    base = YkaBusiness.analyze(serverFrames, clientFrames, protobufParseCache);
+                    businessCache.put(key, base);
+                    businessCacheBuilds++;
+                    while(businessCache.size() > MAX_BUSINESS_CACHE_ENTRIES)
+                        businessCache.remove(businessCache.entrySet().iterator().next().getKey());
+                } else {
+                    businessCacheHits++;
+                }
+                return forkBusinessReport(base);
+            }
+        }
+
+        private void requireCompatible(YkaCompatibilityProfile profile) {
+            if(profile == null || !servicePorts.containsAll(profile.servicePorts))
+                throw new IllegalArgumentException(
+                        "prepared capture does not cover the compatibility service ports");
+        }
+
+        private DecodedPair decoded(YkaTcpFlow flow, YkaCompatibilityProfile profile) {
+            String key = profile.parserVersion + ":"
+                    + profile.serverHandshakeTypeIds + ":"
+                    + profile.keyExchangeTypeIds + ":" + flow.connectionIndex;
+            DecodedPair existing = decodeCache.get(key);
+            if(existing != null) {
+                decodeCacheHits.incrementAndGet();
+                return existing;
+            }
+            DecodedPair decoded = decodeCache.computeIfAbsent(key, ignored ->
+                    new DecodedPair(
+                            YkaProtocol.decodeClientStream(stream(flow.connectionIndex,
+                                    flow.clientToServer, flow.clientGapBytes,
+                                    flow.clientConflictBytes)),
+                            YkaProtocol.decodeServerStream(stream(flow.connectionIndex,
+                                    flow.serverToClient, flow.serverGapBytes,
+                                    flow.serverConflictBytes), profile)));
+            if(decodeCache.size() > MAX_DECODE_CACHE_ENTRIES) {
+                String first = decodeCache.keys().hasMoreElements()
+                        ? decodeCache.keys().nextElement() : null;
+                if(first != null && !first.equals(key))
+                    decodeCache.remove(first);
+            }
+            return decoded;
+        }
+    }
+
+    private static final class DecodedPair {
+        final YkaProtocol.DecodedClientStream client;
+        final YkaProtocol.DecodedServerStream server;
+
+        DecodedPair(YkaProtocol.DecodedClientStream client,
+                    YkaProtocol.DecodedServerStream server) {
+            this.client = client;
+            this.server = server;
+        }
+    }
+
+    private static DecodedPair decodedForFlow(PreparedCapture prepared, YkaTcpFlow flow,
+                                              YkaCompatibilityProfile profile) {
+        DecodedPair decoded = prepared.decoded(flow, profile);
+        if(profile.isKnownServicePort(flow.serverPort)
+                || hasResolvedWardrobeEvidence(decoded.server.getFrames(),
+                decoded.client.getFrames(), profile, prepared.protobufParseCache()))
+            return decoded;
+
+        YkaProtocol.DecodedServerStream plaintext =
+                YkaProtocol.decodeServerPlaintextStream(stream(flow.connectionIndex,
+                        flow.serverToClient, flow.serverGapBytes,
+                        flow.serverConflictBytes));
+        if(hasResolvedWardrobeEvidence(plaintext.getFrames(), decoded.client.getFrames(),
+                profile, prepared.protobufParseCache()))
+            return new DecodedPair(decoded.client, plaintext);
+        return decoded;
+    }
+
+    public static PreparedCapture prepare(byte[] pcapng, int captureLength,
+                                          Set<Integer> servicePorts)
+            throws PcapNgException {
+        return prepare(pcapng, captureLength, servicePorts, null);
+    }
+
+    public static PreparedCapture prepare(byte[] pcapng, int captureLength,
+                                          Set<Integer> servicePorts,
+                                          String precomputedCaptureSha256)
+            throws PcapNgException {
+        if(pcapng == null || captureLength == 0)
+            throw new PcapNgException("capture is empty");
+        if(captureLength < 0 || captureLength > pcapng.length)
+            throw new PcapNgException("capture length is outside input");
+        if(captureLength > MAX_CAPTURE_BYTES)
+            throw new PcapNgException("capture exceeds 64 MiB");
+        if(servicePorts == null || servicePorts.isEmpty())
+            throw new PcapNgException("service ports are missing");
+
+        checkCancelled();
+        PcapCapture capture = PcapNgReader.read(pcapng, captureLength);
+        checkCancelled();
+        List<YkaTcpFlow> observedFlows = YkaTcpReassembler.reassembleAll(
+                capture, servicePorts);
+        checkCancelled();
+        return new PreparedCapture(captureLength,
+                captureSha(pcapng, captureLength, precomputedCaptureSha256),
+                capture.packets.size(), capture.packetErrors(), observedFlows,
+                servicePorts);
     }
 
     /** Analyze without catalogs. A capture cannot become exportable through this overload. */
@@ -59,57 +324,312 @@ public final class YkaCaptureAnalyzer {
     public static JsonObject analyze(byte[] pcapng, String poolCatalogJson,
                                      String compactCatalogJson,
                                      String compatibilityProfileJson) {
+        return analyze(pcapng, poolCatalogJson, compactCatalogJson,
+                compatibilityProfileJson, null);
+    }
+
+    public static JsonObject analyze(byte[] pcapng, String poolCatalogJson,
+                                     String compactCatalogJson,
+                                     String compatibilityProfileJson,
+                                     String precomputedCaptureSha256) {
+        return analyze(pcapng, pcapng == null ? 0 : pcapng.length,
+                poolCatalogJson, compactCatalogJson, compatibilityProfileJson,
+                precomputedCaptureSha256);
+    }
+
+    public static JsonObject analyze(byte[] pcapng, int captureLength,
+                                     String poolCatalogJson,
+                                     String compactCatalogJson,
+                                     String compatibilityProfileJson,
+                                     String precomputedCaptureSha256) {
         try {
             YkaCompatibilityProfile profile = compatibilityProfileJson == null
                     ? YkaCompatibilityProfile.builtIn()
                     : YkaCompatibilityProfile.load(compatibilityProfileJson);
-            return analyzeInternal(pcapng, poolCatalogJson, compactCatalogJson,
-                    profile, null);
+            PreparedCapture prepared = prepare(pcapng, captureLength,
+                    profile.servicePorts, precomputedCaptureSha256);
+            return analyzePreparedInternal(prepared, poolCatalogJson,
+                    compactCatalogJson, profile, null);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
         } catch(PcapNgException | RuntimeException error) {
-            return instrumentationUnreadable(error, pcapng);
+            return instrumentationUnreadable(error, pcapng, captureLength,
+                    validPrecomputedCaptureShaOrNull(precomputedCaptureSha256));
+        }
+    }
+
+    public static JsonObject analyze(PreparedCapture prepared,
+                                     String poolCatalogJson,
+                                     String compactCatalogJson,
+                                     String compatibilityProfileJson) {
+        try {
+            if(prepared == null)
+                throw new IllegalArgumentException("prepared capture is missing");
+            YkaCompatibilityProfile profile = compatibilityProfileJson == null
+                    ? YkaCompatibilityProfile.builtIn()
+                    : YkaCompatibilityProfile.load(compatibilityProfileJson);
+            prepared.requireCompatible(profile);
+            return analyzePreparedInternal(prepared, poolCatalogJson,
+                    compactCatalogJson, profile, null);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(PcapNgException | RuntimeException error) {
+            return instrumentationUnreadable(error, null,
+                    prepared == null ? 0 : prepared.captureLength,
+                    prepared == null ? null : prepared.captureSha256);
         }
     }
 
     /** Analyze with one already verified immutable hot-configuration snapshot. */
     public static JsonObject analyze(byte[] pcapng, YkaConfigBundle bundle) {
+        return analyze(pcapng, bundle, null);
+    }
+
+    public static JsonObject analyze(byte[] pcapng, YkaConfigBundle bundle,
+                                     String precomputedCaptureSha256) {
+        return analyze(pcapng, pcapng == null ? 0 : pcapng.length,
+                bundle, precomputedCaptureSha256);
+    }
+
+    public static JsonObject analyze(byte[] pcapng, int captureLength,
+                                     YkaConfigBundle bundle,
+                                     String precomputedCaptureSha256) {
         try {
             if(bundle == null)
                 throw new IllegalArgumentException("verified configuration is missing");
-            return analyzeInternal(pcapng, bundle.poolCatalogJson(),
-                    bundle.compactCatalogJson(), bundle.compatibilityProfile(), bundle);
+            YkaCompatibilityProfile profile = bundle.compatibilityProfile();
+            if(profile == null)
+                throw new IllegalArgumentException(
+                        "verified compatibility profile is missing");
+            PreparedCapture prepared = prepare(pcapng, captureLength,
+                    profile.servicePorts, precomputedCaptureSha256);
+            return analyzePreparedInternal(prepared, bundle.poolCatalogJson(),
+                    bundle.compactCatalogJson(), profile, bundle);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
         } catch(PcapNgException | RuntimeException error) {
-            return instrumentationUnreadable(error, pcapng);
+            return instrumentationUnreadable(error, pcapng, captureLength,
+                    validPrecomputedCaptureShaOrNull(precomputedCaptureSha256));
         }
     }
 
-    private static JsonObject analyzeInternal(byte[] pcapng, String poolCatalogJson,
+    public static JsonObject analyze(PreparedCapture prepared,
+                                     YkaConfigBundle bundle) {
+        try {
+            if(prepared == null)
+                throw new IllegalArgumentException("prepared capture is missing");
+            if(bundle == null)
+                throw new IllegalArgumentException("verified configuration is missing");
+            YkaCompatibilityProfile profile = bundle.compatibilityProfile();
+            if(profile == null)
+                throw new IllegalArgumentException(
+                        "verified compatibility profile is missing");
+            prepared.requireCompatible(profile);
+            return analyzePreparedInternal(prepared, bundle.poolCatalogJson(),
+                    bundle.compactCatalogJson(), profile, bundle);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(PcapNgException | RuntimeException error) {
+            return instrumentationUnreadable(error, null,
+                    prepared == null ? 0 : prepared.captureLength,
+                    prepared == null ? null : prepared.captureSha256);
+        }
+    }
+
+    /**
+     * Returns true after a configured wrapper or content-validated wardrobe frame is decoded.
+     * TCP handshakes, empty payloads, partial frames, and malformed captures intentionally
+     * remain false so live diagnostics do not confuse traffic with protocol data.
+     */
+    public static boolean hasRecognizedYkaFrame(byte[] pcapng, int captureLength,
+                                                YkaCompatibilityProfile profile) {
+        if(pcapng == null || profile == null || captureLength <= 0
+                || captureLength > pcapng.length || captureLength > MAX_CAPTURE_BYTES)
+            return false;
+        try {
+            return hasRecognizedYkaFrame(prepare(pcapng, captureLength,
+                    profile.servicePorts), profile);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(PcapNgException | RuntimeException unreadableCapture) {
+            return false;
+        }
+    }
+
+    public static boolean hasRecognizedYkaFrame(PreparedCapture prepared,
+                                                YkaCompatibilityProfile profile) {
+        if(prepared == null || profile == null)
+            return false;
+        try {
+            prepared.requireCompatible(profile);
+            Set<Integer> unknownPortProbeFlows = selectUnknownPortProbeFlows(
+                    prepared.observedFlows, profile);
+            for(YkaTcpFlow flow : prepared.observedFlows) {
+                if(Thread.currentThread().isInterrupted())
+                    throw new CancellationException("YKA frame probe cancelled");
+                if(!profile.isKnownServicePort(flow.serverPort)
+                        && !unknownPortProbe(flow, profile, unknownPortProbeFlows))
+                    continue;
+                if(flow.reassemblyError != null
+                        || (flow.clientToServer.length == 0
+                        && flow.serverToClient.length == 0))
+                    continue;
+                try {
+                    DecodedPair decoded = decodedForFlow(prepared, flow, profile);
+                    if(hasConfiguredBusinessWrapper(decoded.server.getFrames(), profile)
+                            || hasResolvedWardrobeEvidence(decoded.server.getFrames(),
+                            decoded.client.getFrames(), profile,
+                            prepared.protobufParseCache()))
+                        return true;
+                } catch(CancellationException cancelled) {
+                    throw cancelled;
+                } catch(RuntimeException ignoredMalformedFlow) {
+                    // A later flow in the same capture may still contain a complete frame.
+                }
+            }
+            return false;
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(RuntimeException unreadableCapture) {
+            return false;
+        }
+    }
+
+    private static boolean hasConfiguredBusinessWrapper(
+            List<YkaProtocol.CompactFrame> frames, YkaCompatibilityProfile profile) {
+        for(YkaProtocol.CompactFrame frame : frames) {
+            if(!profile.serverBusinessWrapperTypeIds.contains(frame.getTypeId()))
+                continue;
+            byte[] payload = frame.getPayload();
+            try {
+                YkaProtocol.CompactUIntRead length = YkaProtocol.readCompactUInt(payload, 0);
+                long payloadEnd = (long)length.getNextOffset() + length.getValue();
+                if(length.getValue() >= 2 && payloadEnd == payload.length)
+                    return true;
+            } catch(RuntimeException malformedWrapper) {
+                // A configured outer type still needs a complete business wrapper.
+            }
+        }
+        return false;
+    }
+
+    /** Bound unknown-port work before committing to a potentially huge decode. */
+    private static boolean unknownPortProbe(YkaTcpFlow flow,
+                                            YkaCompatibilityProfile profile,
+                                            Set<Integer> selectedFlows) {
+        if(!flow.handshakeComplete() || flow.reassemblyError != null)
+            return false;
+        if(selectedFlows == null || !selectedFlows.contains(flow.connectionIndex))
+            return false;
+        int clientLength = Math.min(flow.clientToServer.length,
+                UNKNOWN_PORT_CLIENT_PROBE_BYTES);
+        int serverLength = Math.min(flow.serverToClient.length,
+                UNKNOWN_PORT_SERVER_PROBE_BYTES);
+        if(clientLength == 0 && serverLength == 0)
+            return false;
+        try {
+            byte[] clientPrefix = Arrays.copyOf(flow.clientToServer, clientLength);
+            byte[] serverPrefix = Arrays.copyOf(flow.serverToClient, serverLength);
+            YkaProtocol.DecodedClientStream client = YkaProtocol.decodeClientStream(
+                    stream(flow.connectionIndex,
+                            clientPrefix,
+                            flow.clientGapBytes, flow.clientConflictBytes));
+            YkaProtocol.DecodedServerStream server = YkaProtocol.decodeServerStream(
+                    stream(flow.connectionIndex,
+                            serverPrefix,
+                            flow.serverGapBytes, flow.serverConflictBytes), profile);
+            if(hasFrame(client.getFrames(), profile.clientAuthenticationTypeIds)
+                    && hasFrame(server.getFrames(), profile.serverHandshakeTypeIds))
+                return true;
+            if(hasConfiguredBusinessWrapper(server.getFrames(), profile)
+                    || hasResolvedWardrobeEvidence(server.getFrames(), client.getFrames(),
+                    profile, null))
+                return true;
+            YkaProtocol.PartialCompactFrame partial = server.getPartialFrame();
+            Set<Long> wardrobeOpcodes = profile.businessOpcodes.get("fashion_info");
+            if(partial != null && hasFrame(server.getFrames(),
+                    profile.serverHandshakeTypeIds)
+                    && (profile.serverBusinessWrapperTypeIds.contains(partial.getTypeId())
+                    || (wardrobeOpcodes != null
+                    && wardrobeOpcodes.contains(partial.getTypeId()))))
+                return true;
+            YkaProtocol.FrameParseResult rawPlaintext =
+                    YkaProtocol.parseCompactFrames(serverPrefix,
+                            "plaintext-content-probe");
+            YkaProtocol.PartialCompactFrame rawPartial = rawPlaintext.getPartial();
+            if(rawPlaintext.getError() == null && rawPartial != null
+                    && rawPartial.getDeclaredLength()
+                    <= (long)flow.serverToClient.length - rawPartial.getOffset())
+                return true;
+            if(rawPlaintext.getError() == null
+                    && hasResolvedWardrobeEvidence(rawPlaintext.getFrames(),
+                    client.getFrames(), profile, null))
+                return true;
+            // Shifted builds can change both the handshake and wrapper opcodes. Two
+            // complete server frames (or one followed by a framed partial) are enough
+            // to justify the bounded full decode; isCandidate still requires a resolved
+            // wardrobe payload before accepting the unknown-port flow.
+            return server.getFrames().size() >= 2
+                    || (!server.getFrames().isEmpty() && partial != null);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(RuntimeException ignoredMalformedPrefix) {
+            return false;
+        }
+    }
+
+    private static JsonObject analyzePreparedInternal(PreparedCapture prepared,
+                                              String poolCatalogJson,
                                               String compactCatalogJson,
                                               YkaCompatibilityProfile profile,
                                               YkaConfigBundle configBundle)
             throws PcapNgException {
-        if(pcapng == null || pcapng.length == 0)
-            throw new PcapNgException("capture is empty");
-        if(pcapng.length > MAX_CAPTURE_BYTES)
-            throw new PcapNgException("capture exceeds 64 MiB");
-
-        PcapCapture capture = PcapNgReader.read(pcapng);
-        List<YkaTcpFlow> observedFlows = YkaTcpReassembler.reassembleAll(capture);
+        if(prepared == null)
+            throw new PcapNgException("prepared capture is missing");
+        checkCancelled();
+        prepared.requireCompatible(profile);
+        List<YkaTcpFlow> observedFlows = prepared.observedFlows;
         ArrayList<YkaTcpFlow> flows = new ArrayList<>();
         ArrayList<YkaProtocol.CompactFrame> serverFrames = new ArrayList<>();
         ArrayList<YkaProtocol.CompactFrame> clientFrames = new ArrayList<>();
+        ArrayList<List<YkaProtocol.CompactFrame>> serverFrameGroups = new ArrayList<>();
+        ArrayList<List<YkaProtocol.CompactFrame>> clientFrameGroups = new ArrayList<>();
         JsonArray flowEvidence = new JsonArray();
+        JsonArray frameEvidence = new JsonArray();
+        int frameEvidenceTotalCount = 0;
         JsonArray decodeErrors = new JsonArray();
+        for(String packetError : prepared.packetErrors) {
+            checkCancelled();
+            addError(decodeErrors, -1, "packet", "packet_skipped", packetError);
+        }
         ArrayList<YkaProtocol.DecodedClientStream> decodedClients = new ArrayList<>();
         ArrayList<YkaProtocol.DecodedServerStream> decodedServers = new ArrayList<>();
         ArrayList<Boolean> flowPartial = new ArrayList<>();
         ArrayList<Boolean> flowDecodeFailed = new ArrayList<>();
+        ArrayList<Boolean> flowRecoverableTrailingTruncation = new ArrayList<>();
+        ArrayList<Boolean> flowCarriesAccountIdentity = new ArrayList<>();
+        ArrayList<Boolean> flowCarriesWardrobeEvidence = new ArrayList<>();
+        Set<Integer> unknownPortProbeFlows = selectUnknownPortProbeFlows(
+                observedFlows, profile);
 
         for(YkaTcpFlow observed : observedFlows) {
-            YkaProtocol.DecodedClientStream client = YkaProtocol.decodeClientStream(
-                    stream(observed.connectionIndex, observed.clientToServer));
-            YkaProtocol.DecodedServerStream server = YkaProtocol.decodeServerStream(
-                    stream(observed.connectionIndex, observed.serverToClient), profile);
-            if(!isCandidate(observed, client, server, profile))
+            checkCancelled();
+            boolean knownServicePort = profile.isKnownServicePort(observed.serverPort);
+            if(!knownServicePort
+                    && !unknownPortProbe(observed, profile, unknownPortProbeFlows))
+                continue;
+            DecodedPair decoded = decodedForFlow(prepared, observed, profile);
+            YkaProtocol.DecodedClientStream client = decoded.client;
+            YkaProtocol.DecodedServerStream server = decoded.server;
+            boolean configuredSignature = !knownServicePort
+                    && hasFrame(client.getFrames(), profile.clientAuthenticationTypeIds)
+                    && hasFrame(server.getFrames(), profile.serverHandshakeTypeIds);
+            boolean carriesWardrobeEvidence = !knownServicePort
+                    && !configuredSignature
+                    && hasResolvedWardrobeEvidence(server.getFrames(), client.getFrames(),
+                    profile, prepared.protobufParseCache());
+            if(!isCandidate(observed, client, server, profile,
+                    carriesWardrobeEvidence))
                 continue;
             int index = flows.size();
             YkaTcpFlow flow = observed;
@@ -121,7 +641,7 @@ public final class YkaCaptureAnalyzer {
             evidence.addProperty("client_port", flow.clientPort);
             evidence.addProperty("server_address", flow.serverAddress);
             evidence.addProperty("server_port", flow.serverPort);
-            boolean knownPort = profile.isKnownServicePort(flow.serverPort);
+            boolean knownPort = knownServicePort;
             evidence.addProperty("known_service_port", knownPort);
             evidence.addProperty("locator", knownPort ? "profile_port" : "protocol_signature");
             evidence.addProperty("client_bytes", flow.clientToServer.length);
@@ -130,19 +650,40 @@ public final class YkaCaptureAnalyzer {
             evidence.addProperty("server_syn_seen", flow.serverSynSeen);
             evidence.addProperty("handshake_complete", flow.handshakeComplete());
             evidence.addProperty("fin_or_reset_seen", flow.finOrResetSeen);
+            evidence.addProperty("client_gap_bytes", flow.clientGapBytes);
+            evidence.addProperty("server_gap_bytes", flow.serverGapBytes);
+            evidence.addProperty("client_conflict_bytes", flow.clientConflictBytes);
+            evidence.addProperty("server_conflict_bytes", flow.serverConflictBytes);
+            evidence.addProperty("last_payload_packet_index", flow.lastPayloadPacketIndex);
+            evidence.addProperty("gap_bytes", flow.gapBytes());
+            evidence.addProperty("conflict_bytes", flow.conflictBytes());
             decodedClients.add(client);
             decodedServers.add(server);
-            boolean partial = !flow.handshakeComplete()
-                    || client.getPartialFrame() != null || server.getPartialFrame() != null;
+            boolean recoverableTrailingTruncation =
+                    server.hasRecoverableTrailingTruncation();
+            // PCAP capture can begin after the TCP handshake. Complete, gap-free compact
+            // frames are still valid evidence; missing SYN packets are diagnostic only.
+            boolean partial = client.getPartialFrame() != null
+                    || (server.getPartialFrame() != null
+                    && !recoverableTrailingTruncation);
             boolean failed = flow.reassemblyError != null
-                    || client.getDecodeError() != null || server.getDecodeError() != null;
+                    || client.getDecodeError() != null
+                    || (server.getDecodeError() != null
+                    && !recoverableTrailingTruncation);
             flowPartial.add(partial);
             flowDecodeFailed.add(failed);
+            flowRecoverableTrailingTruncation.add(recoverableTrailingTruncation);
+            flowCarriesAccountIdentity.add(
+                    hasUniqueClientAuthenticationIdentity(client.getFrames(),
+                            profile.clientAuthenticationTypeIds));
+            flowCarriesWardrobeEvidence.add(carriesWardrobeEvidence);
             evidence.addProperty("client_frames", client.getFrames().size());
             evidence.addProperty("server_frames", server.getFrames().size());
             evidence.addProperty("client_transport", client.getTransportMode());
             evidence.addProperty("server_transport", server.getTransportMode());
             evidence.addProperty("mppc_blocks", server.getMppcBlocks());
+            evidence.addProperty("recoverable_trailing_truncation",
+                    recoverableTrailingTruncation);
 
             if(flow.reassemblyError != null) {
                 addError(decodeErrors, flow.connectionIndex, "tcp", "reassembly_error",
@@ -168,66 +709,159 @@ public final class YkaCaptureAnalyzer {
             flowEvidence.add(evidence);
         }
 
-        // A closed, undecodable connection can be an old game login attempt.  Treat it as
-        // a recovery boundary and discard all business frames before the last such flow;
-        // an open error or an error in the selected suffix remains fatal.
+        // Keep exactly one TCP flow whenever wardrobe content is available. Captures often
+        // start after login, so an older connection may contain an account frame while a
+        // reconnect contains the wardrobe. Never bind or combine those separate sessions.
+        boolean hasIdentityBearingFlow = flowCarriesAccountIdentity.contains(true);
+        int selectedWardrobeFlowIndex = -1;
+        int selectedWardrobePacketIndex = -1;
+        int selectedWardrobeQuality = -1;
+        for(int index = 0; index < flows.size(); index++) {
+            checkCancelled();
+            int wardrobeQuality = resolvedWardrobeQuality(
+                    decodedServers.get(index).getFrames(),
+                    decodedClients.get(index).getFrames(), profile,
+                    prepared.protobufParseCache(), flowPartial.get(index),
+                    flowDecodeFailed.get(index));
+            boolean carriesWardrobe = wardrobeQuality >= 0;
+            flowCarriesWardrobeEvidence.set(index, carriesWardrobe);
+            flowEvidence.get(index).getAsJsonObject().addProperty(
+                    "wardrobe_selection_quality", wardrobeQuality);
+            int lastPacket = flows.get(index).lastPayloadPacketIndex;
+            boolean newerTie = lastPacket > selectedWardrobePacketIndex
+                    || (lastPacket == selectedWardrobePacketIndex
+                    && (selectedWardrobeFlowIndex < 0
+                    || flows.get(index).connectionIndex
+                    > flows.get(selectedWardrobeFlowIndex).connectionIndex));
+            if(carriesWardrobe && (wardrobeQuality > selectedWardrobeQuality
+                    || (wardrobeQuality == selectedWardrobeQuality
+                    && newerTie))) {
+                selectedWardrobeFlowIndex = index;
+                selectedWardrobePacketIndex = lastPacket;
+                selectedWardrobeQuality = wardrobeQuality;
+            }
+        }
+        boolean singleWardrobeSelection = selectedWardrobeFlowIndex >= 0;
+        boolean selectedWardrobeHasIdentity = singleWardrobeSelection
+                && flowCarriesAccountIdentity.get(selectedWardrobeFlowIndex);
         int selectionStart = 0;
         int lastClosedDecodeError = -1;
         boolean unclosedDecodeError = false;
+        ArrayList<Boolean> fatalDecodeFailure = new ArrayList<>(flows.size());
         for(int index = 0; index < flows.size(); index++) {
-            if(!flowDecodeFailed.get(index))
+            checkCancelled();
+            boolean fatal = flowDecodeFailed.get(index) && (singleWardrobeSelection
+                    ? index == selectedWardrobeFlowIndex
+                    : (flowCarriesAccountIdentity.get(index) || !hasIdentityBearingFlow));
+            fatalDecodeFailure.add(fatal);
+            if(!fatal)
                 continue;
             if(flows.get(index).finOrResetSeen)
                 lastClosedDecodeError = index;
             else
                 unclosedDecodeError = true;
         }
-        if(lastClosedDecodeError >= 0)
+        if(singleWardrobeSelection)
+            selectionStart = selectedWardrobeFlowIndex;
+        else if(lastClosedDecodeError >= 0)
             selectionStart = lastClosedDecodeError + 1;
         boolean decoderFailed = unclosedDecodeError;
         boolean transportPartial = false;
+        boolean selectedRecoverableTrailingTruncation = false;
         boolean selectedEvidence = false;
         for(int index = 0; index < flows.size(); index++) {
+            checkCancelled();
             JsonObject evidence = flowEvidence.get(index).getAsJsonObject();
-            boolean selected = index >= selectionStart;
+            boolean unusableNonIdentityFlow = hasIdentityBearingFlow
+                    && !flowCarriesAccountIdentity.get(index)
+                    && (flowDecodeFailed.get(index) || flowPartial.get(index));
+            boolean selected = singleWardrobeSelection
+                    ? index == selectedWardrobeFlowIndex
+                    : index >= selectionStart && !unusableNonIdentityFlow;
             evidence.addProperty("selected_for_analysis", selected);
             if(!selected)
                 continue;
-            if(flowDecodeFailed.get(index))
+            if(fatalDecodeFailure.get(index))
                 decoderFailed = true;
             if(flowPartial.get(index))
                 transportPartial = true;
+            if(flowRecoverableTrailingTruncation.get(index))
+                selectedRecoverableTrailingTruncation = true;
             YkaProtocol.DecodedClientStream client = decodedClients.get(index);
             YkaProtocol.DecodedServerStream server = decodedServers.get(index);
             clientFrames.addAll(client.getFrames());
             serverFrames.addAll(server.getFrames());
+            frameEvidenceTotalCount += addFrameEvidence(frameEvidence,
+                    flows.get(index).connectionIndex, "client_to_server", client.getFrames());
+            frameEvidenceTotalCount += addFrameEvidence(frameEvidence,
+                    flows.get(index).connectionIndex, "server_to_client", server.getFrames());
+            clientFrameGroups.add(client.getFrames());
+            serverFrameGroups.add(server.getFrames());
             selectedEvidence |= !client.getFrames().isEmpty() || !server.getFrames().isEmpty();
         }
         if(lastClosedDecodeError >= 0 && !selectedEvidence)
             decoderFailed = true;
         JsonObject selection = new JsonObject();
         selection.addProperty("stream_start_index", selectionStart);
-        selection.addProperty("discarded_stream_count", selectionStart);
+        selection.addProperty("discarded_stream_count", singleWardrobeSelection
+                ? Math.max(0, flows.size() - 1) : selectionStart);
         selection.addProperty("recovered_after_closed_decode_error", lastClosedDecodeError >= 0);
         selection.addProperty("selected_evidence_present", selectedEvidence);
-        selection.addProperty("boundary_rule", "last_closed_decode_error_suffix");
+        selection.addProperty("selection_basis", singleWardrobeSelection
+                ? selectedWardrobeHasIdentity
+                ? "account_identity_same_flow" : "wardrobe_flow_quality"
+                : hasIdentityBearingFlow
+                ? "account_identity" : "legacy_candidate_flows");
+        selection.addProperty("selected_flow_count",
+                countSelectedFlows(flowEvidence));
+        selection.addProperty("selected_last_payload_packet_index",
+                selectedWardrobePacketIndex);
+        selection.addProperty("selected_wardrobe_quality", selectedWardrobeQuality);
+        selection.addProperty("selection_order", singleWardrobeSelection
+                ? "quality_then_last_payload_packet_index"
+                : "connection_recovery_boundary");
+        selection.addProperty("ignored_non_identity_decode_error_count",
+                countIgnoredDecodeFailures(flowDecodeFailed, fatalDecodeFailure));
+        selection.addProperty("recoverable_trailing_truncation",
+                selectedRecoverableTrailingTruncation);
+        selection.addProperty("boundary_rule",
+                singleWardrobeSelection ? "single_best_wardrobe_flow"
+                        : "last_closed_identity_decode_error_suffix");
 
-        YkaContentResolver.Result resolved = YkaContentResolver.resolve(serverFrames, clientFrames, profile);
-        JsonObject report = YkaBusiness.analyze(resolved.serverFrames, resolved.clientFrames);
+        checkCancelled();
+        YkaContentResolver.Result resolved = YkaContentResolver.resolveByFlow(
+                serverFrameGroups, clientFrameGroups, profile,
+                prepared.protobufParseCache());
+        checkCancelled();
+        JsonObject report = prepared.businessReport(resolved.serverFrames, resolved.clientFrames);
+        checkCancelled();
         report.addProperty("opcode_resolution", resolved.mode);
         JsonArray observedOpcodes = new JsonArray();
         List<Long> sortedObservedOpcodes = new ArrayList<>(resolved.observedOpcodes);
+        checkCancelled();
         Collections.sort(sortedObservedOpcodes);
-        for(Long opcode : sortedObservedOpcodes) observedOpcodes.add(opcode);
+        checkCancelled();
+        for(Long opcode : sortedObservedOpcodes) {
+            checkCancelled();
+            observedOpcodes.add(opcode);
+        }
         report.add("observed_opcodes", observedOpcodes);
         JsonArray ambiguousOpcodes = new JsonArray();
         List<Long> sortedAmbiguousOpcodes =
                 new ArrayList<>(resolved.ambiguousObservedOpcodes);
+        checkCancelled();
         Collections.sort(sortedAmbiguousOpcodes);
-        for(Long opcode : sortedAmbiguousOpcodes) ambiguousOpcodes.add(opcode);
+        checkCancelled();
+        for(Long opcode : sortedAmbiguousOpcodes) {
+            checkCancelled();
+            ambiguousOpcodes.add(opcode);
+        }
         report.add("ambiguous_observed_opcodes", ambiguousOpcodes);
         JsonArray opcodeMap = new JsonArray();
         for(YkaContentResolver.ResolutionEvidence resolution : resolved.resolutions) {
+            checkCancelled();
+            if(opcodeMap.size() >= MAX_OPCODE_EVIDENCE)
+                continue;
             JsonObject entry = new JsonObject();
             entry.addProperty("semantic", resolution.semanticOpcode);
             entry.addProperty("outer_opcode", resolution.observedOuterOpcode);
@@ -236,8 +870,15 @@ public final class YkaCaptureAnalyzer {
             opcodeMap.add(entry);
         }
         report.add("observed_opcode_map", opcodeMap);
-        JsonObject captureEvidence = captureEvidence(pcapng, capture, observedFlows, flows,
-                serverFrames, clientFrames, flowEvidence, decodeErrors);
+        report.addProperty("observed_opcode_map_total_count", resolved.resolutions.size());
+        report.addProperty("observed_opcode_map_included_count", opcodeMap.size());
+        report.addProperty("observed_opcode_map_truncated_count",
+                Math.max(0, resolved.resolutions.size() - opcodeMap.size()));
+        report.addProperty("observed_opcode_map_truncated",
+                resolved.resolutions.size() > opcodeMap.size());
+        JsonObject captureEvidence = captureEvidence(prepared, observedFlows, flows,
+                serverFrames, clientFrames, flowEvidence, decodeErrors,
+                frameEvidence, frameEvidenceTotalCount);
         captureEvidence.addProperty("compatibility_profile_id", profile.profileId);
         captureEvidence.addProperty("compatibility_parser_version", profile.parserVersion);
         captureEvidence.addProperty("expected_catalog_bundle_id", profile.catalogBundleId);
@@ -248,8 +889,21 @@ public final class YkaCaptureAnalyzer {
                     configBundle.signedPayloadSha256());
         }
         captureEvidence.add("analysis_selection", selection);
+        YkaProtocol.ProtobufParseCache protobufCache = prepared.protobufParseCache();
+        captureEvidence.addProperty("protobuf_cache_hits", protobufCache.hitCount());
+        captureEvidence.addProperty("protobuf_cache_misses", protobufCache.missCount());
+        captureEvidence.addProperty("protobuf_cache_parsed_varint_count",
+                protobufCache.parsedVarintCount());
+        captureEvidence.addProperty("protobuf_cache_entries", protobufCache.size());
+        captureEvidence.addProperty("protobuf_cache_input_bytes", protobufCache.inputBytes());
+        captureEvidence.addProperty("protobuf_cache_retained_bytes",
+                protobufCache.retainedBytes());
+        captureEvidence.addProperty("business_cache_entries", prepared.businessCacheSize());
+        captureEvidence.addProperty("business_cache_hits", prepared.businessCacheHits());
+        captureEvidence.addProperty("business_cache_builds", prepared.businessCacheBuilds());
         report.add("capture", captureEvidence);
-        JsonObject accountIdentity = accountIdentityEvidence(clientFrames);
+        JsonObject accountIdentity = accountIdentityEvidence(clientFrames,
+                profile.clientAuthenticationTypeIds);
         report.add("account_identity", accountIdentity);
 
         if(flows.isEmpty()) {
@@ -274,6 +928,7 @@ public final class YkaCaptureAnalyzer {
             addUnavailableCatalogs(report, "catalog JSON was not supplied");
         } else {
             try {
+                checkCancelled();
                 YkaCatalogBundle catalogs = configBundle == null
                         ? YkaCatalogBundle.load(poolCatalogJson, compactCatalogJson)
                         : YkaCatalogBundle.load(configBundle);
@@ -281,6 +936,7 @@ public final class YkaCaptureAnalyzer {
                     throw new IllegalArgumentException(
                             "compatibility profile catalog bundle does not match loaded catalog");
                 catalogs.enrich(report);
+                checkCancelled();
                 normalizeWardrobeCounts(report);
                 catalogLoaded = true;
             } catch(RuntimeException error) {
@@ -306,47 +962,95 @@ public final class YkaCaptureAnalyzer {
         boolean transportComplete = !transportPartial && framesObserved;
         boolean catalogCompatible = catalogLoaded && catalogMatchesWardrobe(wardrobe);
         boolean drawEvidenceNonConflicting = drawEvidenceNonConflicting(coverage);
-        boolean accountIdentityConsistent = "observed_present".equals(
-                stringValue(accountIdentity, "status"));
+        String accountIdentityStatus = stringValue(accountIdentity, "status");
+        boolean accountIdentityConsistent = !"conflict".equals(accountIdentityStatus);
         boolean opcodeMappingUnambiguous = resolved.ambiguousObservedOpcodes.isEmpty();
+        boolean opcodeMappingValidated =
+                !"profile_unvalidated".equals(resolved.mode);
 
         ArrayList<String> blockers = new ArrayList<>();
+        ArrayList<String> limitations = new ArrayList<>();
+        if(selectedRecoverableTrailingTruncation)
+            limitations.add("capture_ended_mid_mppc_tail_after_complete_frames");
         if(!transportComplete)
             blockers.add("transport_capture_incomplete");
         if(!wardrobeSnapshotComplete || !wardrobeStatusUsable)
             blockers.add("wardrobe_snapshot_incomplete");
         if(!standardWardrobeComplete)
             blockers.add("standard_wardrobe_incomplete");
-        if(!shotComplete)
-            blockers.add("shot_src_snapshot_incomplete");
         if(!catalogCompatible)
             blockers.add("catalog_metadata_unavailable_or_incompatible");
         if(!drawEvidenceNonConflicting)
             blockers.add("draw_evidence_conflicted_or_incomplete");
-        if(!accountIdentityConsistent)
-            blockers.add("account_identity_missing_or_conflicted");
+        if("conflict".equals(accountIdentityStatus))
+            blockers.add("account_identity_conflicted");
+        else if(!"observed_present".equals(accountIdentityStatus))
+            limitations.add("account_identity_unobserved");
         if(!opcodeMappingUnambiguous)
             blockers.add("opcode_mapping_ambiguous");
+        if(!opcodeMappingValidated)
+            blockers.add("opcode_mapping_unvalidated");
 
-        String status = blockers.isEmpty() ? "readable" : "partial";
+        // Photo metadata does not change the ownership proof, but the current import
+        // schema represents a missing draw snapshot as 0. Keep an unobserved draw
+        // snapshot report-only so unknown data can never become a destructive zero.
+        if(!photoComplete)
+            limitations.add("photo_snapshot_incomplete");
+        boolean drawSnapshotUnobserved = drawEvidenceUnobserved(coverage);
+        if(drawSnapshotUnobserved) {
+            limitations.add("draw_count_unobserved");
+            blockers.add("draw_count_unobserved");
+        }
+
+        // The current import schema has no unknown state for backgrounds. An incomplete
+        // 740 snapshot would turn an unknown background into unowned, so it remains
+        // report-only even though it is not part of the standard wardrobe snapshot.
+        if(!shotComplete) {
+            limitations.add("shot_src_snapshot_incomplete");
+            blockers.add("shot_src_snapshot_incomplete");
+            blockers.add("background_ownership_unknown");
+        }
+
+        String dataQuality = blockers.isEmpty()
+                ? (limitations.isEmpty() ? "COMPLETE" : "DEGRADED_SAFE")
+                : "REPORT_ONLY";
+        // Legacy consumers only understand readable/export_allowed. Keep that pair
+        // true exactly when the new policy says an import can be emitted safely.
+        String status = "REPORT_ONLY".equals(dataQuality) ? "partial" : "readable";
         addVerdict(report, status, transportComplete, wardrobeSnapshotComplete,
                 standardWardrobeComplete, photoComplete, shotComplete, catalogCompatible,
-                drawEvidenceNonConflicting, blockers);
+                drawEvidenceNonConflicting, blockers, limitations, dataQuality);
         object(object(report, "verdict"), "requirements").addProperty(
                 "account_identity_consistent", accountIdentityConsistent);
         object(object(report, "verdict"), "requirements").addProperty(
+                "account_identity_observed", "observed_present".equals(accountIdentityStatus));
+        object(object(report, "verdict"), "requirements").addProperty(
+                "account_identity_required", false);
+        object(object(report, "verdict"), "requirements").addProperty(
                 "opcode_mapping_unambiguous", opcodeMappingUnambiguous);
+        object(object(report, "verdict"), "requirements").addProperty(
+                "opcode_mapping_validated", opcodeMappingValidated);
+        object(object(report, "verdict"), "requirements").addProperty(
+                "draw_snapshot_observed", !drawSnapshotUnobserved);
         object(object(report, "verdict"), "requirements").addProperty(
                 "photo_snapshot_required", false);
         return report;
     }
 
-    /** Produce an auditable error report without turning unreadable input into absence. */
-    public static JsonObject instrumentationUnreadable(Throwable error) {
-        return instrumentationUnreadable(error, null);
+    private static void checkCancelled() {
+        if(Thread.currentThread().isInterrupted())
+            throw new CancellationException("YKA analysis cancelled");
     }
 
-    private static JsonObject instrumentationUnreadable(Throwable error, byte[] captureBytes) {
+    /** Produce an auditable error report without turning unreadable input into absence. */
+    public static JsonObject instrumentationUnreadable(Throwable error) {
+        return instrumentationUnreadable(error, null, 0, null);
+    }
+
+    private static JsonObject instrumentationUnreadable(Throwable error,
+                                                        byte[] captureBytes,
+                                                        int captureLength,
+                                                        String captureSha256) {
         JsonObject report = new JsonObject();
         report.addProperty("schema_version", 1);
         JsonObject coverage = new JsonObject();
@@ -359,11 +1063,13 @@ public final class YkaCaptureAnalyzer {
         coverage.add("wardrobe_presence", wardrobe);
         report.add("data_coverage", coverage);
         report.add("wardrobe_presence", wardrobe);
-        if(captureBytes != null) {
+        if(captureBytes != null
+                || validPrecomputedCaptureShaOrNull(captureSha256) != null) {
             JsonObject capture = new JsonObject();
             capture.addProperty("format", "unknown_or_invalid");
-            capture.addProperty("size_bytes", captureBytes.length);
-            capture.addProperty("sha256", sha256(captureBytes));
+            capture.addProperty("size_bytes", captureLength);
+            capture.addProperty("sha256", captureSha(
+                    captureBytes, captureLength, captureSha256));
             report.add("capture", capture);
         }
         return markInstrumentationUnreadable(report,
@@ -403,10 +1109,31 @@ public final class YkaCaptureAnalyzer {
                                    boolean catalogCompatible,
                                    boolean drawEvidenceNonConflicting,
                                    List<String> blockers) {
+        addVerdict(report, status, transportComplete, wardrobeSnapshotComplete,
+                standardWardrobeComplete, photoComplete, shotSrcComplete,
+                catalogCompatible, drawEvidenceNonConflicting, blockers,
+                Collections.emptyList(), "REPORT_ONLY");
+    }
+
+    private static void addVerdict(JsonObject report, String status,
+                                   boolean transportComplete,
+                                   boolean wardrobeSnapshotComplete,
+                                   boolean standardWardrobeComplete,
+                                   boolean photoComplete, boolean shotSrcComplete,
+                                   boolean catalogCompatible,
+                                   boolean drawEvidenceNonConflicting,
+                                   List<String> blockers, List<String> limitations,
+                                   String dataQuality) {
+        boolean exportAllowed = "COMPLETE".equals(dataQuality)
+                || "DEGRADED_SAFE".equals(dataQuality);
         report.addProperty("analysis_status", status);
-        report.addProperty("export_allowed", "readable".equals(status));
+        report.addProperty("export_allowed", exportAllowed);
         JsonObject verdict = new JsonObject();
         verdict.addProperty("status", status);
+        verdict.addProperty("data_quality", dataQuality);
+        verdict.addProperty("export_policy", exportAllowed
+                ? ("COMPLETE".equals(dataQuality) ? "FULL" : "SAFE_DEGRADED")
+                : "REPORT_ONLY");
         JsonObject requirements = new JsonObject();
         requirements.addProperty("transport_complete", transportComplete);
         requirements.addProperty("wardrobe_snapshot_complete", wardrobeSnapshotComplete);
@@ -418,27 +1145,38 @@ public final class YkaCaptureAnalyzer {
                 drawEvidenceNonConflicting);
         verdict.add("requirements", requirements);
         JsonArray blockerArray = new JsonArray();
-        for(String blocker : blockers)
+        for(String blocker : blockers) {
+            checkCancelled();
             blockerArray.add(blocker);
+        }
         verdict.add("blockers", blockerArray);
+        JsonArray limitationArray = new JsonArray();
+        for(String limitation : limitations) {
+            checkCancelled();
+            limitationArray.add(limitation);
+        }
+        verdict.add("limitations", limitationArray);
         report.add("verdict", verdict);
     }
 
-    private static JsonObject captureEvidence(byte[] pcapng, PcapCapture capture,
+    private static JsonObject captureEvidence(PreparedCapture prepared,
                                               List<YkaTcpFlow> observedFlows,
                                               List<YkaTcpFlow> candidateFlows,
                                               List<YkaProtocol.CompactFrame> serverFrames,
                                               List<YkaProtocol.CompactFrame> clientFrames,
                                               JsonArray flowEvidence,
-                                              JsonArray decodeErrors) {
+                                              JsonArray decodeErrors,
+                                              JsonArray frameEvidence,
+                                              int frameEvidenceTotalCount) {
         JsonObject evidence = new JsonObject();
         evidence.addProperty("format", "pcapng");
         evidence.addProperty("link_type", "DLT_RAW");
-        evidence.addProperty("size_bytes", pcapng.length);
-        evidence.addProperty("sha256", sha256(pcapng));
-        evidence.addProperty("packet_count", capture.packets.size());
+        evidence.addProperty("size_bytes", prepared.captureLength);
+        evidence.addProperty("sha256", prepared.captureSha256);
+        evidence.addProperty("packet_count", prepared.packetCount);
         int legacyPortFlows = 0;
         for(YkaTcpFlow flow : candidateFlows) {
+            checkCancelled();
             if(flow.serverPort == YkaProtocol.GAME_SERVICE_PORT)
                 legacyPortFlows++;
         }
@@ -448,33 +1186,200 @@ public final class YkaCaptureAnalyzer {
         evidence.addProperty("port_9227_flow_count", legacyPortFlows);
         evidence.addProperty("server_frame_count", serverFrames.size());
         evidence.addProperty("client_frame_count", clientFrames.size());
+        int includedFrameCount = frameEvidence.size();
+        evidence.addProperty("frame_evidence_total_count", frameEvidenceTotalCount);
+        evidence.addProperty("frame_evidence_included_count", includedFrameCount);
+        evidence.addProperty("frame_evidence_truncated_count",
+                Math.max(0, frameEvidenceTotalCount - includedFrameCount));
+        evidence.addProperty("frame_evidence_truncated",
+                frameEvidenceTotalCount > includedFrameCount);
         evidence.add("flows", flowEvidence);
+        evidence.add("frames", frameEvidence);
         evidence.add("decode_errors", decodeErrors);
         return evidence;
+    }
+
+    private static int addFrameEvidence(JsonArray output, int streamId,
+                                        String direction,
+                                        List<YkaProtocol.CompactFrame> frames) {
+        int total = frames.size();
+        for(YkaProtocol.CompactFrame frame : frames) {
+            checkCancelled();
+            if(output.size() >= MAX_FRAME_EVIDENCE)
+                continue;
+            byte[] payload = frame.getPayload();
+            JsonObject value = new JsonObject();
+            value.addProperty("stream_id", streamId);
+            value.addProperty("direction", direction);
+            value.addProperty("offset", frame.getOffset());
+            value.addProperty("type_id", frame.getTypeId());
+            value.addProperty("declared_length", frame.getDeclaredLength());
+            value.addProperty("payload_length", payload.length);
+            value.addProperty("payload_sha256", sha256(payload));
+            value.addProperty("transport", frame.getTransport());
+            output.add(value);
+        }
+        return total;
     }
 
     private static boolean isCandidate(YkaTcpFlow flow,
                                        YkaProtocol.DecodedClientStream client,
                                        YkaProtocol.DecodedServerStream server,
-                                       YkaCompatibilityProfile profile) {
-        if(profile.isKnownServicePort(flow.serverPort))
-            return true;
+                                       YkaCompatibilityProfile profile,
+                                       boolean carriesWardrobeEvidence) {
+        if(profile.isKnownServicePort(flow.serverPort)) {
+            return !client.getFrames().isEmpty() || !server.getFrames().isEmpty()
+                    || client.getPartialFrame() != null || server.getPartialFrame() != null
+                    || client.getDecodeError() != null || server.getDecodeError() != null
+                    || flow.reassemblyError != null;
+        }
         if(!flow.handshakeComplete() || flow.reassemblyError != null)
             return false;
-        if(client.getPartialFrame() != null || server.getPartialFrame() != null
-                || client.getDecodeError() != null || server.getDecodeError() != null)
+        boolean recoverableTrailingTruncation =
+                server.hasRecoverableTrailingTruncation();
+        if(client.getPartialFrame() != null
+                || (server.getPartialFrame() != null
+                && !recoverableTrailingTruncation)
+                || client.getDecodeError() != null
+                || (server.getDecodeError() != null
+                && !recoverableTrailingTruncation))
             return false;
         if(hasFrame(client.getFrames(), profile.clientAuthenticationTypeIds)
                 && hasFrame(server.getFrames(), profile.serverHandshakeTypeIds)) return true;
-        YkaContentResolver.Result inferred = YkaContentResolver.resolve(server.getFrames(),
-                client.getFrames(), profile);
-        return !inferred.serverFrames.isEmpty()
-                && hasUniqueClientAuthenticationIdentity(client.getFrames());
+        return carriesWardrobeEvidence;
+    }
+
+    private static boolean hasResolvedWardrobeEvidence(
+            List<YkaProtocol.CompactFrame> serverFrames,
+            List<YkaProtocol.CompactFrame> clientFrames,
+            YkaCompatibilityProfile profile,
+            YkaProtocol.ProtobufParseCache cache) {
+        try {
+            YkaContentResolver.Result inferred = YkaContentResolver.resolve(
+                    serverFrames, clientFrames, profile, cache);
+            for(YkaProtocol.CompactFrame frame : inferred.serverFrames) {
+                checkCancelled();
+                if(frame.getTypeId() == YkaBusiness.FASHION_INFO)
+                    return true;
+            }
+            return false;
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(RuntimeException ignoredMalformedFlow) {
+            return false;
+        }
+    }
+
+    /**
+     * Ranks same-capture wardrobe flows without combining their contents. The primary
+     * signal is a complete wardrobe snapshot plus its terminal acknowledgement; clean
+     * transport and the other export-bearing snapshots make an older complete reconnect
+     * beat a newer connection that only delivered an initial wardrobe fragment.
+     */
+    private static int resolvedWardrobeQuality(
+            List<YkaProtocol.CompactFrame> serverFrames,
+            List<YkaProtocol.CompactFrame> clientFrames,
+            YkaCompatibilityProfile profile,
+            YkaProtocol.ProtobufParseCache cache,
+            boolean transportPartial,
+            boolean decodeFailed) {
+        try {
+            YkaContentResolver.Result inferred = YkaContentResolver.resolve(
+                    serverFrames, clientFrames, profile, cache);
+            boolean wardrobe = false;
+            boolean terminalCursor = false;
+            boolean terminalAck = false;
+            boolean drawCount = false;
+            boolean shotUnlocks = false;
+            boolean photoInfo = false;
+            boolean diyWardrobe = false;
+            for(YkaProtocol.CompactFrame frame : inferred.serverFrames) {
+                checkCancelled();
+                long typeId = frame.getTypeId();
+                if(typeId == YkaBusiness.FASHION_INFO) {
+                    wardrobe = true;
+                    YkaProtocol.ProtobufParseResult parsed = cache == null
+                            ? YkaProtocol.parseProtobuf(frame.getPayload())
+                            : cache.parse(frame.getPayload());
+                    if(parsed.isComplete()
+                            && !YkaProtocol.protobufVarints(parsed, 32).isEmpty()
+                            && YkaProtocol.protobufVarints(parsed, 32)
+                            .get(0).signum() == 0)
+                        terminalCursor = true;
+                } else if(typeId == YkaBusiness.DIY_FASHION_DATA) {
+                    diyWardrobe = true;
+                } else if(typeId == YkaBusiness.PHOTO_INFO) {
+                    photoInfo = true;
+                } else if(typeId == YkaBusiness.LUCKYDRAW_OPERATE_RE) {
+                    drawCount = true;
+                } else if(typeId == YkaBusiness.PHOTO_OPERATE_RE) {
+                    shotUnlocks = true;
+                }
+            }
+            if(!wardrobe)
+                return -1;
+            for(YkaProtocol.CompactFrame frame : inferred.clientFrames) {
+                checkCancelled();
+                if(frame.getTypeId() != YkaBusiness.FASHION_INFO_ACK)
+                    continue;
+                YkaProtocol.ProtobufParseResult parsed = cache == null
+                        ? YkaProtocol.parseProtobuf(frame.getPayload())
+                        : cache.parse(frame.getPayload());
+                if(parsed.isComplete()
+                        && !YkaProtocol.protobufVarints(parsed, 2).isEmpty()
+                        && YkaProtocol.protobufVarints(parsed, 2)
+                        .get(0).signum() == 0) {
+                    terminalAck = true;
+                    break;
+                }
+            }
+            boolean clean = !transportPartial && !decodeFailed;
+            boolean exportCore = clean && terminalCursor && terminalAck
+                    && drawCount && shotUnlocks;
+            int quality = 1;
+            if(exportCore) quality += 1_000_000;
+            if(terminalCursor) quality += 100_000;
+            if(terminalAck) quality += 50_000;
+            if(drawCount) quality += 25_000;
+            if(shotUnlocks) quality += 25_000;
+            if(!decodeFailed) quality += 10_000;
+            if(!transportPartial) quality += 10_000;
+            if(photoInfo) quality += 1_000;
+            if(diyWardrobe) quality += 1_000;
+            return quality;
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(RuntimeException ignoredMalformedFlow) {
+            return -1;
+        }
+    }
+
+    private static int countSelectedFlows(JsonArray flowEvidence) {
+        int count = 0;
+        for(JsonElement element : flowEvidence) {
+            checkCancelled();
+            JsonObject flow = element.getAsJsonObject();
+            if(booleanValue(flow, "selected_for_analysis"))
+                count++;
+        }
+        return count;
+    }
+
+    private static int countIgnoredDecodeFailures(List<Boolean> failures,
+                                                  List<Boolean> fatalFailures) {
+        int count = 0;
+        for(int index = 0; index < failures.size(); index++) {
+            checkCancelled();
+            if(failures.get(index) && !fatalFailures.get(index))
+                count++;
+        }
+        return count;
     }
 
     private static boolean hasFrame(List<YkaProtocol.CompactFrame> frames,
                                     Set<Long> typeIds) {
         for(YkaProtocol.CompactFrame frame : frames) {
+            checkCancelled();
             if(typeIds.contains(frame.getTypeId()))
                 return true;
         }
@@ -482,12 +1387,14 @@ public final class YkaCaptureAnalyzer {
     }
 
     private static JsonObject accountIdentityEvidence(
-            List<YkaProtocol.CompactFrame> clientFrames) {
+            List<YkaProtocol.CompactFrame> clientFrames,
+            Set<Long> authenticationTypeIds) {
         Set<String> identities = new LinkedHashSet<>();
         Set<Long> frameTypes = new LinkedHashSet<>();
         List<AccountIdentityObservation> observations = clientAuthenticationIdentities(
-                clientFrames);
+                clientFrames, authenticationTypeIds);
         for(AccountIdentityObservation observation : observations) {
+            checkCancelled();
             identities.add(observation.identity);
             frameTypes.add(observation.frameType);
         }
@@ -514,28 +1421,37 @@ public final class YkaCaptureAnalyzer {
         evidence.addProperty("server_id", matcher.group(3));
         evidence.addProperty("evidence_strength", "framed_client_authentication");
         JsonArray authenticationFrameTypes = new JsonArray();
-        for(Long frameType : frameTypes)
+        for(Long frameType : frameTypes) {
+            checkCancelled();
             authenticationFrameTypes.add(frameType);
+        }
         evidence.add("authentication_frame_types", authenticationFrameTypes);
-        if(frameTypes.size() == 1)
-            evidence.addProperty("authentication_frame_type", frameTypes.iterator().next());
         evidence.addProperty("fingerprint_sha256", sha256(
                 canonical.getBytes(StandardCharsets.US_ASCII)));
         return evidence;
     }
 
     private static boolean hasUniqueClientAuthenticationIdentity(
-            List<YkaProtocol.CompactFrame> frames) {
+            List<YkaProtocol.CompactFrame> frames,
+            Set<Long> authenticationTypeIds) {
         Set<String> identities = new LinkedHashSet<>();
-        for(AccountIdentityObservation observation : clientAuthenticationIdentities(frames))
+        for(AccountIdentityObservation observation : clientAuthenticationIdentities(
+                frames, authenticationTypeIds)) {
+            checkCancelled();
             identities.add(observation.identity);
+        }
         return identities.size() == 1;
     }
 
     private static List<AccountIdentityObservation> clientAuthenticationIdentities(
-            List<YkaProtocol.CompactFrame> frames) {
+            List<YkaProtocol.CompactFrame> frames,
+            Set<Long> authenticationTypeIds) {
         List<AccountIdentityObservation> observations = new ArrayList<>();
         for(YkaProtocol.CompactFrame frame : frames) {
+            checkCancelled();
+            if(authenticationTypeIds == null
+                    || !authenticationTypeIds.contains(frame.getTypeId()))
+                continue;
             byte[] payload = frame.getPayload();
             try {
                 YkaProtocol.CompactUIntRead identityLength = YkaProtocol.readCompactUInt(
@@ -573,6 +1489,7 @@ public final class YkaCaptureAnalyzer {
             return;
         int standardCount = 0;
         for(JsonElement element : fashionsElement.getAsJsonArray()) {
+            checkCancelled();
             if(!element.isJsonObject())
                 continue;
             JsonElement kind = element.getAsJsonObject().get("kind");
@@ -613,6 +1530,14 @@ public final class YkaCaptureAnalyzer {
             return false;
         return !booleanValue(draw, "snapshot_observed")
                 || booleanValue(draw, "snapshot_complete");
+    }
+
+    private static boolean drawEvidenceUnobserved(JsonObject coverage) {
+        JsonObject draw = objectOrNull(coverage, "draw_count");
+        if(draw == null)
+            return true;
+        return !booleanValue(draw, "snapshot_observed")
+                && !conflictingEvidenceStatus(stringValue(draw, "status"));
     }
 
     private static boolean conflictingEvidenceStatus(String status) {
@@ -663,9 +1588,80 @@ public final class YkaCaptureAnalyzer {
         report.add("catalogs", catalogs);
     }
 
-    private static YkaProtocol.TcpReassembly stream(int id, byte[] payload) {
-        return new YkaProtocol.TcpReassembly(id, 0, payload,
-                payload.length == 0 ? 0 : 1, 0, 0);
+    private static YkaProtocol.TcpReassembly stream(int id, byte[] payload,
+                                                    long gapBytes,
+                                                    long conflictBytes) {
+        return YkaProtocol.TcpReassembly.adoptReassembledStream(id, 0, payload,
+                payload.length == 0 ? 0 : 1, gapBytes, conflictBytes);
+    }
+
+    static String businessContentKey(List<YkaProtocol.CompactFrame> serverFrames,
+                                     List<YkaProtocol.CompactFrame> clientFrames) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            updateBusinessContentKey(digest, (byte) 1, serverFrames);
+            updateBusinessContentKey(digest, (byte) 2, clientFrames);
+            byte[] value = digest.digest();
+            StringBuilder output = new StringBuilder(value.length * 2);
+            for(byte item : value)
+                output.append(String.format(Locale.ROOT, "%02X", item & 0xFF));
+            return output.toString();
+        } catch(NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 is unavailable", error);
+        }
+    }
+
+    private static void updateBusinessContentKey(MessageDigest digest, byte direction,
+                                                  List<YkaProtocol.CompactFrame> frames) {
+        digest.update(direction);
+        if(frames == null) {
+            updateBusinessContentKeyLong(digest, 0);
+            return;
+        }
+        updateBusinessContentKeyLong(digest, frames.size());
+        for(YkaProtocol.CompactFrame frame : frames) {
+            updateBusinessContentKeyLong(digest, frame.getOffset());
+            updateBusinessContentKeyLong(digest, frame.getTypeId());
+            String transportValue = frame.getTransport() == null ? "" : frame.getTransport();
+            byte[] transport = transportValue.getBytes(StandardCharsets.UTF_8);
+            updateBusinessContentKeyLong(digest, transport.length);
+            digest.update(transport);
+            byte[] payload = frame.getPayload();
+            updateBusinessContentKeyLong(digest, payload.length);
+            digest.update(payload);
+        }
+    }
+
+    private static void updateBusinessContentKeyLong(MessageDigest digest, long value) {
+        for(int shift = 56; shift >= 0; shift -= 8)
+            digest.update((byte) (value >>> shift));
+    }
+
+    /**
+     * Fork only containers known to be mutated after business decoding. Large arrays
+     * such as wardrobe fashions and immutable evidence objects remain shared.
+     */
+    private static JsonObject forkBusinessReport(JsonObject base) {
+        JsonObject report = shallowCopy(base);
+        JsonObject coverage = shallowCopy(object(base, "data_coverage"));
+        JsonObject wardrobe = shallowCopy(object(base, "wardrobe_presence"));
+        JsonObject lottery = shallowCopy(object(base, "lottery"));
+        JsonObject drawCount = shallowCopy(object(lottery, "draw_count"));
+        coverage.add("wardrobe_presence", wardrobe);
+        coverage.add("draw_count", drawCount);
+        lottery.add("draw_count", drawCount);
+        report.add("data_coverage", coverage);
+        report.add("wardrobe_presence", wardrobe);
+        report.add("lottery", lottery);
+        return report;
+    }
+
+    private static JsonObject shallowCopy(JsonObject source) {
+        JsonObject copy = new JsonObject();
+        if(source != null)
+            for(Map.Entry<String, JsonElement> entry : source.entrySet())
+                copy.add(entry.getKey(), entry.getValue());
+        return copy;
     }
 
     private static void addError(JsonArray errors, int streamId, String direction,
@@ -723,9 +1719,42 @@ public final class YkaCaptureAnalyzer {
                 ? error.getClass().getSimpleName() : message;
     }
 
+    public static String captureSha256(byte[] captureBytes) {
+        return captureSha256(captureBytes,
+                captureBytes == null ? 0 : captureBytes.length);
+    }
+
+    public static String captureSha256(byte[] captureBytes, int captureLength) {
+        if(captureBytes == null)
+            throw new IllegalArgumentException("capture is null");
+        if(captureLength < 0 || captureLength > captureBytes.length)
+            throw new IllegalArgumentException("capture length is outside input");
+        return sha256(captureBytes, captureLength);
+    }
+
+    private static String captureSha(byte[] captureBytes, int captureLength,
+                                     String precomputedCaptureSha256) {
+        if(precomputedCaptureSha256 == null)
+            return sha256(captureBytes, captureLength);
+        if(!precomputedCaptureSha256.matches("[0-9A-F]{64}"))
+            throw new IllegalArgumentException(
+                    "precomputed capture SHA-256 is invalid");
+        return precomputedCaptureSha256;
+    }
+
+    private static String validPrecomputedCaptureShaOrNull(String value) {
+        return value != null && value.matches("[0-9A-F]{64}") ? value : null;
+    }
+
     private static String sha256(byte[] bytes) {
+        return sha256(bytes, bytes.length);
+    }
+
+    private static String sha256(byte[] bytes, int length) {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            MessageDigest messageDigest = MessageDigest.getInstance("SHA-256");
+            messageDigest.update(bytes, 0, length);
+            byte[] digest = messageDigest.digest();
             StringBuilder output = new StringBuilder(digest.length * 2);
             for(byte value : digest)
                 output.append(String.format(Locale.ROOT, "%02X", value & 0xFF));

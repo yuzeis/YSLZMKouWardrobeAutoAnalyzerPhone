@@ -25,7 +25,7 @@
     "lottery_pool_id": "first three active lottery_cfg suit_id values matched uniquely to the release suite_id, plus explicit legacy exceptions",
     "lottery_count_basis": "148 = 142 unique suite matches + 6 current-version special exceptions, including lx29/pp29 in pool 82",
     "background_scene_id": "unique OCR-to-installed lock name, or explicit manual confirmation",
-    "background_shot_src_id": "command-740 tmp_id values derived from each scene lock row's unlock_way target; client relevance_unlock aliases are included after resolving their unlock_way targets",
+    "background_shot_src_id": "command-740 op_type=1 tmp_id values are matched directly to shot_cfg.Scene lock_id values after restricting the candidate set to Scene rows; unlock_way targets are prerequisites only and never background identities",
     "background_ownership": "command 740 op_type=1 field6 tmp_id directly equals the shot_cfg.Scene lock_id; command 637 contains portrait IDs and is excluded from background ownership"
   },
   "pool_count": 329,
@@ -51,17 +51,293 @@
         "suite_name": "修罗归鞘",
         "suite_resolution": "pool_name_unique_suite_substring"
       },
-      "piece_fashion_ids": [],
-      "piece_mapping_confidence": "unmapped",
+      "piece_fashion_ids": [
+        12585,
+        12321,
+        13470,
+        13860,
+        13513,
+        13893,
+        13876,
+        13897,
+        13823,
+        13149,
+        13990,
+        13493,
+        13515,
+        13488
+      ],
+      "piece_mapping_confidence": "verified_complete",
       "piece_mapping_evidence": {
-        "basis": "none"
+        "basis": "fashion_suite_membership_and_verified_part_order",
+        "fashion_names": [
+          "天地塑心",
+          "修罗归鞘",
+          "九州伏甲",
+          "孤修踏霜",
+          "炼骨长川",
+          "业火归尘",
+          "赤语漫途",
+          "敕诫诸天",
+          "赤霜御风",
+          "破妄斩因",
+          "乾坤一肃",
+          "征魄衔旌",
+          "燃影不灭",
+          "英魂引归"
+        ],
+        "mapped_count": 14,
+        "expected_count": 14,
+        "suite_id": 33670,
+        "suite_name": "修罗归鞘",
+        "suite_resolution": "current_game_catalog_and_pool_image"
       },
-      "piece_marks": [],
+      "piece_marks": [
+        {
+          "slot_index": 0,
+          "fashion_ids": [
+            12585
+          ],
+          "fashion_name": "天地塑心",
+          "part": "发型",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 1,
+          "fashion_ids": [
+            12321
+          ],
+          "fashion_name": "修罗归鞘",
+          "part": "连衣裙",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 2,
+          "fashion_ids": [
+            13470
+          ],
+          "fashion_name": "九州伏甲",
+          "part": "外套",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 3,
+          "fashion_ids": [
+            13860
+          ],
+          "fashion_name": "孤修踏霜",
+          "part": "袜子",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 4,
+          "fashion_ids": [
+            13513
+          ],
+          "fashion_name": "炼骨长川",
+          "part": "鞋子",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 5,
+          "fashion_ids": [
+            13893
+          ],
+          "fashion_name": "业火归尘",
+          "part": "帽子",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 6,
+          "fashion_ids": [
+            13876
+          ],
+          "fashion_name": "赤语漫途",
+          "part": "发饰",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 7,
+          "fashion_ids": [
+            13897
+          ],
+          "fashion_name": "敕诫诸天",
+          "part": "面饰",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 8,
+          "fashion_ids": [
+            13823
+          ],
+          "fashion_name": "赤霜御风",
+          "part": "手套",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 9,
+          "fashion_ids": [
+            13149
+          ],
+          "fashion_name": "破妄斩因",
+          "part": "手持物",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 10,
+          "fashion_ids": [
+            13990
+          ],
+          "fashion_name": "乾坤一肃",
+          "part": "尾巴",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 11,
+          "fashion_ids": [
+            13493
+          ],
+          "fashion_name": "征魄衔旌",
+          "part": "背饰",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 12,
+          "fashion_ids": [
+            13515
+          ],
+          "fashion_name": "燃影不灭",
+          "part": "斜跨",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 13,
+          "fashion_ids": [
+            13488
+          ],
+          "fashion_name": "英魂引归",
+          "part": "悬浮",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        }
+      ],
       "image_geometry": {
-        "source_width": null,
-        "source_height": null,
-        "source": "unavailable",
-        "slot_centers": []
+        "source_width": 995,
+        "source_height": 1247,
+        "source": "cached_pool_image",
+        "slot_centers": [
+          [
+            0.125,
+            0.105
+          ],
+          [
+            0.375,
+            0.105
+          ],
+          [
+            0.625,
+            0.105
+          ],
+          [
+            0.875,
+            0.105
+          ],
+          [
+            0.125,
+            0.355
+          ],
+          [
+            0.375,
+            0.355
+          ],
+          [
+            0.625,
+            0.355
+          ],
+          [
+            0.875,
+            0.355
+          ],
+          [
+            0.125,
+            0.605
+          ],
+          [
+            0.375,
+            0.605
+          ],
+          [
+            0.625,
+            0.605
+          ],
+          [
+            0.875,
+            0.605
+          ],
+          [
+            0.375,
+            0.855
+          ],
+          [
+            0.625,
+            0.855
+          ]
+        ]
       },
       "suite_id": 33670,
       "suite_name": "修罗归鞘",
@@ -157,7 +433,7 @@
       "suite_mapping_confidence": "verified",
       "suite_mapping_evidence": {
         "basis": "installed_fashion_suite_exact_unique",
-        "slot_order": "membership_only"
+        "slot_order": "verified_fashion_type_order"
       },
       "lottery_pool_id": 82
     },
@@ -165,8 +441,8 @@
       "key": "pp29",
       "name": "占心契",
       "att_type": "attpp",
-      "piece_count": 9,
-      "configured_piece_count": 9,
+      "piece_count": 10,
+      "configured_piece_count": 10,
       "notz": true,
       "main_fashion_ids": [
         13858
@@ -179,17 +455,217 @@
         "suite_name": "占心契",
         "suite_resolution": "pool_name_exact_suite"
       },
-      "piece_fashion_ids": [],
-      "piece_mapping_confidence": "unmapped",
+      "piece_fashion_ids": [
+        13830,
+        13858,
+        14651,
+        14645,
+        14659,
+        14630,
+        14611,
+        14603,
+        14616,
+        14665
+      ],
+      "piece_mapping_confidence": "verified_complete",
       "piece_mapping_evidence": {
-        "basis": "none"
+        "basis": "fashion_suite_membership_and_verified_part_order",
+        "fashion_names": [
+          "殊途同宿",
+          "占心契",
+          "星启天筹",
+          "灿星誓旅",
+          "辉映同归",
+          "问星万域",
+          "寰宇共咏",
+          "聆星心途",
+          "时命星使",
+          "星涟入梦"
+        ],
+        "mapped_count": 10,
+        "expected_count": 10,
+        "suite_id": 33671,
+        "suite_name": "占心契",
+        "suite_resolution": "current_game_catalog_and_pool_image"
       },
-      "piece_marks": [],
+      "piece_marks": [
+        {
+          "slot_index": 0,
+          "fashion_ids": [
+            13830
+          ],
+          "fashion_name": "殊途同宿",
+          "part": "发型",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 1,
+          "fashion_ids": [
+            13858
+          ],
+          "fashion_name": "占心契",
+          "part": "连衣裙",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 2,
+          "fashion_ids": [
+            14651
+          ],
+          "fashion_name": "星启天筹",
+          "part": "外套",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 3,
+          "fashion_ids": [
+            14645
+          ],
+          "fashion_name": "灿星誓旅",
+          "part": "袜子",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 4,
+          "fashion_ids": [
+            14659
+          ],
+          "fashion_name": "辉映同归",
+          "part": "鞋子",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 5,
+          "fashion_ids": [
+            14630
+          ],
+          "fashion_name": "问星万域",
+          "part": "帽子",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 6,
+          "fashion_ids": [
+            14611
+          ],
+          "fashion_name": "寰宇共咏",
+          "part": "发饰",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 7,
+          "fashion_ids": [
+            14603
+          ],
+          "fashion_name": "聆星心途",
+          "part": "耳饰",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 8,
+          "fashion_ids": [
+            14616
+          ],
+          "fashion_name": "时命星使",
+          "part": "脚链",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        },
+        {
+          "slot_index": 9,
+          "fashion_ids": [
+            14665
+          ],
+          "fashion_name": "星涟入梦",
+          "part": "悬浮",
+          "ocr_text": "",
+          "part_ocr_text": "",
+          "score": 1.0,
+          "margin": 1.0,
+          "basis": "fashion_suite_membership_and_verified_part_order"
+        }
+      ],
       "image_geometry": {
-        "source_width": null,
-        "source_height": null,
-        "source": "unavailable",
-        "slot_centers": []
+        "source_width": 1001,
+        "source_height": 934,
+        "source": "cached_pool_image",
+        "slot_centers": [
+          [
+            0.125,
+            0.14
+          ],
+          [
+            0.375,
+            0.14
+          ],
+          [
+            0.625,
+            0.14
+          ],
+          [
+            0.875,
+            0.14
+          ],
+          [
+            0.125,
+            0.473333
+          ],
+          [
+            0.375,
+            0.473333
+          ],
+          [
+            0.625,
+            0.473333
+          ],
+          [
+            0.875,
+            0.473333
+          ],
+          [
+            0.375,
+            0.806667
+          ],
+          [
+            0.625,
+            0.806667
+          ]
+        ]
       },
       "suite_id": 33671,
       "suite_name": "占心契",
@@ -261,7 +737,7 @@
       "suite_mapping_confidence": "verified",
       "suite_mapping_evidence": {
         "basis": "pool_name_exact_suite",
-        "slot_order": "membership_only"
+        "slot_order": "verified_fashion_type_order"
       },
       "lottery_pool_id": 82
     },
@@ -56408,9 +56884,9 @@
       "pool_count": 203
     },
     "app_service": {
-      "file": "app-service.js",
-      "sha256": "3b45a656493d7823509cb1e08eee5a5d449442f4e56aef799168220e57a594db",
-      "pool_count": 325,
+      "file": "wxapkg-r21/app-service.js",
+      "sha256": "2c3cdaf2978ab52385c2cc1a3cbf9dcdcdcbc4c83d236f52942fb59d4a0af859a",
+      "pool_count": 329,
       "background_count": 126
     },
     "background_ocr": {
@@ -56418,14 +56894,31 @@
       "sha256": "126e643e04695d29e365c0f4a07a8c197f8e4e9f4813e66f2c5ade20cdf840de",
       "record_count": 126
     },
+    "game_data_package": {
+      "file": "data.png",
+      "resource_build": 340968,
+      "sha256": "89961c9df0a65a562fba5f03d08a1630d40fc6e38deb9a06174e52c640faff7e1",
+      "package_header_bytes": 16,
+      "fashion_essence_sha256": "36e9ed46968c76ac30e2384c571bfb0e41f95a444c932f4ae0d1a7aa142fb261",
+      "fashion_record_count": 9530,
+      "general_essence_sha256": "59113ebc0a4bebc09f9f9859bcdaf37f2fdf0324e2b9e9dbe12b13bf2be7fd3a",
+      "general_record_count": 13672,
+      "lottery_essence_sha256": "5052f71f3ff501f4eb836339c70683dc12693a9e0ecb20389a2f412abb94bedb",
+      "lottery_record_count": 970
+    },
+    "game_config_package": {
+      "file": "configs.png",
+      "resource_build": 340968,
+      "sha256": "d5ea7e710edd2327b2b591d76b03d3220823d74eba3598b28182af2ff718ad4f"
+    },
     "lottery_cfg": {
       "file": "lottery_cfg.lua",
-      "sha256": "af6de6e3509530b8a63bf32b120553bd6818e59576080a7e775750c436b14045",
-      "active_pool_count": 80
+      "sha256": "b1b72e1062a7c1967ed44be03736dfc04a86cd90e08f00e36040901d431cf8e6",
+      "active_pool_count": 81
     },
     "shot_cfg": {
       "file": "shot_cfg.lua",
-      "sha256": "20cf2710c1219054ae24555b53881cb64ef4b4037aebd94ff88b000f7b20a0c1",
+      "sha256": "82d50593e7643a44b2e8a10c6c860b687e66fd4592d11666a162e08ec6b6e669",
       "scene_id_count": 216,
       "free_scene_cfg_count": 224
     },

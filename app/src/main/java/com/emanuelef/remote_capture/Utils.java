@@ -1477,10 +1477,49 @@ public class Utils {
                 "\n[MemoryClass] standard: " + activityManager.getMemoryClass() + " MB, large: " + activityManager.getLargeMemoryClass() + " MB";
     }
 
-    public static void sendImportantNotification(Context context, int id, Notification notification) {
-        NotificationManagerCompat man = NotificationManagerCompat.from(context);
+    interface NotificationStatusQuery {
+        boolean areNotificationsEnabled();
+    }
 
-        if(!man.areNotificationsEnabled()) {
+    static boolean areNotificationsEnabledSafe(NotificationStatusQuery query) {
+        try {
+            return query != null && query.areNotificationsEnabled();
+        } catch(RuntimeException error) {
+            Log.w(TAG, "Could not query notification status: " + error);
+            return false;
+        }
+    }
+
+    public static boolean areNotificationsEnabledSafe(Context context) {
+        return areNotificationsEnabledSafe(() ->
+                NotificationManagerCompat.from(context).areNotificationsEnabled());
+    }
+
+    public static boolean postNotification(Context context, int id,
+                                           Notification notification) {
+        if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && ContextCompat.checkSelfPermission(context,
+                Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            Log.w(TAG, "Notification not sent because POST_NOTIFICATIONS was denied");
+            return false;
+        }
+        try {
+            NotificationManagerCompat man = NotificationManagerCompat.from(context);
+            if(!man.areNotificationsEnabled()) {
+                Log.w(TAG, "Notification not sent because notifications are disabled");
+                return false;
+            }
+            man.notify(id, notification);
+            return true;
+        } catch(RuntimeException error) {
+            Log.w(TAG, "Notification manager rejected the notification: " + error);
+            return false;
+        }
+    }
+
+    public static void sendImportantNotification(Context context, int id, Notification notification) {
+        if(!postNotification(context, id, notification)) {
             String title = notification.extras.getString(Notification.EXTRA_TITLE);
             String description = notification.extras.getString(Notification.EXTRA_TEXT);
             String text = title + " - " + description;
@@ -1489,8 +1528,7 @@ public class Utils {
 
             // Try with toast (will only work if PCAPdroid is in the foreground)
             Toast.makeText(context, text, Toast.LENGTH_SHORT).show();
-        } else
-            man.notify(id, notification);
+        }
     }
 
     // Set the SearchView query and expand it
@@ -1612,7 +1650,7 @@ public class Utils {
     public static boolean validatePort(String value) {
         try {
             int val = Integer.parseInt(value);
-            return((val > 0) && (val < 65535));
+            return((val > 0) && (val <= 65535));
         } catch(NumberFormatException e) {
             return false;
         }

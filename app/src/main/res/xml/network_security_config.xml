@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        yka_collector_ca must be the real public collector CA in PEM or DER form.
+        Deployment injects the public CA resource; if it is omitted, resource
+        linking fails instead of building with a placeholder or system-CA fallback.
+    -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">m5.ctymc.cn</domain>
+        <domain includeSubdomains="false">by.ctymc.cn</domain>
+        <trust-anchors>
+            <certificates src="@raw/yka_collector_ca" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

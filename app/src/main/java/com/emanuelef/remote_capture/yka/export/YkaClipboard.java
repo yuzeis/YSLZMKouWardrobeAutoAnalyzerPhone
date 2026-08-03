@@ -1,0 +1,104 @@
+/*
+ * YKAPhone is free software: you can redistribute it and/or modify it under
+ * the terms of the GNU General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or any later version.
+ */
+package com.emanuelef.remote_capture.yka.export;
+
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.os.Build;
+import android.os.PersistableBundle;
+import android.util.Log;
+
+/** Exact-text clipboard handoff for verified YKA import data. */
+public final class YkaClipboard {
+    private static final String TAG = "YkaClipboard";
+    private static final String IMPORT_LABEL = "YKAPhone raw JSON";
+
+    private YkaClipboard() {
+    }
+
+    public static boolean copyImportCode(Context context, String canonicalJson,
+                                         boolean verifyReadBack) {
+        return copy(context, IMPORT_LABEL, canonicalJson, verifyReadBack);
+    }
+
+    public static boolean writeImportCode(Context context, String canonicalJson) {
+        return copy(context, IMPORT_LABEL, canonicalJson, false);
+    }
+
+    public static boolean isImportCodeCurrent(Context context,
+                                              String canonicalJson) {
+        return isCodeCurrent(context, canonicalJson);
+    }
+
+    public static boolean copyCode(Context context, String label, String code) {
+        return copy(context, label, code, true);
+    }
+
+    public static boolean writeCode(Context context, String label, String code) {
+        return copy(context, label, code, false);
+    }
+
+    public static boolean isCodeCurrent(Context context, String code) {
+        return code != null && code.equals(readText(context));
+    }
+
+    public static String readText(Context context) {
+        if(context == null)
+            return null;
+        try {
+            ClipboardManager clipboard = (ClipboardManager)context.getSystemService(
+                    Context.CLIPBOARD_SERVICE);
+            if(clipboard == null)
+                return null;
+            ClipData primary = clipboard.getPrimaryClip();
+            return readText(context, primary);
+        } catch(RuntimeException error) {
+            Log.e(TAG, "Clipboard read failed", error);
+            return null;
+        }
+    }
+
+    static boolean copy(Context context, String label, String contents,
+                        boolean verifyReadBack) {
+        if(context == null || contents == null || contents.isEmpty())
+            return false;
+        try {
+            ClipboardManager clipboard = (ClipboardManager)context.getSystemService(
+                    Context.CLIPBOARD_SERVICE);
+            if(clipboard == null)
+                return false;
+            ClipData clip = ClipData.newPlainText(label, contents);
+            markSensitive(clip);
+            clipboard.setPrimaryClip(clip);
+            if(!verifyReadBack)
+                return true;
+            return contents.equals(readText(context));
+        } catch(RuntimeException error) {
+            Log.e(TAG, "Clipboard handoff failed", error);
+            return false;
+        }
+    }
+
+    private static String readText(Context context, ClipData clip) {
+        if(clip == null || clip.getItemCount() == 0)
+            return null;
+        ClipData.Item item = clip.getItemAt(0);
+        CharSequence text = item.getText();
+        if(text == null)
+            text = item.coerceToText(context);
+        return text == null ? null : text.toString();
+    }
+
+    private static void markSensitive(ClipData clip) {
+        if(Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+            return;
+        PersistableBundle extras = new PersistableBundle();
+        extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+        clip.getDescription().setExtras(extras);
+    }
+}
