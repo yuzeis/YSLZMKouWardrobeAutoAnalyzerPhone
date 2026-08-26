@@ -154,6 +154,20 @@ public class YkaAutoCaptureControllerTest {
                 YkaAutoCaptureController.capacityRetryStateAfterOutcome(true, 8));
     }
 
+    @Test public void analysisTimeoutRetryNeedsNewDataAndUnusedSessionBudget() {
+        Assert.assertEquals(1, YkaAutoCaptureController.ANALYSIS_TIMEOUT_RETRY_LIMIT);
+        Assert.assertTrue(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 0));
+        Assert.assertFalse(YkaAutoCaptureController.analysisTimeoutRetryAllowed(false, 0));
+        Assert.assertFalse(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 1));
+    }
+
+    @Test public void capacityRetryDoesNotConsumeAnalysisTimeoutBudget() {
+        Assert.assertTrue(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 0));
+        Assert.assertEquals(8,
+                YkaAutoCaptureController.capacityRetryStateAfterOutcome(true, 8));
+        Assert.assertTrue(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 0));
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void capacityRecoveryRejectsUnboundedRetryNumber() {
         YkaAutoCaptureController.capacityRetryDelayMillis(9);

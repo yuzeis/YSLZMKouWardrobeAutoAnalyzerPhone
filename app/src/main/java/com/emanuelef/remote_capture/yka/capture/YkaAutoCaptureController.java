@@ -43,6 +43,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private static final long ANALYSIS_MAX_WAIT_MS = 500;
     private static final long COMPLETE_STABILITY_PERIOD_MS = 1200;
     private static final int CAPACITY_RETRY_LIMIT = 8;
+    static final int ANALYSIS_TIMEOUT_RETRY_LIMIT = 1;
     private static final long CAPACITY_RETRY_BASE_MS = 75;
     private static final long CAPACITY_RETRY_MAX_MS = 1200;
     private static final int MIN_ANALYSIS_GROWTH_BYTES = 64 * 1024;
@@ -92,6 +93,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private long mLastAnalyzedCaptureGeneration;
     private int mNextAnalysisBytes;
     private int mCapacityRetries;
+    private int mAnalysisTimeoutRetries;
 
     public YkaAutoCaptureController(Context context, Listener listener) throws IOException {
         mCompatibilityMode = Prefs.isYkaCompatibilityMode(
@@ -352,6 +354,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
     private void analyzeSnapshot(byte[] snapshot, int snapshotLength, long startedNanos,
                                  long snapshotCaptureGeneration) {
+        long prepareStartedNanos = System.nanoTime();
         Listener firstFrameListener = null;
         boolean shouldProbeFirstFrame;
         synchronized(mLock) {
@@ -392,10 +395,13 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         if(firstFrameListener != null)
             deliverFirstFrame(firstFrameListener);
 
+        long prepareMillis = elapsedMillis(prepareStartedNanos);
         YkaAutoCaptureProcessor.Result result = null;
         String terminalFailureReason = null;
         boolean retryAfterCapacity = false;
+        boolean analysisTimedOut = false;
         long capacityRetryDelayMillis = 0;
+        long raceStartedNanos = System.nanoTime();
         try {
             if(preparationFailure != null)
                 throw preparationFailure;
@@ -412,7 +418,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                 terminalFailureReason = FAILURE_ACCOUNT_IDENTITY_CONFLICT
                         + ": multiple account identities were observed";
             } else if(YkaFirstSuccessRace.isTimeout(error)) {
-                terminalFailureReason = "automatic analysis candidates timed out";
+                analysisTimedOut = true;
             } else {
                 synchronized(mLock) {
                     if(!message.equals(mLastError)) {
@@ -427,88 +433,107 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             throw error;
         }
 
+        long raceMillis = elapsedMillis(raceStartedNanos);
         long analysisMillis = elapsedMillis(startedNanos);
         Listener listener = null;
         YkaAutoCaptureProcessor.Result completedResult = null;
         long stableMillis = 0;
+        long currentCaptureGeneration = snapshotCaptureGeneration;
+        boolean hasNewCaptureData = false;
+        int timeoutRetryIndex = 0;
         synchronized(mLock) {
             mAnalysisRunning = false;
             if(mClosed || mCompleted)
                 return;
+            currentCaptureGeneration = mCaptureGeneration;
+            hasNewCaptureData = mSpool.hasPendingData()
+                    || mCaptureGeneration != snapshotCaptureGeneration;
+            timeoutRetryIndex = mAnalysisTimeoutRetries;
             if(terminalFailureReason != null) {
                 stopLocked(terminalFailureReason);
-                return;
-            }
-            // Any non-capacity outcome means the previous candidate leases are no
-            // longer blocking the executor. Start a fresh recovery budget.
-            mCapacityRetries = capacityRetryStateAfterOutcome(
-                    retryAfterCapacity, mCapacityRetries);
-            if(retryAfterCapacity) {
-                mCapacityRetries++;
-                if(mCapacityRetries > CAPACITY_RETRY_LIMIT) {
-                    stopLocked(FAILURE_ANALYSIS_CAPACITY
-                            + ": candidate workers remained occupied after bounded recovery");
-                    return;
-                }
-                capacityRetryDelayMillis = capacityRetryDelayMillis(mCapacityRetries);
-                mAnalysisRunning = false;
-                scheduleAnalysisLocked(capacityRetryDelayMillis);
-                return;
-            }
-            mLastAnalyzedCaptureGeneration = Math.max(
-                    mLastAnalyzedCaptureGeneration, snapshotCaptureGeneration);
-            boolean hasNewCaptureData = mSpool.hasPendingData()
-                    || mCaptureGeneration != snapshotCaptureGeneration;
-            if(result != null) {
-                mLastError = null;
-                YkaAutoCaptureProcessor.Result selected = sameImportIdentity(
-                        mCandidateResult, result)
-                        ? preferredCandidate(mCandidateResult, result) : result;
-                String fingerprint = candidateFingerprint(
-                        selected.accountBindingSha256,
-                        selected.canonicalSha256,
-                        selected.j1Sha256,
-                        selected.parserMode,
-                        selected.analysisSource);
-                if(!fingerprint.equals(mCandidateFingerprint)) {
-                    mCandidateFingerprint = fingerprint;
-                    mCandidateSinceNanos = System.nanoTime();
-                    mCandidateCaptureGeneration = snapshotCaptureGeneration;
-                    mCandidateConfirmations = 1;
-                } else {
-                    mCandidateConfirmations++;
-                    mCandidateCaptureGeneration = snapshotCaptureGeneration;
-                }
-                mCandidateResult = selected;
-                stableMillis = elapsedMillis(mCandidateSinceNanos);
-                long remaining = COMPLETE_STABILITY_PERIOD_MS - stableMillis;
-                if(shouldFreezeForFinalAnalysis(stableMillis,
-                        mCandidateConfirmations, hasNewCaptureData)) {
-                    mFinalizingCandidate = true;
-                    scheduleAnalysisLocked(0);
-                } else if(candidateCanComplete(true, stableMillis,
-                        mCandidateConfirmations,
-                        mCandidateCaptureGeneration, mCaptureGeneration,
-                        mSpool.hasPendingData())) {
-                    mCompleted = true;
-                    listener = mListener;
-                    completedResult = mCandidateResult;
-                } else if(hasNewCaptureData) {
-                    scheduleAnalysisLocked(0);
-                } else {
-                    scheduleCompletionCheckLocked(remaining, fingerprint,
-                            mCandidateCaptureGeneration);
-                }
             } else {
-                if(mCandidateResult != null)
-                    scheduleRetainedCandidateLocked(hasNewCaptureData);
-                else if(hasNewCaptureData)
-                    scheduleAnalysisLocked(analysisDelayLocked());
-                else
-                    finishIfLimitReachedLocked();
+                // Any non-capacity outcome means the previous candidate leases are no
+                // longer blocking the executor. Start a fresh recovery budget.
+                mCapacityRetries = capacityRetryStateAfterOutcome(
+                        retryAfterCapacity, mCapacityRetries);
+                if(retryAfterCapacity) {
+                    mCapacityRetries++;
+                    if(mCapacityRetries > CAPACITY_RETRY_LIMIT) {
+                        stopLocked(FAILURE_ANALYSIS_CAPACITY
+                                + ": candidate workers remained occupied after bounded recovery");
+                    } else {
+                        capacityRetryDelayMillis = capacityRetryDelayMillis(mCapacityRetries);
+                        scheduleAnalysisLocked(capacityRetryDelayMillis);
+                    }
+                } else {
+                    mLastAnalyzedCaptureGeneration = Math.max(
+                            mLastAnalyzedCaptureGeneration, snapshotCaptureGeneration);
+                    if(analysisTimedOut) {
+                        if(analysisTimeoutRetryAllowed(hasNewCaptureData,
+                                mAnalysisTimeoutRetries)) {
+                            mAnalysisTimeoutRetries++;
+                            scheduleAnalysisLocked(0);
+                        } else {
+                            stopLocked("automatic analysis candidates timed out");
+                        }
+                    } else if(result != null) {
+                        mLastError = null;
+                        YkaAutoCaptureProcessor.Result selected = sameImportIdentity(
+                                mCandidateResult, result)
+                                ? preferredCandidate(mCandidateResult, result) : result;
+                        String fingerprint = candidateFingerprint(
+                                selected.accountBindingSha256,
+                                selected.canonicalSha256,
+                                selected.j1Sha256,
+                                selected.parserMode,
+                                selected.analysisSource);
+                        if(!fingerprint.equals(mCandidateFingerprint)) {
+                            mCandidateFingerprint = fingerprint;
+                            mCandidateSinceNanos = System.nanoTime();
+                            mCandidateCaptureGeneration = snapshotCaptureGeneration;
+                            mCandidateConfirmations = 1;
+                        } else {
+                            mCandidateConfirmations++;
+                            mCandidateCaptureGeneration = snapshotCaptureGeneration;
+                        }
+                        mCandidateResult = selected;
+                        stableMillis = elapsedMillis(mCandidateSinceNanos);
+                        long remaining = COMPLETE_STABILITY_PERIOD_MS - stableMillis;
+                        if(shouldFreezeForFinalAnalysis(stableMillis,
+                                mCandidateConfirmations, hasNewCaptureData)) {
+                            mFinalizingCandidate = true;
+                            scheduleAnalysisLocked(0);
+                        } else if(candidateCanComplete(true, stableMillis,
+                                mCandidateConfirmations,
+                                mCandidateCaptureGeneration, mCaptureGeneration,
+                                mSpool.hasPendingData())) {
+                            mCompleted = true;
+                            listener = mListener;
+                            completedResult = mCandidateResult;
+                        } else if(hasNewCaptureData) {
+                            scheduleAnalysisLocked(0);
+                        } else {
+                            scheduleCompletionCheckLocked(remaining, fingerprint,
+                                    mCandidateCaptureGeneration);
+                        }
+                    } else {
+                        if(mCandidateResult != null)
+                            scheduleRetainedCandidateLocked(hasNewCaptureData);
+                        else if(hasNewCaptureData)
+                            scheduleAnalysisLocked(analysisDelayLocked());
+                        else
+                            finishIfLimitReachedLocked();
+                    }
+                }
             }
         }
 
+        Log.i(TAG, "Automatic analysis attempt: prepareElapsedMs=" + prepareMillis
+                + ", raceElapsedMs=" + raceMillis + ", snapshotBytes=" + snapshotLength
+                + ", snapshotGeneration=" + snapshotCaptureGeneration
+                + ", currentGeneration=" + currentCaptureGeneration
+                + ", newData=" + hasNewCaptureData
+                + ", timeoutRetryIndex=" + timeoutRetryIndex);
         if(result != null) {
             Log.i(TAG, "Validated " + result.analysisSource + " candidate from "
                     + snapshotLength + " bytes in " + analysisMillis + " ms");
@@ -706,6 +731,12 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
     static boolean capacityRetryAllowed(int retryNumber) {
         return retryNumber > 0 && retryNumber <= CAPACITY_RETRY_LIMIT;
+    }
+
+    static boolean analysisTimeoutRetryAllowed(boolean hasNewCaptureData,
+                                               int retryCount) {
+        return hasNewCaptureData && retryCount >= 0
+                && retryCount < ANALYSIS_TIMEOUT_RETRY_LIMIT;
     }
 
     static int capacityRetryStateAfterOutcome(boolean capacityExhausted,

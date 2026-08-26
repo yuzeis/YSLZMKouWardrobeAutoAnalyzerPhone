@@ -258,7 +258,10 @@ public class CaptureService extends VpnService implements Runnable {
         }
         if(state != YkaZeroByteWatchdog.State.NO_FIRST_PACKET)
             return;
-        YkaDiagnosticManager.failForSession(this, currentYkaDiagnosticSessionId(),
+        String diagnosticSessionId = currentYkaDiagnosticSessionId();
+        YkaDiagnosticManager.putAllForSession(this, diagnosticSessionId,
+                "traffic", mYkaTrafficWatchdog.trafficStats());
+        YkaDiagnosticManager.failForSession(this, diagnosticSessionId,
                 "NO_FIRST_PACKET",
                 "No packet reached the YKAPhone native dump callback within 10 seconds", null);
         Utils.showToastLong(this, R.string.yka_zero_bytes_failure);
@@ -2086,6 +2089,7 @@ public class CaptureService extends VpnService implements Runnable {
 
     /* Exports a PCAP data chunk */
     public void dumpPcapData(byte[] data) {
+        mYkaTrafficWatchdog.onNativeDumpCallback(data == null ? 0 : data.length);
         if(data == null || data.length == 0)
             return;
         if(mSettings.yka_capture) {
@@ -2123,6 +2127,7 @@ public class CaptureService extends VpnService implements Runnable {
                         try {
                             boolean related = autoCapture.containsRelevantPacket(data);
                             if(related) {
+                                mYkaTrafficWatchdog.onFirstTargetPortChunk();
                                 mYkaFirstTargetPacketSeen = true;
                                 String diagnosticSessionId = currentYkaDiagnosticSessionId();
                                 mHandler.post(() -> YkaDiagnosticManager.transitionForSession(this,
