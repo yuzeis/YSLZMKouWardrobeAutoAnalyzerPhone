@@ -19,15 +19,15 @@
     <string name="yka_export_title">导入码</string>
     <string name="yka_export_source_label">导入数据来源</string>
     <string name="yka_export_no_source">尚未选择 JSON</string>
-    <string name="yka_export_choose_json">导入文件（JSON/J1/T1/T2）</string>
-    <string name="yka_export_input_hint">在此粘贴 raw JSON、J1、T1 Base64 或 T2 Base4096</string>
+    <string name="yka_export_choose_json">导入文件（JSON/C2 Base64）</string>
+    <string name="yka_export_input_hint">在此粘贴原始 JSON 或 C2 Base64</string>
     <string name="yka_export_import_paste">导入粘贴内容</string>
     <string name="yka_export_clipboard_empty">剪贴板没有导入码</string>
     <string name="yka_export_pasted_source">剪贴板粘贴内容</string>
-    <string name="yka_export_waiting">选择完整的 329 行导入数组，生成并自校验 J1、T1、T2 导入码。</string>
-    <string name="yka_export_waiting_j1_only">选择或粘贴完整的 329 行导入数组。原始 JSON 与 J1 仍可使用；C1/T1/T2 需要保留的匹配目录和字典。</string>
-    <string name="yka_export_ready">已生成：JSON %1$d 字节；J1 %2$d、T1 %3$d、T2 %4$d 字符</string>
-    <string name="yka_export_ready_j1_only">已生成：JSON %1$d 字节；J1 %2$d 字符。C1/T1/T2 暂不可用：%3$s。原始 JSON 与 J1 仍可正常使用。</string>
+    <string name="yka_export_waiting">选择完整导入数组，生成并自校验 C2 Base64 导入码。</string>
+    <string name="yka_export_waiting_json_only">选择或粘贴导入数组。原始 JSON 仍可使用；C2 Base64 需要匹配的目录和字典。</string>
+    <string name="yka_export_ready">已生成：JSON %1$d 字节；C2 Base64 %2$d 字符</string>
+    <string name="yka_export_ready_json_only">已生成：JSON %1$d 字节。C2 Base64 暂不可用：%2$s。原始 JSON 仍可正常使用。</string>
     <string name="yka_export_warnings">兼容性提示：%1$s</string>
     <string name="yka_export_consistency">账号：%1$s\n规范 JSON SHA-256：%2$s</string>
     <string name="yka_export_account_unbound">未绑定抓包账号</string>
@@ -46,15 +46,18 @@
     <string name="yka_export_qr_too_large">二维码载荷为 %1$d 字节，安全上限为 %2$d 字节，请改用保存或分享。</string>
     <string name="yka_export_generated_source">由抓包报告生成</string>
     <string name="yka_compression_guide_title">压缩说明文档</string>
-    <string name="yka_compression_guide_intro">raw JSON、J1、T1 和 T2 是同一份已校验导入数据的不同表示。抓包成功时复制的是原始 JSON，不是压缩码。压缩完全无损，也不会改变背景所有权的识别结果。</string>
-    <string name="yka_compression_guide_raw_heading">原始 JSON 与 J1</string>
-    <string name="yka_compression_guide_raw_body">raw JSON\n未压缩的 UTF-8 导入数组，会规范化为单行 canonical JSON。\n\nJ1\nJ1:&lt;UTF-8 字节数&gt;:&lt;8 位大写 CRC32&gt;:&lt;Base45&gt;\nBase45 载荷是对 JSON 进行 raw-DEFLATE level 9 的结果，不带 zlib 或 gzip 外壳。J1 承载 JSON，不承载 C1 wire。</string>
-    <string name="yka_compression_guide_compact_heading">C1、T1 与 T2</string>
-    <string name="yka_compression_guide_compact_body">C1 wire\n4 字节 BCD catalog_id + 1 字节 codec_id + 4 字节大端 CRC32 + payload。codec_id 0/1/2/3 是冻结的旧布局；codec_id 4 是按已传输内容条件枚举的无损 C1-D2-OE 布局。解码始终以 wire 自带的 codec 为准。\n\nT1\nC1 wire 的严格 RFC 4648 Base64，保留 = 填充，没有 T1: 前缀，不允许内部空白。\n\nT2\n对 C1 wire 追加 0x80 后使用 Base4096-Han-v1；字表为 U+4E00..U+5DFF，每字符 12 bit，没有 T2: 前缀。</string>
+    <string name="yka_compression_guide_intro">原始 JSON 与 C2 Base64 是当前仅有的两种表示。抓包成功时复制原始 JSON；C2 是无损压缩导入码，不会改变所有权结果。</string>
+    <string name="yka_compression_guide_raw_heading">原始 JSON</string>
+    <string name="yka_compression_guide_raw_body">未压缩的 UTF-8 导入数组会规范化为单行 canonical JSON；C2 暂不可用时，原始 JSON 仍可正常使用。</string>
+    <string name="yka_compression_guide_compact_heading">C2 wire 与 Base64</string>
+    <string name="yka_compression_guide_compact_body">C2 wire 使用 7 字节头：版本 1、16 位无符号大端目录编号、IEEE 大端 CRC32，之后是 RC-1 载荷。CRC 输入依次为 ASCII YSLZM-WIRE-2、头部前三字节和载荷。唯一文本传输是严格且保留 = 填充的 RFC 4648 Base64，不带前缀且不允许内部空白。</string>
     <string name="yka_compression_guide_validation_heading">限制与自校验</string>
-    <string name="yka_compression_guide_validation_body">当前 raw JSON 与 C1 wire 的硬上限均为 16 MiB；详情图宽度为 120..1200；抽数为 0..9007199254740991；Android 二维码安全上限为 2800 个 UTF-8 字节。\n\n当前目录编号为 00000102，包含 203 个普通池、126 个背景，默认宽度 261。T1/T2 解码必须匹配已注册目录的编号与 SHA-256，禁止回退到近似目录。J1 与 C1 都会校验长度或结构、CRC32、规范形式，并完整解码后重新编码比对。</string>
+    <string name="yka_compression_guide_validation_body">原始 JSON 与 C2 wire 的硬上限均为 16 MiB；详情图宽度为 120..1200；抽数为 0..9007199254740991；Android 二维码安全上限为 2800 个 UTF-8 字节。\n\n目录 1 包含 203 个普通池和 126 个背景。C2 解码必须精确匹配目录编号及内容 SHA-256，并校验封装与 CRC32，之后完成 canonical 解码和整段重新编码校验。</string>
     <string name="yka_compression_guide_boundary_heading">安全与数据边界</string>
-    <string name="yka_compression_guide_boundary_body">压缩不是加密。CRC32 只用于发现意外损坏，不是数字签名，也不能防止恶意篡改。页面显示的 canonical JSON SHA-256 只是手机/电脑一致性指纹，不会嵌入导入码。\n\nJ1/T1/T2 不会修复错误的背景识别，错误的 0 或 1 会被无损保留。导入码不包含账号 ID、抓包来源、警告、报告或原始数据包。核对手机与电脑时，应同时比较页面显示的账号和 canonical JSON SHA-256。</string>
+    <string name="yka_compression_guide_boundary_body">压缩不是加密。CRC32 只用于发现意外损坏，不是数字签名，也不能防止恶意篡改。页面显示的 canonical JSON SHA-256 只是手机/电脑一致性指纹，不会嵌入导入码。\n\nC2 不会修复错误的背景识别，错误值会被无损保留。导入码不包含账号 ID、抓包来源、警告、报告或原始数据包。</string>
+    <string name="yka_dictionary_status">C2 字典 v%1$d | %2$s</string>
+    <string name="yka_dictionary_bundled">内置</string>
+    <string name="yka_dictionary_unavailable">C2 字典不可用</string>
     <string name="yka_target_invalid_message">所选应用不可用，或不符合自动模式的以闪亮之名身份。请在“目标应用”中明确选择后使用自定义模式。%1$s</string>
     <string name="yka_vpn_disclosure_title">YKAPhone VPN 与抓包授权</string>
     <string name="yka_vpn_disclosure_body">YKAPhone 使用 Android 本地 VPN 接口，按你明确选择的应用 UID 抓取流量，并在本机分析匹配的协议数据以生成导入码；若该应用与其他包共用 UID，抓包可能包含该 UID 下所有包的流量，程序会在 Android 报告此情况时明确提示。“无转储”模式不会生成 PCAP 文件；只有你主动选择“上传到服务器”并再次确认单次风险警告时，数据才会上传。抓包期间不能同时使用其他 VPN。</string>
@@ -82,7 +85,8 @@
     <string name="yka_upload_receipt_sha256">诊断包 SHA-256：%1$s</string>
     <string name="yka_upload_receipt_hint">请保存上面的 YKA 名称；联系维护人员分析时请一并提供。</string>
     <string name="yka_upload_copy_case_code">复制 YKA 名称</string>
-    <string name="yka_zero_bytes_failure">10 秒内没有任何流量进入 YKAPhone，已停止抓包；请打开“错误日志”查看卡住的准确阶段。</string>
+    <string name="yka_zero_bytes_waiting">暂未捕获到流量，YKAPhone 将继续等待；请重新打开所选游戏。</string>
+    <string name="yka_zero_bytes_failure">2 分钟内没有任何流量进入 YKAPhone，已停止抓包；请打开“错误日志”查看卡住的准确阶段。</string>
     <string name="yka_always_on_vpn_failure">始终开启或锁定 VPN 与本次抓包冲突，请关闭后重试。</string>
     <string name="yka_native_load_failure">本设备无法加载原生抓包引擎，请打开“错误日志”并复制报告。</string>
     <string name="yka_upload_invalid_collector_title">安全收集线路无效</string>
@@ -708,4 +712,5 @@
     <string name="yka_diagnostics_share">分享</string>
     <string name="yka_diagnostics_clear">清空</string>
     <string name="yka_diagnostics_copied">诊断信息已复制</string>
+    <string name="yka_diagnostics_truncated">（显示已截断，完整内容请用“分享”。）</string>
 </resources>

@@ -87,6 +87,15 @@ public class PcapNgReaderTest {
       assertTrue(expected.getMessage().contains("wrapped without SYN"));
     }
   }
+  @Test(timeout=3000) public void noSynHighBandSegmentsDoNotRescanTheWholeFlow()
+          throws Exception {
+    byte[][] packets=new byte[20000][];
+    int sequence=0xfc000000;
+    for(int index=0;index<packets.length;index++)
+      packets[index]=ip4(sequence++,40000,new byte[]{(byte)index});
+    YkaTcpFlow flow=YkaTcpReassembler.reassemble(PcapNgReader.read(cap(packets))).get(0);
+    assertEquals(packets.length,flow.clientToServer.length);
+  }
   @Test public void reusedTupleWithNewSynCreatesNewConnection(){try{List<YkaTcpFlow> flows=YkaTcpReassembler.reassemble(PcapNgReader.read(cap(client(100,0x02,new byte[0]),server(500,0x12,new byte[0]),client(101,0x10,new byte[]{'a'}),client(1000,0x02,new byte[0]),server(2000,0x12,new byte[0]),client(1001,0x10,new byte[]{'b'}))));assertEquals(2,flows.size());assertTrue(flows.get(0).handshakeComplete());assertTrue(flows.get(1).handshakeComplete());assertArrayEquals(new byte[]{'a'},flows.get(0).clientToServer);assertArrayEquals(new byte[]{'b'},flows.get(1).clientToServer);}catch(Exception e){fail(e.toString());}}
 
   @Test public void closedTupleReuseWithSameSynCreatesNewConnection() throws Exception {
@@ -287,6 +296,14 @@ public class PcapNgReaderTest {
     assertEquals(1,flows.size());
     assertArrayEquals(new byte[]{'o','k'},flows.get(0).clientToServer);
     assertEquals(1,parsed.packetErrors().size());
+  }
+  @Test public void packetErrorsAreBoundedAndReportSuppressedCount() {
+    PcapCapture capture=new PcapCapture(java.util.Collections.emptyList());
+    for(int index=0;index<1000;index++)capture.recordPacketError("packet "+index);
+    assertEquals(PcapCapture.MAX_RETAINED_PACKET_ERRORS,capture.packetErrors().size());
+    assertEquals(1000,capture.packetErrorTotalCount());
+    assertEquals(1000-PcapCapture.MAX_RETAINED_PACKET_ERRORS,
+            capture.packetErrorSuppressedCount());
   }
 
   @Test public void tolerantReassemblyReportsGapAndConflictByteCounts()

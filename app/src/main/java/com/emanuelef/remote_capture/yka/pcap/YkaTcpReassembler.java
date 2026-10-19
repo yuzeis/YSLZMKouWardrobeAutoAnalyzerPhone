@@ -26,6 +26,8 @@ public final class YkaTcpReassembler {
         long conflictBytes;
         boolean synSeen;
         long baseSequence;
+        boolean lowSequenceSeen;
+        boolean highSequenceSeen;
 
         void noteSyn(long sequence) throws PcapNgException {
             checkInterrupted();
@@ -94,6 +96,10 @@ public final class YkaTcpReassembler {
             for(PendingSegment addition : additions)
                 segments.put(addition.start, addition.bytes);
             uniqueBytes += addedBytes;
+            if(!synSeen) {
+                lowSequenceSeen |= start < MAX;
+                highSequenceSeen |= end > TCP_SEQUENCE_SPACE - MAX;
+            }
         }
 
         private boolean noSynSequenceWrap(long start, long end) {
@@ -103,15 +109,7 @@ public final class YkaTcpReassembler {
             boolean newHigh = end > TCP_SEQUENCE_SPACE - MAX;
             if(!newLow && !newHigh)
                 return false;
-            for(Map.Entry<Long, byte[]> segment : segments.entrySet()) {
-                long existingStart = segment.getKey();
-                long existingEnd = existingStart + segment.getValue().length;
-                boolean existingLow = existingStart < MAX;
-                boolean existingHigh = existingEnd > TCP_SEQUENCE_SPACE - MAX;
-                if((newLow && existingHigh) || (newHigh && existingLow))
-                    return true;
-            }
-            return false;
+            return (newLow && highSequenceSeen) || (newHigh && lowSequenceSeen);
         }
 
         byte[] finish() throws PcapNgException {

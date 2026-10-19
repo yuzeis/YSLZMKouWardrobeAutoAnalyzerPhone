@@ -32,7 +32,9 @@ public final class YkaCompatibilityProfile {
     public final Set<Long> serverBusinessWrapperTypeIds;
     public final Set<Long> keyExchangeTypeIds;
     public final Map<String, Set<Long>> businessOpcodes;
+    public static final String UNBOUND_CATALOG_BUNDLE_ID = "00000000";
     public final String catalogBundleId;
+    public final int catalogBundleIdValue;
     public final int parserVersion;
 
     private YkaCompatibilityProfile(String profileId, Set<Integer> servicePorts,
@@ -52,6 +54,7 @@ public final class YkaCompatibilityProfile {
         this.keyExchangeTypeIds = Collections.unmodifiableSet(keyExchangeTypeIds);
         this.businessOpcodes = Collections.unmodifiableMap(new LinkedHashMap<>(businessOpcodes));
         this.catalogBundleId = catalogBundleId;
+        this.catalogBundleIdValue = Integer.parseInt(catalogBundleId);
         this.parserVersion = parserVersion;
     }
 
@@ -85,7 +88,8 @@ public final class YkaCompatibilityProfile {
         if(signature == null)
             throw new IllegalArgumentException("compatibility protocol signature is missing");
         String catalogBundleId = string(active, "catalog_bundle_id");
-        if(catalogBundleId == null || !catalogBundleId.matches("[0-9]{8}"))
+        if(catalogBundleId == null || !catalogBundleId.matches("[0-9]{8}")
+                || UNBOUND_CATALOG_BUNDLE_ID.equals(catalogBundleId))
             throw new IllegalArgumentException("compatibility catalog bundle is invalid");
         Set<Integer> servicePorts = integerSet(active.getAsJsonArray("service_ports"),
                 "service_ports", 65535);
@@ -108,6 +112,13 @@ public final class YkaCompatibilityProfile {
                 catalogBundleId, 1);
     }
 
+    /**
+     * Built-in protocol constants used as the fallback race candidate. It carries no
+     * catalog binding: it is always paired with the catalogs of an already verified
+     * config bundle, whose own profile/catalog binding the verifier has checked. A
+     * hard-coded id here broke the fallback every time the remote config moved to a new
+     * catalog (it was "00000001" in 1.4 and "00000002" in 1.5).
+     */
     public static YkaCompatibilityProfile builtIn() {
         Set<Integer> ports = new LinkedHashSet<>();
         ports.add(9227);
@@ -127,7 +138,12 @@ public final class YkaCompatibilityProfile {
             Set<Long> values = new LinkedHashSet<>(); values.add(Long.parseLong(item[1])); opcodes.put(item[0], values);
         }
         return new YkaCompatibilityProfile(DEFAULT_PROFILE_ID, ports, client,
-                handshake, business, key, opcodes, "00000103", 1);
+                handshake, business, key, opcodes, UNBOUND_CATALOG_BUNDLE_ID, 1);
+    }
+
+    /** Whether this profile requires one specific catalog bundle id. */
+    public boolean bindsCatalogBundle() {
+        return catalogBundleIdValue != 0;
     }
 
     private static Set<Integer> integerSet(JsonArray array, String field, int maximum) {

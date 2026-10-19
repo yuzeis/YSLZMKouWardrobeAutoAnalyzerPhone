@@ -86,6 +86,8 @@ import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
 import com.emanuelef.remote_capture.yka.audio.YkaSoundCuePlayer;
 import com.emanuelef.remote_capture.yka.compat.YkaForegroundServicePolicy;
 import com.emanuelef.remote_capture.yka.compat.YkaZeroByteWatchdog;
+import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
+import com.emanuelef.remote_capture.yka.config.YkaConfigUpdater;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticState;
 import com.emanuelef.remote_capture.yka.export.YkaClipboard;
@@ -134,7 +136,8 @@ public class CaptureService extends VpnService implements Runnable {
     public static final int NOTIFY_ID_YKA_CAPTURE_COMPLETE = 4;
     private static final int YKA_DUMP_QUEUE_CAPACITY = 16;
     private static final long YKA_AUTO_STOP_TIMEOUT_MS = 10_000;
-    private static final long YKA_ZERO_BYTE_TIMEOUT_MS = 10_000;
+    private static final long YKA_ZERO_BYTE_SOFT_TIMEOUT_MS = 10_000;
+    private static final long YKA_ZERO_BYTE_HARD_TIMEOUT_MS = 120_000;
     private static final long[] YKA_BACKGROUND_CLIPBOARD_RETRY_DELAYS_MS = {
             150L, 350L, 750L
     };
@@ -169,6 +172,7 @@ public class CaptureService extends VpnService implements Runnable {
     private int[] mAppFilterUids;
     private PcapDumper mDumper;
     private volatile YkaAutoCaptureController mYkaAutoCapture;
+    private volatile YkaConfigDictionaryPairStore.Snapshot mYkaConfigPair;
     private volatile long mYkaAutoCaptureGeneration;
     private volatile boolean mYkaCaptureCompleted;
     private volatile YkaUploadSession mYkaUploadSession;
@@ -185,7 +189,8 @@ public class CaptureService extends VpnService implements Runnable {
     private long mYkaBackgroundClipboardGeneration;
     private long mYkaClipboardStopNotBeforeElapsedRealtime;
     private final YkaZeroByteWatchdog mYkaTrafficWatchdog =
-            new YkaZeroByteWatchdog(YKA_ZERO_BYTE_TIMEOUT_MS);
+            new YkaZeroByteWatchdog(YKA_ZERO_BYTE_SOFT_TIMEOUT_MS,
+                    YKA_ZERO_BYTE_HARD_TIMEOUT_MS);
 
     private static final class YkaUploadPreparation {
         final YkaUploadSession session;
@@ -246,8 +251,24 @@ public class CaptureService extends VpnService implements Runnable {
             return;
         YkaZeroByteWatchdog.State state =
                 mYkaTrafficWatchdog.poll(SystemClock.elapsedRealtime());
+        String diagnosticSessionId = currentYkaDiagnosticSessionId();
+        if(state == YkaZeroByteWatchdog.State.WAITING_FOR_PACKET_EXTENDED) {
+            if(NATIVE_LIBRARY_LOADED)
+                askStatsDump();
+            recordYkaWatchdogTraffic(diagnosticSessionId);
+            Map<String, Object> traffic = new LinkedHashMap<>();
+            traffic.put("no_first_packet_after_soft_timeout", true);
+            traffic.put("first_packet_soft_timeout_ms", YKA_ZERO_BYTE_SOFT_TIMEOUT_MS);
+            traffic.put("native_stats_requested_after_soft_timeout", true);
+            YkaDiagnosticManager.putAllForSession(this, diagnosticSessionId,
+                    "traffic", traffic);
+            YkaDiagnosticManager.refreshCompatibilityForSession(this,
+                    diagnosticSessionId, "waiting_for_first_packet_after_soft_timeout");
+            Utils.showToastLong(this, R.string.yka_zero_bytes_waiting);
+            scheduleYkaZeroByteHardTimeout();
+            return;
+        }
         if(state == YkaZeroByteWatchdog.State.NO_YKA_FRAME) {
-            String diagnosticSessionId = currentYkaDiagnosticSessionId();
             Map<String, Object> traffic = new LinkedHashMap<>();
             traffic.put("no_yka_frame_after_10s", true);
             YkaDiagnosticManager.putAllForSession(this, diagnosticSessionId,
@@ -258,20 +279,31 @@ public class CaptureService extends VpnService implements Runnable {
         }
         if(state != YkaZeroByteWatchdog.State.NO_FIRST_PACKET)
             return;
-        String diagnosticSessionId = currentYkaDiagnosticSessionId();
-        YkaDiagnosticManager.putAllForSession(this, diagnosticSessionId,
-                "traffic", mYkaTrafficWatchdog.trafficStats());
+        recordYkaWatchdogTraffic(diagnosticSessionId);
+        String failureMessage = "No packet reached the YKAPhone native dump callback within "
+                + (YKA_ZERO_BYTE_HARD_TIMEOUT_MS / 1000L) + " seconds";
         YkaDiagnosticManager.failForSession(this, diagnosticSessionId,
-                "NO_FIRST_PACKET",
-                "No packet reached the YKAPhone native dump callback within 10 seconds", null);
+                "NO_FIRST_PACKET", failureMessage, null);
         Utils.showToastLong(this, R.string.yka_zero_bytes_failure);
         if(mYkaAutoCapture != null)
-            failYkaAutoCapture(
-                    "No packet reached the YKAPhone native dump callback within 10 seconds",
-                    mYkaAutoCaptureGeneration);
+            failYkaAutoCapture(failureMessage, mYkaAutoCaptureGeneration);
         else
             CaptureService.stopService();
     };
+
+    private void scheduleYkaZeroByteHardTimeout() {
+        mHandler.postDelayed(mYkaZeroByteWatchdog,
+                YKA_ZERO_BYTE_HARD_TIMEOUT_MS - YKA_ZERO_BYTE_SOFT_TIMEOUT_MS);
+    }
+
+    private void recordYkaWatchdogTraffic(String diagnosticSessionId) {
+        CaptureStats stats = mYkaLastStats;
+        if(stats != null)
+            YkaDiagnosticManager.recordTrafficStatsForSession(this,
+                    diagnosticSessionId, stats, false);
+        YkaDiagnosticManager.putAllForSession(this, diagnosticSessionId,
+                "traffic", mYkaTrafficWatchdog.trafficStats());
+    }
     private final Runnable mYkaStartRunningSound = () -> {
         if(mYkaSoundSessionActive && !mYkaCaptureCompleted && mYkaSoundEnabledForSession
                 && updateYkaForegroundServiceType(true)) {
@@ -649,7 +681,35 @@ public class CaptureService extends VpnService implements Runnable {
         mPendingUpdates.clear();
         mPcapFname = null;
         mYkaUploadSession = null;
+        mYkaConfigPair = null;
         HAS_ERROR = false;
+
+        if(!mSettings.readFromPcap() && mSettings.yka_capture) {
+            long snapshotStartedAt = SystemClock.elapsedRealtime();
+            try {
+                // Main thread: use the pair this process already verified (drawer refresh
+                // and the update check produce it right after the app opens) instead of
+                // re-verifying under FILE_LOCK, which those background tasks may hold.
+                YkaConfigDictionaryPairStore pairStore =
+                        YkaConfigDictionaryPairStore.open(this);
+                mYkaConfigPair = pairStore.latestOrSnapshot();
+                Map<String, Object> startup = new LinkedHashMap<>();
+                startup.put("config_snapshot_ms",
+                        SystemClock.elapsedRealtime() - snapshotStartedAt);
+                startup.put("config_id", mYkaConfigPair.config().configId());
+                startup.put("dictionary_version",
+                        mYkaConfigPair.dictionary().dictionaryVersion());
+                YkaDiagnosticManager.putAllForSession(this,
+                        mSettings.yka_diagnostic_session_id, "startup", startup);
+            } catch(RuntimeException error) {
+                Log.e(TAG, "Could not snapshot the YKA configuration pair: " + error);
+                return abortStartWithYkaFailure("AUTO_ANALYZER_INIT_FAILED",
+                        "Could not snapshot the verified YKA configuration pair", error);
+            }
+            // Start the background check only after this thread holds its snapshot, so
+            // the main thread never waits on the pair-store lock behind an activation.
+            YkaConfigUpdater.scheduleIfDue(this);
+        }
 
         // Possibly allocate the dumper
         if(mSettings.dump_mode == Prefs.DumpMode.HTTP_SERVER)
@@ -686,7 +746,8 @@ public class CaptureService extends VpnService implements Runnable {
                     throw new IOException("online upload diagnostic session id is missing");
                 byte[] uploadPcapHeader = YkaPrivatePcapDumper.snapshotPcapNgHeader();
                 mYkaUploadSession = YkaUploadSession.create(this,
-                        mSettings.yka_diagnostic_session_id, uploadPcapHeader);
+                        mSettings.yka_diagnostic_session_id, uploadPcapHeader,
+                        mYkaConfigPair);
                 YkaUploadService.protectPreparingSession(mYkaUploadSession.directory());
                 mPcapFname = mYkaUploadSession.pcapFile().getName();
                 mDumper = new YkaPrivatePcapDumper(mYkaUploadSession.pcapFile(),
@@ -717,6 +778,10 @@ public class CaptureService extends VpnService implements Runnable {
 
         if(!mSettings.readFromPcap() && mSettings.yka_capture) {
             try {
+                YkaAutoCaptureController previousController = mYkaAutoCapture;
+                mYkaAutoCapture = null;
+                if(previousController != null)
+                    previousController.close();
                 long generation = ++mYkaAutoCaptureGeneration;
                 mYkaAutoCapture = new YkaAutoCaptureController(this,
                         new YkaAutoCaptureController.Listener() {
@@ -734,7 +799,7 @@ public class CaptureService extends VpnService implements Runnable {
                             public void onFailure(String reason) {
                                 failYkaAutoCapture(reason, generation);
                             }
-                        });
+                        }, mYkaConfigPair);
                 Log.i(TAG, "Automatic YKA analysis locator port: "
                         + mYkaAutoCapture.primaryServicePort()
                         + "; full capture limit: "
@@ -1008,7 +1073,7 @@ public class CaptureService extends VpnService implements Runnable {
             mYkaTrafficWatchdog.start(SystemClock.elapsedRealtime());
         mCaptureThread.start();
         if(mSettings.yka_capture) {
-            mHandler.postDelayed(mYkaZeroByteWatchdog, YKA_ZERO_BYTE_TIMEOUT_MS);
+            mHandler.postDelayed(mYkaZeroByteWatchdog, YKA_ZERO_BYTE_SOFT_TIMEOUT_MS);
         }
 
         return START_NOT_STICKY;
@@ -1060,6 +1125,7 @@ public class CaptureService extends VpnService implements Runnable {
             mYkaAutoCapture.close();
             mYkaAutoCapture = null;
         }
+        mYkaConfigPair = null;
         // The dumper-stop worker is bounded and holds the evidence hand-off. Let it finish even
         // after the Android Service lifecycle has ended.
 
@@ -2093,7 +2159,14 @@ public class CaptureService extends VpnService implements Runnable {
         if(data == null || data.length == 0)
             return;
         if(mSettings.yka_capture) {
-            mYkaTrafficWatchdog.onPacket();
+            boolean resumedAfterSoftTimeout = mYkaTrafficWatchdog.onPacket();
+            if(resumedAfterSoftTimeout) {
+                mHandler.removeCallbacks(mYkaZeroByteWatchdog);
+                String diagnosticSessionId = currentYkaDiagnosticSessionId();
+                YkaDiagnosticManager.putForSession(this, diagnosticSessionId,
+                        "traffic", "first_packet_after_soft_timeout", true);
+                recordYkaWatchdogTraffic(diagnosticSessionId);
+            }
             if(!mYkaFirstPacketSeen) {
                 mYkaFirstPacketSeen = true;
                 String diagnosticSessionId = currentYkaDiagnosticSessionId();
@@ -2122,26 +2195,20 @@ public class CaptureService extends VpnService implements Runnable {
                 if(mDumper != null && mDumpQueue != null && !mDumpQueue.offer(data)) {
                     queueFull = true;
                 } else {
-                    if(mSettings.yka_capture && !mYkaFirstTargetPacketSeen
-                            && autoCapture != null) {
-                        try {
-                            boolean related = autoCapture.containsRelevantPacket(data);
-                            if(related) {
-                                mYkaTrafficWatchdog.onFirstTargetPortChunk();
-                                mYkaFirstTargetPacketSeen = true;
-                                String diagnosticSessionId = currentYkaDiagnosticSessionId();
-                                mHandler.post(() -> YkaDiagnosticManager.transitionForSession(this,
-                                        diagnosticSessionId,
-                                        YkaDiagnosticState.FIRST_TARGET_PACKET,
-                                        "first_configured_service_packet"));
-                            }
-                        } catch(IllegalArgumentException error) {
-                            Log.w(TAG, "Could not inspect live chunk for the first target packet: "
-                                    + error.getMessage());
-                        }
-                    }
+                    YkaAutoCaptureController.OfferResult offerResult = null;
                     if(autoCapture != null)
-                        autoCapture.offer(data);
+                        offerResult = autoCapture.offerResult(data);
+                    if(mSettings.yka_capture && shouldReportFirstTargetPacket(
+                            mYkaFirstTargetPacketSeen,
+                            offerResult != null && offerResult.matchedTarget)) {
+                        mYkaTrafficWatchdog.onFirstTargetPortChunk();
+                        mYkaFirstTargetPacketSeen = true;
+                        String diagnosticSessionId = currentYkaDiagnosticSessionId();
+                        mHandler.post(() -> YkaDiagnosticManager.transitionForSession(this,
+                                diagnosticSessionId,
+                                YkaDiagnosticState.FIRST_TARGET_PACKET,
+                                "first_configured_service_packet"));
+                    }
                     return;
                 }
             }
@@ -2154,6 +2221,10 @@ public class CaptureService extends VpnService implements Runnable {
                 }
             }
         }
+    }
+
+    static boolean shouldReportFirstTargetPacket(boolean alreadySeen, boolean matchedTarget) {
+        return !alreadySeen && matchedTarget;
     }
 
     private void observeFirstYkaFrame(long generation) {
@@ -2596,6 +2667,7 @@ public class CaptureService extends VpnService implements Runnable {
         updateYkaForegroundServiceType(false);
         YkaAutoCaptureController controller = mYkaAutoCapture;
         mYkaAutoCapture = null;
+        mYkaConfigPair = null;
         mYkaAutoCaptureGeneration++;
         if(controller != null)
             controller.close();

@@ -67,7 +67,8 @@ public class YkaAutoCaptureControllerRobolectricTest {
         try {
             String fingerprint = YkaAutoCaptureController.candidateFingerprint(
                     candidate.accountBindingSha256, candidate.canonicalSha256,
-                    candidate.j1Sha256, candidate.parserMode, candidate.analysisSource);
+                    candidate.c2Base64Sha256, candidate.parserMode,
+                    candidate.analysisSource);
             setField(controller, "mCandidateResult", candidate);
             setField(controller, "mCandidateFingerprint", fingerprint);
             setField(controller, "mCandidateSinceNanos", System.nanoTime());
@@ -191,10 +192,10 @@ public class YkaAutoCaptureControllerRobolectricTest {
                         YkaAutoCaptureProcessor.Result.class.getDeclaredConstructors()[0];
         constructor.setAccessible(true);
         String hash = String.join("", Collections.nCopies(64, "A"));
-        return constructor.newInstance(new JsonObject(), "{}", "J1:test",
+        return constructor.newInstance(new JsonObject(), "{}", "AQAB",
                 Collections.emptyList(), "123456", hash, hash, hash, hash,
                 parserMode, "configuration", analysisSource, "config-id", 1L,
-                hash, "dictionary-id", 1L, hash);
+                hash, "dictionary-id", 1L, hash, 1, hash);
     }
 
     private static final class NoOpListener implements YkaAutoCaptureController.Listener {

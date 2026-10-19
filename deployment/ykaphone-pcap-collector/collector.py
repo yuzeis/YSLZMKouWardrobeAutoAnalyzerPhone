@@ -924,8 +924,7 @@ class Store:
             quota = self._quota()
             existing = mappings.get(mapping_key)
             if existing:
-                if (not isinstance(existing, dict) or existing.get("identity") != identity
-                        or existing.get("source_identity") != source_identity):
+                if not isinstance(existing, dict) or existing.get("identity") != identity:
                     raise ApiError(409, "idempotency mapping is invalid")
                 if existing.get("request_hash") != request_hash: raise ApiError(409, "idempotency key was reused with different data")
                 ack = self._ack(existing.get("ack"))
@@ -1091,7 +1090,6 @@ class Store:
         with self.locked():
             part, state = self._state(upload_id)
             if self._identity(headers) != state["identity"]: raise ApiError(401, "installation token does not own this upload")
-            if self._source_identity(source_ip) != state["source_identity"]: raise ApiError(401, "source IP does not own this upload")
             if state.get("status") == "completed":
                 self._verify_completed_chunk(state, index, offset, data, digest)
                 return
@@ -1176,7 +1174,6 @@ class Store:
         with self.locked():
             part, state = self._state(upload_id)
             if self._identity(headers) != state["identity"]: raise ApiError(401, "installation token does not own this upload")
-            if self._source_identity(source_ip) != state["source_identity"]: raise ApiError(401, "source IP does not own this upload")
             expected_hash = require_hash(body.get("archive_sha256"), "archive_sha256")
             expected_manifest = require_hash(body.get("manifest_sha256"), "manifest_sha256")
             if expected_hash != state["archive_sha256"] or expected_manifest != state["manifest_sha256"]:

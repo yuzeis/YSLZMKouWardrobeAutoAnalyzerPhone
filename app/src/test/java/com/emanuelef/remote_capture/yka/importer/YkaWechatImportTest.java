@@ -19,6 +19,9 @@ public class YkaWechatImportTest {
         return new String(Files.readAllBytes(Path.of("src/main/assets/yka/YKAPoolCatalog.json")), StandardCharsets.UTF_8);
     }
     private JsonObject catalogObject() throws Exception { return JsonParser.parseString(catalog()).getAsJsonObject(); }
+    private int poolCount() throws Exception {
+        return catalogObject().getAsJsonArray("pools").size();
+    }
     private JsonObject background(JsonObject root, int index) {
         int seen = 0;
         for (JsonElement element : root.getAsJsonArray("pools")) {
@@ -164,8 +167,8 @@ public class YkaWechatImportTest {
         shot.addProperty("record_count", frame.getAsJsonArray("triples").size());
         shot.getAsJsonArray("owned_tmp_ids").add(id);
     }
-    @Test public void catalogHas329UniqueOrderedPools() throws Exception {
-        assertEquals(329, YkaWechatImport.loadPoolCatalog(catalog()).size());
+    @Test public void catalogHasAllUniqueOrderedPools() throws Exception {
+        assertEquals(poolCount(), YkaWechatImport.loadPoolCatalog(catalog()).size());
     }
     @Test public void catalogRejectsUnsupportedSchemaVersions() throws Exception {
         JsonObject schemaOne = catalogObject(); schemaOne.addProperty("schema_version", 1); assertCatalogRejected(schemaOne);
@@ -235,14 +238,14 @@ public class YkaWechatImportTest {
     @Test public void fullWardrobeIsValidatedByFrozenCatalogIdentityAndCount() throws Exception {
         JsonObject absent = validReport("observed_absent");
         YkaWechatImport.ImportResult absentResult = generate(absent);
-        assertEquals(329, absentResult.records.size());
+        assertEquals(poolCount(), absentResult.records.size());
         assertTrue(absentResult.warnings.stream().anyMatch(value -> value.contains("保留0")));
 
         JsonObject present = validReport("observed_present");
         JsonObject wardrobe = present.getAsJsonObject("data_coverage").getAsJsonObject("wardrobe_presence");
         JsonObject fashion = new JsonObject(); fashion.addProperty("kind", "standard"); fashion.addProperty("fashion_index", 9000000); fashion.addProperty("owned", true); fashion.addProperty("ui_owned", true);
         wardrobe.getAsJsonArray("fashions").add(fashion); wardrobe.addProperty("standard_fashion_count", 1);
-        assertEquals(329, generate(present).records.size());
+        assertEquals(poolCount(), generate(present).records.size());
     }
 
     @Test public void reportMustBeReadableAndExplicitlyExportAllowedEvenWhenPartialStatusIsAllowed() throws Exception {
@@ -409,7 +412,7 @@ public class YkaWechatImportTest {
         JsonObject report = validReport("observed_absent"); JsonObject wardrobe = report.getAsJsonObject("data_coverage").getAsJsonObject("wardrobe_presence");
         JsonObject diy = new JsonObject(); diy.addProperty("kind", "diy_instance"); diy.addProperty("fashion_index", 0x40000065L); diy.addProperty("owned", true); diy.addProperty("ui_owned", true); wardrobe.getAsJsonArray("fashions").add(diy);
         YkaWechatImport.ImportResult result = generate(report);
-        assertEquals(329, result.records.size()); assertEquals(0, record(result, "wxz29").status);
+        assertEquals(poolCount(), result.records.size()); assertEquals(0, record(result, "wxz29").status);
     }
 
     @Test public void completeDrawSnapshotMapsOnlyObservedCatalogIdsAndAllowsEmptyAbsent() throws Exception {
@@ -488,7 +491,7 @@ public class YkaWechatImportTest {
                 record(result, "pp29").points);
     }
 
-    @Test public void unmappedServerPoolIsAuditedWithoutInventingA329Row() throws Exception {
+    @Test public void unmappedServerPoolIsAuditedWithoutInventingASourceRow() throws Exception {
         JsonObject report = validReport("observed_absent");
         JsonObject draw = report.getAsJsonObject("data_coverage")
                 .getAsJsonObject("draw_count");
@@ -509,7 +512,7 @@ public class YkaWechatImportTest {
         addDirectDrawEvidence(draw);
 
         YkaWechatImport.ImportResult result = generate(report);
-        assertEquals(329, result.records.size());
+        assertEquals(poolCount(), result.records.size());
         assertTrue(result.warnings.stream().anyMatch(value ->
                 value.contains("ID 999") && value.contains("原始值为 7")));
     }
@@ -569,7 +572,7 @@ public class YkaWechatImportTest {
 
         YkaWechatImport.ImportResult result = generateCompatibility(report);
 
-        assertEquals(329, result.records.size());
+        assertEquals(poolCount(), result.records.size());
         assertEquals(0, record(result, "lx29").status);
         assertEquals(17, record(result, "lx29").drawCount);
         assertEquals(17, record(result, "pp29").drawCount);
@@ -641,5 +644,33 @@ public class YkaWechatImportTest {
         } catch(YkaWechatImport.ImportDataError expected) {
             assertNotNull(expected.getMessage());
         }
+    }
+
+    @Test public void projectedCompatibilityEntryDoesNotApplyProjectionAgain()
+            throws Exception {
+        JsonObject report = validReport("observed_present");
+        markCompatibilityCandidate(report, "wardrobe_snapshot_incomplete");
+        JsonObject projected = com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode
+                .apply(report, true);
+        JsonObject projectedVerdict = projected.getAsJsonObject("verdict");
+
+        YkaWechatImport.ImportResult result =
+                YkaWechatImport.generateImportCodeFromProjectedCompatibilityReport(
+                        projected, catalog());
+
+        assertEquals(poolCount(), result.records.size());
+        assertSame(projectedVerdict, projected.getAsJsonObject("verdict"));
+    }
+
+    @Test public void projectedCompatibilityEntryAcceptsCompleteProjection()
+            throws Exception {
+        JsonObject projected = com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode
+                .apply(validReport("observed_present"), true);
+
+        assertFalse(com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode
+                .isCompatibilityReport(projected));
+        assertEquals(poolCount(),
+                YkaWechatImport.generateImportCodeFromProjectedCompatibilityReport(
+                        projected, catalog()).records.size());
     }
 }

@@ -194,10 +194,17 @@ public final class YkaContentResolver {
                     continue;
                 observed.add(wrapped.commandId);
                 long configured = configuredSemantic(profile, wrapped.commandId);
-                if(!allowedDirection(configured, clientDirection)
-                        || (configured != 0 && !profilePayloadAccepted(configured,
-                        wrapped.payload)))
+                if(!allowedDirection(configured, clientDirection))
                     configured = 0;
+                if(configured != 0 && !profilePayloadAccepted(configured, wrapped.payload)) {
+                    // Keep server frames: dropping a malformed configured frame made an
+                    // incomplete snapshot look complete. The business layer marks it
+                    // partial. A malformed client ack is still ignored (it never adds data).
+                    if(!clientDirection)
+                        out.add(normalized(frame, configured, wrapped.payload,
+                                "profile_malformed", wrapped.commandId));
+                    continue;
+                }
                 String semantic = semanticForPayload(wrapped.payload, clientDirection,
                         allowClientAckFallback);
                 long contentId = semanticId(semantic);
@@ -217,8 +224,12 @@ public final class YkaContentResolver {
 
             byte[] directPayload = frame.getPayload();
             if (configuredDirect != 0 && allowedDirection(configuredDirect, clientDirection)) {
-                if(!profilePayloadAccepted(configuredDirect, directPayload))
+                if(!profilePayloadAccepted(configuredDirect, directPayload)) {
+                    if(!clientDirection)
+                        out.add(normalized(frame, configuredDirect, directPayload,
+                                "profile_malformed", frame.getTypeId()));
                     continue;
+                }
                 long contentId = semanticId(semanticForPayload(directPayload,
                         clientDirection, allowClientAckFallback));
                 if (contentId != 0 && contentId != configuredDirect) {
@@ -433,13 +444,28 @@ public final class YkaContentResolver {
                 continue;
             Integer laterValidated = latestValidatedOffset.get(semantic);
             if("profile_unvalidated".equals(frame.mode) && laterValidated != null
-                    && frame.frame.getOffset() < laterValidated) {
+                    && (frame.frame.getOffset() < laterValidated
+                    || isNonSnapshotOperation(semantic, frame.frame.getPayload()))) {
+                // A draw (737 op 2/4) or photo action (740 op != 1) after the validated
+                // snapshot is a different operation of an already validated opcode, not
+                // evidence of a wrong mapping. Staleness of the draw snapshot is reported
+                // separately by the business layer (draws_after_snapshot).
                 result.add(recoveredProfile(frame));
                 continue;
             }
             result.add(frame);
         }
         return result;
+    }
+    private static boolean isNonSnapshotOperation(long semantic, byte[] payload) {
+        if(semantic != 737L && semantic != 740L)
+            return false;
+        YkaProtocol.ProtobufParseResult parsed = parse(payload);
+        if(parsed == null)
+            return false;
+        List<BigInteger> operations = YkaProtocol.protobufVarints(parsed, 2);
+        return operations.size() == 1 && operations.get(0).signum() > 0
+                && operations.get(0).longValue() != 1L;
     }
     private static ResolvedFrame recoveredProfile(ResolvedFrame frame) {
         String transport = frame.frame.getTransport().replace(

@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 
@@ -458,7 +459,7 @@ public final class YkaProtocol {
             }
             Candidate candidate = new Candidate(
                     prefixFrameCounts.get(boundary) + parsed.frames.size(),
-                    mppc.blockCount, boundary, parsed.consumed, mppc, parsed);
+                    mppc.blockCount, boundary, parsed.consumed);
             if (best == null || candidate.compareTo(best) > 0) {
                 best = candidate;
             }
@@ -485,34 +486,38 @@ public final class YkaProtocol {
                     wholePlaintext.frames, wholePlaintext.partial, wholePlaintext.error);
         }
 
+        MppcResult selectedMppc = decompressMppc(payload, best.boundary,
+                payload.length - best.boundary, MAX_MPPC_OUTPUT);
+        FrameParseResult selectedParsed = parseCompactFrames(selectedMppc.data, "mppc");
+
         FrameParseResult plaintext = parseCompactFrames(
                 Arrays.copyOfRange(payload, 0, best.boundary), "plaintext");
         String decodeError = plaintext.error;
         if (plaintext.partial != null) {
             decodeError = "security boundary interrupts a plaintext frame";
         }
-        if(decodeError == null && best.mppc.error != null)
-            decodeError = best.mppc.error;
-        if (decodeError == null && (best.parsed.partial != null
-                || best.parsed.consumed != best.mppc.data.length)) {
+        if(decodeError == null && selectedMppc.error != null)
+            decodeError = selectedMppc.error;
+        if (decodeError == null && (selectedParsed.partial != null
+                || selectedParsed.consumed != selectedMppc.data.length)) {
             decodeError = "MPPC output ends in an incomplete compact frame";
         }
         List<CompactFrame> frames = new ArrayList<>(plaintext.frames);
-        frames.addAll(best.parsed.frames);
+        frames.addAll(selectedParsed.frames);
         boolean recoverableTrailingTruncation =
-                "truncated MPPC symbol".equals(best.mppc.error)
-                && best.mppc.blockCount > 0
-                && !best.parsed.frames.isEmpty()
-                && isRecoverableMppcTail(best.parsed, best.mppc, profile);
+                "truncated MPPC symbol".equals(selectedMppc.error)
+                && selectedMppc.blockCount > 0
+                && !selectedParsed.frames.isEmpty()
+                && isRecoverableMppcTail(selectedParsed, selectedMppc, profile);
         return new DecodedServerStream(
                 reassembly,
                 "plaintext+mppc",
                 best.boundary,
                 payload.length - best.boundary,
-                best.mppc.data.length,
-                best.mppc.blockCount,
+                selectedMppc.data.length,
+                selectedMppc.blockCount,
                 frames,
-                best.parsed.partial,
+                selectedParsed.partial,
                 decodeError,
                 recoverableTrailingTruncation);
     }
@@ -752,6 +757,7 @@ public final class YkaProtocol {
         private long hitCount;
         private long missCount;
         private long parsedVarintCount;
+        private final ReentrantLock cacheLock = new ReentrantLock();
         private final LinkedHashMap<ByteKey, ProtobufParseResult> entries =
                 new LinkedHashMap<ByteKey, ProtobufParseResult>(16, 0.75f, true);
 
@@ -771,42 +777,80 @@ public final class YkaProtocol {
             this.maxRetainedBytes = maxRetainedBytes;
         }
 
-        public synchronized ProtobufParseResult parse(byte[] data) {
+        public ProtobufParseResult parse(byte[] data) {
             Objects.requireNonNull(data, "data");
-            checkInterrupted();
-            ByteKey lookup = new ByteKey(data, false);
-            ProtobufParseResult hit = entries.get(lookup);
-            if (hit != null) {
-                hitCount++;
+            acquireLockInterruptibly();
+            try {
                 checkInterrupted();
-                return hit;
-            }
-            missCount++;
-            ProtobufParseResult parsed = parseProtobuf(data);
-            parsedVarintCount += parsed.getVarintReadCount();
-            checkInterrupted();
-            if (data.length <= maxInputBytes) {
-                ByteKey key = new ByteKey(data, true);
-                long entryBytes = estimateRetainedBytes(key, parsed);
-                if (entryBytes <= maxRetainedBytes) {
-                    entries.put(key, parsed);
-                    inputBytes = saturatingAdd(inputBytes, data.length);
-                    retainedBytes = saturatingAdd(retainedBytes, entryBytes);
-                    trimToBudget();
+                ByteKey lookup = new ByteKey(data);
+                ProtobufParseResult hit = entries.get(lookup);
+                if (hit != null) {
+                    hitCount++;
+                    checkInterrupted();
+                    return hit;
                 }
+                missCount++;
+                ProtobufParseResult parsed = parseProtobuf(data);
+                parsedVarintCount += parsed.getVarintReadCount();
+                checkInterrupted();
+                if (data.length <= maxInputBytes) {
+                    ByteKey key = lookup.retainedCopy();
+                    long entryBytes = estimateRetainedBytes(key, parsed);
+                    if (entryBytes <= maxRetainedBytes) {
+                        entries.put(key, parsed);
+                        inputBytes = saturatingAdd(inputBytes, data.length);
+                        retainedBytes = saturatingAdd(retainedBytes, entryBytes);
+                        trimToBudget();
+                    }
+                }
+                return parsed;
+            } finally {
+                cacheLock.unlock();
             }
-            return parsed;
         }
 
-        public synchronized int size() { return entries.size(); }
-        public synchronized long inputBytes() { return inputBytes; }
-        public synchronized long retainedBytes() { return retainedBytes; }
-        public synchronized long hitCount() { return hitCount; }
-        public synchronized long missCount() { return missCount; }
-        public synchronized long parsedVarintCount() { return parsedVarintCount; }
+        public int size() {
+            acquireLockInterruptibly();
+            try { return entries.size(); }
+            finally { cacheLock.unlock(); }
+        }
+        public long inputBytes() {
+            acquireLockInterruptibly();
+            try { return inputBytes; }
+            finally { cacheLock.unlock(); }
+        }
+        public long retainedBytes() {
+            acquireLockInterruptibly();
+            try { return retainedBytes; }
+            finally { cacheLock.unlock(); }
+        }
+        public long hitCount() {
+            acquireLockInterruptibly();
+            try { return hitCount; }
+            finally { cacheLock.unlock(); }
+        }
+        public long missCount() {
+            acquireLockInterruptibly();
+            try { return missCount; }
+            finally { cacheLock.unlock(); }
+        }
+        public long parsedVarintCount() {
+            acquireLockInterruptibly();
+            try { return parsedVarintCount; }
+            finally { cacheLock.unlock(); }
+        }
         public int maxEntries() { return maxEntries; }
         public long maxInputBytes() { return maxInputBytes; }
         public long maxRetainedBytes() { return maxRetainedBytes; }
+
+        private void acquireLockInterruptibly() {
+            try {
+                cacheLock.lockInterruptibly();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("YKA protocol parsing cancelled");
+            }
+        }
 
         private void trimToBudget() {
             Iterator<Map.Entry<ByteKey, ProtobufParseResult>> iterator =
@@ -867,10 +911,20 @@ public final class YkaProtocol {
         private final int hash;
         private final int length;
 
-        private ByteKey(byte[] source, boolean copy) {
-            bytes = copy ? Arrays.copyOf(source, source.length) : source;
+        private ByteKey(byte[] source) {
+            bytes = source;
             length = bytes.length;
             hash = Arrays.hashCode(bytes);
+        }
+
+        private ByteKey(byte[] source, int hash) {
+            bytes = source;
+            length = source.length;
+            this.hash = hash;
+        }
+
+        private ByteKey retainedCopy() {
+            return new ByteKey(Arrays.copyOf(bytes, bytes.length), hash);
         }
 
         @Override public int hashCode() { return hash; }
@@ -1462,22 +1516,16 @@ public final class YkaProtocol {
         private final int blockCount;
         private final int boundary;
         private final int consumed;
-        private final MppcResult mppc;
-        private final FrameParseResult parsed;
 
         private Candidate(
                 int explainedFrames,
                 int blockCount,
                 int boundary,
-                int consumed,
-                MppcResult mppc,
-                FrameParseResult parsed) {
+                int consumed) {
             this.explainedFrames = explainedFrames;
             this.blockCount = blockCount;
             this.boundary = boundary;
             this.consumed = consumed;
-            this.mppc = mppc;
-            this.parsed = parsed;
         }
 
         @Override

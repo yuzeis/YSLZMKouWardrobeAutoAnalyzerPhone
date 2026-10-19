@@ -18,6 +18,7 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,10 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Collections;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class YkaCaptureAnalyzerTest {
     @Test public void logicalCaptureHashIgnoresReusableBufferTail() {
@@ -130,6 +135,55 @@ public class YkaCaptureAnalyzerTest {
                 Collections.singletonList(first), Collections.emptyList()),
                 YkaCaptureAnalyzer.businessContentKey(
                         Collections.singletonList(second), Collections.emptyList()));
+    }
+
+    @Test public void preparedCaptureBusinessCacheInterruptsQueuedWaiter() throws Exception {
+        YkaCompatibilityProfile profile = YkaCompatibilityProfile.builtIn();
+        byte[] capture = gameCaptureRaw(frame(1, new byte[0]), new byte[0]);
+        YkaCaptureAnalyzer.PreparedCapture prepared = YkaCaptureAnalyzer.prepare(
+                capture, capture.length, profile.servicePorts);
+        Field lockField = YkaCaptureAnalyzer.PreparedCapture.class
+                .getDeclaredField("businessCacheLock");
+        lockField.setAccessible(true);
+        ReentrantLock lock = (ReentrantLock) lockField.get(prepared);
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicReference<Boolean> interrupted = new AtomicReference<>();
+        Thread waiter = new Thread(() -> {
+            started.countDown();
+            try {
+                prepared.businessReport(Collections.emptyList(), Collections.emptyList());
+                failure.set(new AssertionError("business cache unexpectedly completed"));
+            } catch (CancellationException expected) {
+                interrupted.set(Thread.currentThread().isInterrupted());
+            } catch (Throwable unexpected) {
+                failure.set(unexpected);
+            }
+        }, "business-cache-waiter");
+
+        boolean completedBeforeUnlock = false;
+        lock.lock();
+        try {
+            waiter.start();
+            Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!lock.hasQueuedThread(waiter) && System.nanoTime() < deadline)
+                Thread.yield();
+            Assert.assertTrue("waiter did not queue on business cache lock",
+                    lock.hasQueuedThread(waiter));
+            waiter.interrupt();
+            waiter.join(5000L);
+            completedBeforeUnlock = !waiter.isAlive();
+        } finally {
+            lock.unlock();
+            if (waiter.isAlive()) {
+                waiter.interrupt();
+                waiter.join(5000L);
+            }
+        }
+        Assert.assertTrue("waiter did not cancel before lock release", completedBeforeUnlock);
+        Assert.assertNull(failure.get());
+        Assert.assertEquals(Boolean.TRUE, interrupted.get());
     }
 
     @Test public void frameEvidenceIsBoundedWithoutChangingFrameCounts() throws Exception {
@@ -1051,7 +1105,7 @@ public class YkaCaptureAnalyzerTest {
                 "data_quality"));
     }
 
-    @Test public void completeCaptureIsReadableAndCatalogAudited() throws Exception {
+    @Test public void completeCaptureIsReadableAndCompatibilityCatalogAudited() throws Exception {
         byte[] wardrobe = frame(576, proto(
                 bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
         byte[] photo = frame(637, proto(bytesField(2, proto(field(1, 123)))));
@@ -1091,10 +1145,10 @@ public class YkaCaptureAnalyzerTest {
         JsonObject catalog = wardrobeReport.getAsJsonObject("catalog");
         Assert.assertEquals("loaded", string(catalog, "status"));
         Assert.assertEquals("bundled_pool_catalog", string(catalog, "source"));
-        Assert.assertEquals("01577A460786FB65978EAA9A11B9511726CF659BEFE3F937D2CD8FF17D536F18",
+        Assert.assertEquals("17DF8A95C224318656A666F0BF5B0E5A50E87B311659652D550C07308D5BB8A4",
                 string(catalog, "sha256"));
-        Assert.assertEquals(9530, catalog.get("fashion_catalog_count").getAsInt());
-        Assert.assertEquals("ADF051C3EBD36A2510FB1C88E1CCDD6AB08A603F79700B561A607A87530BF2ED",
+        Assert.assertEquals(10057, catalog.get("fashion_catalog_count").getAsInt());
+        Assert.assertEquals("3DF8658BA73B6EA6B123CBD7EFADD04110EFCAD2531ADDB35D0918E42798C358",
                 string(catalog, "pool_catalog_sha256"));
 
         JsonObject draw = report.getAsJsonObject("data_coverage")
@@ -1112,22 +1166,19 @@ public class YkaCaptureAnalyzerTest {
 
         YkaWechatImport.ImportResult imported =
                 YkaWechatImport.generateImportCodeFromReport(report,
-                        asset("YKAPoolCatalog.json"));
+                        asset("YKAPoolCatalog.json"), true);
         YkaWechatImport.validateImportCode(imported.code);
-        Assert.assertEquals(YkaWechatImport.POOL_COUNT, imported.records.size());
+        Assert.assertEquals(sourcePoolCount(), imported.records.size());
 
         String canonical = YkaExportCodec.canonicalizeJsonText(imported.code, false);
-        String j1 = YkaExportCodec.encodeJ1(canonical);
-        Assert.assertEquals(canonical, YkaExportCodec.decodeJ1(j1));
 
         YkaCompactCodec.Catalog compactCatalog = YkaCompactCodec.loadCatalog(
                 asset("YKACompactCatalog.json"), asset("YKACompactRegistry.json"));
-        byte[] wire = YkaCompactCodec.encode(canonical, compactCatalog, null, 5);
-        Assert.assertEquals(canonical, YkaCompactCodec.decode(wire, compactCatalog));
+        String projected = YkaCompactCodec.projectCanonicalJson(canonical, compactCatalog);
+        byte[] wire = YkaCompactCodec.encode(projected, compactCatalog, null);
+        Assert.assertEquals(projected, YkaCompactCodec.decode(wire, compactCatalog));
         Assert.assertArrayEquals(wire,
                 YkaExportCodec.decodeBase64(YkaExportCodec.encodeBase64(wire)));
-        Assert.assertArrayEquals(wire,
-                YkaExportCodec.decodeBase4096(YkaExportCodec.encodeBase4096(wire)));
 
         YkaAutoCaptureProcessor.Result automatic = YkaAutoCaptureProcessor.process(
                 gameCapture(concat(server, frame(740, proto(field(2, 1),
@@ -1136,19 +1187,21 @@ public class YkaCaptureAnalyzerTest {
                 asset("YKACompactCatalog.json"));
         Assert.assertNotNull(automatic);
         YkaWechatImport.validateImportCode(automatic.canonicalJson);
-        Assert.assertEquals(YkaWechatImport.POOL_COUNT,
+        Assert.assertEquals(sourcePoolCount(),
                 com.google.gson.JsonParser.parseString(automatic.canonicalJson)
                         .getAsJsonArray().size());
-        Assert.assertEquals(automatic.canonicalJson,
-                YkaExportCodec.decodeJ1(automatic.j1));
+        Assert.assertEquals(YkaCompactCodec.projectCanonicalJson(
+                        automatic.canonicalJson, compactCatalog),
+                YkaCompactCodec.decode(YkaExportCodec.decodeBase64(
+                        automatic.c2Base64), compactCatalog));
         Assert.assertEquals(automatic.canonicalJson,
                 YkaAutoCaptureProcessor.clipboardPayload(automatic));
-        Assert.assertFalse(YkaAutoCaptureProcessor.clipboardPayload(automatic)
-                .startsWith("J1:"));
+        Assert.assertTrue(YkaAutoCaptureProcessor.clipboardPayload(automatic)
+                .startsWith("["));
         Assert.assertEquals(automatic.accountBindingSha256,
                 YkaAutoCaptureProcessor.accountBindingSha256(
                         automatic.accountFingerprintSha256,
-                        automatic.canonicalSha256, automatic.j1Sha256));
+                        automatic.canonicalSha256, automatic.c2Base64Sha256));
         Assert.assertEquals("profile", automatic.parserMode);
         Assert.assertEquals(YkaAutoCaptureProcessor.SOURCE_BUILT_IN,
                 automatic.assetProvenance);
@@ -1177,7 +1230,7 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertTrue(verdict.getAsJsonArray("limitations").toString()
                 .contains("photo_snapshot_incomplete"));
         YkaWechatImport.validateImportCode(YkaWechatImport.generateImportCodeFromReport(
-                report, asset("YKAPoolCatalog.json")).code);
+                report, asset("YKAPoolCatalog.json"), true).code);
         Assert.assertNotNull(YkaAutoCaptureProcessor.process(capture,
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
     }
@@ -1221,7 +1274,7 @@ public class YkaCaptureAnalyzerTest {
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
     }
 
-    @Test public void unobservedDrawCountIsReportOnlyAndCannotReachImporter()
+    @Test public void unobservedDrawCountIsStrictReportOnlyButCompatibilityCanExport()
             throws Exception {
         byte[] wardrobe = frame(576, proto(
                 bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
@@ -1242,8 +1295,11 @@ public class YkaCaptureAnalyzerTest {
                 .contains("draw_count_unobserved"));
         Assert.assertFalse(verdict.getAsJsonObject("requirements")
                 .get("draw_snapshot_observed").getAsBoolean());
-        Assert.assertNull(YkaAutoCaptureProcessor.process(capture,
-                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json")));
+        YkaAutoCaptureProcessor.Result compatible = YkaAutoCaptureProcessor.process(capture,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"));
+        Assert.assertNotNull(compatible);
+        Assert.assertTrue(compatible.warnings.stream().anyMatch(value ->
+                value.contains("抽数") && value.contains("0")));
         try {
             YkaWechatImport.generateImportCodeFromReport(report,
                     asset("YKAPoolCatalog.json"));
@@ -1267,9 +1323,9 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertNotNull(automatic);
         Assert.assertNotNull(automatic.canonicalJson);
         Assert.assertEquals("readable", string(automatic.report, "analysis_status"));
-        Assert.assertEquals(329, automatic.report.getAsJsonObject("catalogs")
+        Assert.assertEquals(sourcePoolCount(), automatic.report.getAsJsonObject("catalogs")
                 .getAsJsonObject("pool_catalog").get("pool_count").getAsInt());
-        Assert.assertEquals(126, automatic.report.getAsJsonObject("catalogs")
+        Assert.assertEquals(compactBackgroundCount(), automatic.report.getAsJsonObject("catalogs")
                 .getAsJsonObject("compact_catalog")
                 .get("background_count").getAsInt());
         JsonObject shot = automatic.report.getAsJsonObject("data_coverage")
@@ -1289,12 +1345,12 @@ public class YkaCaptureAnalyzerTest {
                     ownedBackgroundRows++;
             }
         }
-        Assert.assertEquals(126, backgroundRows);
+        Assert.assertEquals(compactBackgroundCount(), backgroundRows);
         Assert.assertEquals(0, ownedBackgroundRows);
-        Assert.assertEquals(9539,
+        Assert.assertEquals(9637,
                 automatic.canonicalJson.getBytes(StandardCharsets.UTF_8).length);
         Assert.assertEquals(
-                "8705F1447D2290807A50119FCE0CE28B284C295A692B3976FEE768BF0864AECA",
+                "2D6EC1C49758E03CDF2A50DB5F159776CE85442D0986D34327C1E3EC68214DF2",
                 automatic.canonicalSha256);
     }
 
@@ -1321,10 +1377,10 @@ public class YkaCaptureAnalyzerTest {
                 "[\"lx29\",40,0,\"\",[73,92,73,173,73,255]]"), lx29);
         Assert.assertEquals(com.google.gson.JsonParser.parseString(
                 "[\"pp29\",40,1,\"\",[8,9,73,9,8,90]]"), pp29);
-        Assert.assertEquals(9585,
+        Assert.assertEquals(9683,
                 automatic.canonicalJson.getBytes(StandardCharsets.UTF_8).length);
         Assert.assertEquals(
-                "375D7F1380EED595319B77660DEE8704A1BBA2041C2FE9733C3583D08530BCC4",
+                "0D5BA195F0D939D2E3C02625104C2AEEA75323F2CDFC17CBED9912B8C98EA3E7",
                 automatic.canonicalSha256);
     }
 
@@ -1383,7 +1439,7 @@ public class YkaCaptureAnalyzerTest {
                 automatic.accountBindingMode);
         Assert.assertEquals(automatic.accountBindingSha256,
                 YkaAutoCaptureProcessor.wardrobeBindingSha256(
-                        automatic.canonicalSha256, automatic.j1Sha256));
+                        automatic.canonicalSha256, automatic.c2Base64Sha256));
     }
 
     @Test public void conflictingAccountIdentitiesUseDedicatedBlocker() throws Exception {
@@ -1438,9 +1494,10 @@ public class YkaCaptureAnalyzerTest {
 
     @Test public void invalidBundledCatalogIsInstrumentationUnreadable() throws Exception {
         String compact = asset("YKACompactCatalog.json");
-        String invalid = compact.replace(
-                "377c55d2b12941003b2d59e1b0fa600342f1d5ba946ea69153644eb943f40c17",
-                "0000000000000000000000000000000000000000000000000000000000000000");
+        String invalid = compact.replaceFirst(
+                "\"content_sha256\":\"[0-9a-fA-F]{64}\"",
+                "\"content_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"");
+        Assert.assertFalse(compact.equals(invalid));
         byte[] server = concat(frame(1, new byte[0]),
                 frame(576, proto(bytesField(2, proto(field(1, 42), field(5, 1))),
                         field(32, 0))),
@@ -1454,13 +1511,57 @@ public class YkaCaptureAnalyzerTest {
 
     @Test public void profileCannotBindDifferentCatalogBundle() throws Exception {
         String profile = asset("YKACompatibilityProfiles.json")
-                .replace("00000103", "00000101");
+                .replace("\"catalog_bundle_id\":\"00000003\"",
+                        "\"catalog_bundle_id\":\"00000004\"");
         JsonObject report = YkaCaptureAnalyzer.analyze(
                 gameCapture(frame(1, new byte[0]), new byte[0]),
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"), profile);
 
         Assert.assertEquals("instrumentation_unreadable",
                 string(report, "analysis_status"));
+        Assert.assertFalse(report.get("export_allowed").getAsBoolean());
+    }
+
+    @Test public void drawAfterSnapshotIsStaleDrawEvidenceNotAnUnvalidatedMapping()
+            throws Exception {
+        byte[] snapshot = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 81), field(5, 7))));
+        byte[] draw = proto(field(2, 2), field(3, 0), field(4, 81), field(5, 1),
+                bytesField(6, packed(1, 42)));
+        byte[] server = concat(frame(1, new byte[0]),
+                frame(576, proto(bytesField(2, proto(field(1, 42), field(5, 1))),
+                        field(32, 0))),
+                frame(737, snapshot), frame(737, draw));
+        JsonObject report = analyzeGameCapture(server, frame(143, proto(field(2, 0))));
+
+        // Drawing while capturing used to block export as "opcode_mapping_unvalidated",
+        // which compatibility mode cannot relax.
+        Assert.assertEquals("profile", string(report, "opcode_resolution"));
+        String blockers = report.getAsJsonObject("verdict").getAsJsonArray("blockers")
+                .toString();
+        Assert.assertFalse(blockers, blockers.contains("opcode_mapping_unvalidated"));
+        Assert.assertTrue(blockers, blockers.contains("draw_evidence_conflicted_or_incomplete"));
+        Assert.assertEquals(1, report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("draw_count").get("draws_after_snapshot").getAsLong());
+        JsonObject compat = YkaCompatibilityMode.apply(report, true);
+        Assert.assertTrue(compat.get("export_allowed").getAsBoolean());
+    }
+
+    @Test public void malformedWardrobeFragmentMakesTheSnapshotIncomplete() throws Exception {
+        byte[] first = proto(bytesField(2, proto(field(1, 101), field(5, 1))), field(32, 1));
+        // Wire type 3 is unsupported: the middle fragment's protobuf is incomplete.
+        byte[] middle = concat(proto(bytesField(2, proto(field(1, 102), field(5, 1))),
+                field(32, 2)), new byte[]{0x0b});
+        byte[] last = proto(bytesField(2, proto(field(1, 103), field(5, 1))), field(32, 0));
+        byte[] server = concat(frame(1, new byte[0]), frame(576, first),
+                frame(576, middle), frame(576, last));
+        JsonObject report = analyzeGameCapture(server, frame(143, proto(field(2, 0))));
+
+        // The resolver used to drop the malformed fragment silently, so the remaining
+        // two fragments were reported as a complete wardrobe.
+        JsonObject wardrobe = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("wardrobe_presence");
+        Assert.assertFalse(wardrobe.get("snapshot_complete").getAsBoolean());
         Assert.assertFalse(report.get("export_allowed").getAsBoolean());
     }
 
@@ -1494,6 +1595,16 @@ public class YkaCaptureAnalyzerTest {
     private static String asset(String name) throws Exception {
         return new String(Files.readAllBytes(Path.of("src/main/assets/yka", name)),
                 StandardCharsets.UTF_8);
+    }
+
+    private static int sourcePoolCount() throws Exception {
+        return com.google.gson.JsonParser.parseString(asset("YKAPoolCatalog.json"))
+                .getAsJsonObject().getAsJsonArray("pools").size();
+    }
+
+    private static int compactBackgroundCount() throws Exception {
+        return com.google.gson.JsonParser.parseString(asset("YKACompactCatalog.json"))
+                .getAsJsonObject().getAsJsonArray("background").size();
     }
 
     private static Path evidence(String name) {

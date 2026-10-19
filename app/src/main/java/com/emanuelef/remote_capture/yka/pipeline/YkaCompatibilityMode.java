@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 
 import java.util.Arrays;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 /** Export-layer projection for incomplete wardrobe captures. Strict evidence remains untouched. */
@@ -19,7 +20,9 @@ public final class YkaCompatibilityMode {
 
     public static JsonObject apply(JsonObject strictReport, boolean enabled) {
         if (strictReport == null) throw new IllegalArgumentException("report must not be null");
-        JsonObject out = strictReport.deepCopy();
+        JsonObject out = shallowCopy(strictReport);
+        if (strictReport.has("verdict") && strictReport.get("verdict").isJsonObject())
+            out.add("verdict", strictReport.getAsJsonObject("verdict").deepCopy());
         JsonObject marker = new JsonObject();
         marker.addProperty("enabled", enabled);
         marker.addProperty("applied", false);
@@ -60,6 +63,13 @@ public final class YkaCompatibilityMode {
         }
         out.add("verdict", verdict);
         return out;
+    }
+
+    private static JsonObject shallowCopy(JsonObject source) {
+        JsonObject copy = new JsonObject();
+        for (Map.Entry<String, JsonElement> entry : source.entrySet())
+            copy.add(entry.getKey(), entry.getValue());
+        return copy;
     }
 
     public static boolean isCompatibilityReport(JsonObject report) {

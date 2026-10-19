@@ -54,7 +54,7 @@ public final class YkaDiagnosticManager {
             }
             if(application == null) application = context;
             try {
-                repository = new YkaDiagnosticRepository(application);
+                repository = YkaDiagnosticRepository.shared(application);
             } catch(RuntimeException error) {
                 Log.w(TAG, "Could not open durable diagnostics: " + error);
                 repository = new YkaDiagnosticRepository();
@@ -365,7 +365,7 @@ public final class YkaDiagnosticManager {
         }
         if(repository == null && application != null) {
             try {
-                repository = new YkaDiagnosticRepository(application);
+                repository = YkaDiagnosticRepository.shared(application);
             } catch(RuntimeException error) {
                 Log.w(TAG, "Could not open diagnostics repository: " + error);
                 repository = new YkaDiagnosticRepository();

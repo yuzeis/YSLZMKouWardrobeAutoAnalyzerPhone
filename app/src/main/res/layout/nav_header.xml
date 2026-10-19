@@ -51,4 +51,21 @@
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintRight_toRightOf="parent" />
 
+    <TextView
+        android:id="@+id/yka_dictionary_status"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:layout_marginEnd="8dp"
+        android:layout_marginBottom="2dp"
+        android:ellipsize="end"
+        android:gravity="end"
+        android:maxLines="2"
+        android:textColor="@android:color/primary_text_dark"
+        android:textSize="10sp"
+        app:layout_constraintBottom_toTopOf="@id/app_version"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        tools:text="C2 dictionary v4 | bundled" />
+
 </androidx.constraintlayout.widget.ConstraintLayout>

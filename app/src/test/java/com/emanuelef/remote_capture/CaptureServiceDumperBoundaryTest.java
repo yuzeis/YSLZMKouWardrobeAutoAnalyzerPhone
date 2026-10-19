@@ -21,6 +21,12 @@ import java.util.concurrent.TimeUnit;
 
 @RunWith(RobolectricTestRunner.class)
 public class CaptureServiceDumperBoundaryTest {
+    @Test public void firstTargetNotificationRequiresAnUnseenMatch() {
+        Assert.assertTrue(CaptureService.shouldReportFirstTargetPacket(false, true));
+        Assert.assertFalse(CaptureService.shouldReportFirstTargetPacket(true, true));
+        Assert.assertFalse(CaptureService.shouldReportFirstTargetPacket(false, false));
+    }
+
     @Test public void fullDumpQueueNeverHoldsAnalysisBoundaryWhileWaiting() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         CaptureService service = new CaptureService();

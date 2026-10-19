@@ -10,17 +10,42 @@ Tests in PCAPdroid can be split in the following categories:
 - [Native tests](https://github.com/emanuele-f/PCAPdroid/tree/master/app/src/main/jni/tests):
   tests and fuzzing targets for native code. Check out their readme for more details.
 
-The tests are executed on every push via the
-[Github workflows](https://github.com/emanuele-f/PCAPdroid/tree/master/.github/workflows).
+PCAPdroid 上游通过其
+[GitHub workflows](https://github.com/emanuele-f/PCAPdroid/tree/master/.github/workflows)
+执行推送测试；本源码快照不包含 YKAPhone 自有的 GitHub Actions 工作流。
 
-Apart from automatic tests, the following manual tests should be performed
-before every release:
+The following are recommended physical-device checks. They were not executed
+for YKAPhone Ver1.3-rc2 because no physical device was attached; MuMu launch and
+packaging checks are not presented as a substitute:
 
 - Test on devices matching the `minSdkVersion` (currently Android SDK 21)
-- Test on devices matching the `targetSdkVersion` (currently Android SDK 31)
+- Test on devices matching the `targetSdkVersion` (currently Android SDK 35)
 - Rotate the device, put activity in background, clear from recent activities
 - Java memory consumption tests via the [Memory Profiler](https://developer.android.com/studio/profile/memory-profiler)
 - Manual malware detection test against `internetbadguys.com` and `0.0.0.1`
+
+YKAPhone release verification runs the Standard debug and release Android
+unit-test variants, the Standard release lint/build, the Python
+codec/dictionary suites, and the HTTPS collector suite. Private PCAP fixtures
+stay outside the source tree and are exposed only for the integration gate:
+
+```powershell
+.\gradlew.bat testStandardDebugUnitTest testStandardReleaseUnitTest
+.\gradlew.bat lintStandardRelease assembleStandardRelease
+python -m unittest tools.test_yka_c1_dictionary tools.test_yka_c1_codec4
+python -m unittest discover -s deployment\ykaphone-pcap-collector\tests -p "test_*.py"
+```
+
+The public source ZIP is additionally extracted into a fresh ASCII-only path
+and rebuilt there. Real YKA captures, account data, signing material, and raw
+device logs are never copied into that archive.
+
+The final Ver1.3-rc2 APK also completed one MuMu end-to-end acceptance run:
+the game remained foreground, capture analyzed and stopped automatically, the
+background service replaced a clipboard sentinel before MainActivity resumed,
+and the clipboard UTF-8 bytes and SHA-256 matched the persisted canonical JSON
+exactly. This emulator result does not claim iQOO, Redmi K80, or other physical
+OEM-device coverage.
 
 ## VPN mode performance
 

@@ -1,6 +1,11 @@
 apply plugin: 'com.android.application'
 
 def hostCmakeVersion = "3.22.1"
+def ykaAsciiBuildRoot = providers.gradleProperty("ykaAsciiBuildRoot").orNull
+
+if (ykaAsciiBuildRoot != null) {
+    layout.buildDirectory.set(file("${ykaAsciiBuildRoot}/app"))
+}
 
 android {
     ndkVersion "28.2.13676358"
@@ -10,8 +15,8 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10401
-        versionName "Ver1.4-beta1-Tiefseezorn"
+        versionCode 10602
+        versionName "Ver1.6-beta2-Erlosung"
 
         // only include full translations
         // NOTE: keep in sync with locales_config.xml
@@ -65,6 +70,11 @@ android {
         cmake {
             path file('src/main/jni/CMakeLists.txt')
             version hostCmakeVersion
+
+            // Android SDK CMake 3.22 corrupts non-ASCII Windows paths in Ninja files.
+            if (ykaAsciiBuildRoot != null) {
+                buildStagingDirectory file("${ykaAsciiBuildRoot}/native")
+            }
         }
     }
 

@@ -1,0 +1,6 @@
+<view class="page">
+  <textarea class="input" value="{{input}}" bindinput="onInput" placeholder="粘贴 C2 导入码或 JSON 行数组" auto-height />
+  <button class="decode" bindtap="onDecode" loading="{{loading}}">解析</button>
+  <text wx:if="{{error}}" class="error">{{error}}</text>
+  <textarea wx:if="{{result}}" class="output" value="{{result}}" disabled auto-height />
+</view>

@@ -24,40 +24,73 @@ public final class YkaPcapNgPortFilter {
     private YkaPcapNgPortFilter() {
     }
 
+    public static final class FilterResult {
+        public final byte[] retainedBytes;
+        public final boolean matchedTarget;
+
+        private FilterResult(byte[] retainedBytes, boolean matchedTarget) {
+            this.retainedBytes = retainedBytes;
+            this.matchedTarget = matchedTarget;
+        }
+    }
+
+    /** A malformed chunk that may still contain a previously validated target packet. */
+    public static final class MalformedChunkException extends IllegalArgumentException {
+        public final boolean matchedTarget;
+
+        private MalformedChunkException(String message, boolean matchedTarget,
+                                        IllegalArgumentException cause) {
+            super(message, cause);
+            this.matchedTarget = matchedTarget;
+        }
+    }
+
     public static byte[] retainTcpPorts(byte[] blocks, Set<Integer> ports) {
+        return retainTcpPortsWithMatch(blocks, ports).retainedBytes;
+    }
+
+    /** Filters a chunk once and reports whether any complete target packet was observed. */
+    public static FilterResult retainTcpPortsWithMatch(byte[] blocks, Set<Integer> ports) {
         if(blocks == null || blocks.length == 0)
-            return new byte[0];
+            return new FilterResult(new byte[0], false);
         if(ports == null || ports.isEmpty())
             throw new IllegalArgumentException("at least one analysis port is required");
 
         ByteArrayOutputStream retained = null;
+        boolean matchedTarget = false;
         int offset = 0;
         while(offset < blocks.length) {
-            if(blocks.length - offset < 12)
-                throw new IllegalArgumentException("truncated PCAPNG block");
-            long blockType = littleU32(blocks, offset);
-            long blockLengthValue = littleU32(blocks, offset + 4);
-            if(blockLengthValue < 12 || blockLengthValue > Integer.MAX_VALUE
-                    || (blockLengthValue & 3) != 0
-                    || blockLengthValue > blocks.length - offset)
-                throw new IllegalArgumentException("invalid PCAPNG block length");
-            int blockLength = (int)blockLengthValue;
-            if(littleU32(blocks, offset + blockLength - 4) != blockLengthValue)
-                throw new IllegalArgumentException("PCAPNG block trailer mismatch");
+            try {
+                if(blocks.length - offset < 12)
+                    throw new IllegalArgumentException("truncated PCAPNG block");
+                long blockType = littleU32(blocks, offset);
+                long blockLengthValue = littleU32(blocks, offset + 4);
+                if(blockLengthValue < 12 || blockLengthValue > Integer.MAX_VALUE
+                        || (blockLengthValue & 3) != 0
+                        || blockLengthValue > blocks.length - offset)
+                    throw new IllegalArgumentException("invalid PCAPNG block length");
+                int blockLength = (int)blockLengthValue;
+                if(littleU32(blocks, offset + blockLength - 4) != blockLengthValue)
+                    throw new IllegalArgumentException("PCAPNG block trailer mismatch");
 
-            boolean keepContext = blockType == SECTION_HEADER_BLOCK
-                    || blockType == INTERFACE_DESCRIPTION_BLOCK;
-            boolean keepPacket = blockType == ENHANCED_PACKET_BLOCK
-                    && enhancedPacketMatches(blocks, offset, blockLength, ports);
-            if(keepContext || keepPacket) {
-                if(retained == null)
-                    retained = new ByteArrayOutputStream(
-                            Math.min(blocks.length, 64 * 1024));
-                retained.write(blocks, offset, blockLength);
+                boolean keepContext = blockType == SECTION_HEADER_BLOCK
+                        || blockType == INTERFACE_DESCRIPTION_BLOCK;
+                boolean keepPacket = blockType == ENHANCED_PACKET_BLOCK
+                        && enhancedPacketMatches(blocks, offset, blockLength, ports);
+                matchedTarget |= keepPacket;
+                if(keepContext || keepPacket) {
+                    if(retained == null)
+                        retained = new ByteArrayOutputStream(
+                                Math.min(blocks.length, 64 * 1024));
+                    retained.write(blocks, offset, blockLength);
+                }
+                offset += blockLength;
+            } catch(IllegalArgumentException error) {
+                throw new MalformedChunkException(error.getMessage(), matchedTarget, error);
             }
-            offset += blockLength;
         }
-        return retained == null ? new byte[0] : retained.toByteArray();
+        return new FilterResult(retained == null ? new byte[0] : retained.toByteArray(),
+                matchedTarget);
     }
 
     /** Returns true only when a complete enhanced-packet block matches a configured port. */

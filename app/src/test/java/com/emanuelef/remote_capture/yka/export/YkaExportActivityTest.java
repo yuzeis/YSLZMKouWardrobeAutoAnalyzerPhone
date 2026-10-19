@@ -7,7 +7,6 @@ import android.widget.EditText;
 import androidx.test.core.app.ApplicationProvider;
 
 import com.emanuelef.remote_capture.R;
-import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
 import com.google.gson.JsonArray;
 
 import org.junit.Assert;
@@ -21,8 +20,6 @@ import org.robolectric.annotation.Config;
 import java.util.ArrayList;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 27)
@@ -72,7 +69,7 @@ public class YkaExportActivityTest {
         controller.destroy();
     }
 
-    @Test public void missingDictionaryKeepsRawJsonAndJ1Available()
+    @Test public void missingCatalogKeepsRawJsonAvailable()
             throws Exception {
         YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
                 resource("YKACompactCatalog.json"), null);
@@ -93,50 +90,16 @@ public class YkaExportActivityTest {
         String raw = YkaExportCodec.canonicalJson(rows);
 
         YkaExportActivity.CodeSet codes =
-                YkaExportActivity.buildCodes(raw, catalog, null);
+                YkaExportActivity.buildCodes(raw, catalog);
         Assert.assertEquals(raw, codes.canonical);
-        Assert.assertTrue(codes.j1.startsWith("J1:"));
-        Assert.assertEquals("", codes.t1);
-        Assert.assertEquals("", codes.t2);
-        Assert.assertNotNull(codes.c1Error);
-        Assert.assertEquals(raw, YkaExportCodec.decodeJ1(codes.j1));
+        Assert.assertFalse(codes.c2Base64.isEmpty());
+        Assert.assertNull(codes.c2Error);
 
         YkaExportActivity.CodeSet withoutRetainedPair =
-                YkaExportActivity.buildCodes(raw, null, null);
+                YkaExportActivity.buildCodes(raw, null);
         Assert.assertEquals(raw, withoutRetainedPair.canonical);
-        Assert.assertEquals(codes.j1, withoutRetainedPair.j1);
-        Assert.assertEquals("", withoutRetainedPair.t1);
-        Assert.assertEquals("", withoutRetainedPair.t2);
-    }
-
-    @Test public void standaloneDictionaryDecodesC1WithoutGeneralConfig()
-            throws Exception {
-        byte[] trust = Files.readAllBytes(Path.of(
-                "src/main/assets/yka/YKAConfigTrust.json"));
-        YkaC1Dictionary dictionary = YkaC1Dictionary.load(
-                resource("YKAC1Dictionary.json").getBytes(StandardCharsets.UTF_8),
-                trust);
-        YkaCompactCodec.Catalog catalog = dictionary.activeCatalog();
-        JsonArray rows = new JsonArray();
-        for(YkaCompactCodec.OrdinaryPool pool : catalog.ordinary) {
-            JsonArray row = new JsonArray();
-            row.add(pool.key);
-            row.add(0);
-            row.add(0);
-            rows.add(row);
-        }
-        for(String key : catalog.backgrounds) {
-            JsonArray row = new JsonArray();
-            row.add(key);
-            row.add(0);
-            rows.add(row);
-        }
-        String raw = YkaExportCodec.canonicalJson(rows);
-        byte[] wire = YkaCompactCodec.encode(raw, catalog, null,
-                dictionary.supportedCodecCount());
-
-        Assert.assertEquals(raw, YkaExportCodec.decodeTransportWithDictionary(
-                YkaExportCodec.encodeBase64(wire), dictionary));
+        Assert.assertEquals("", withoutRetainedPair.c2Base64);
+        Assert.assertNotNull(withoutRetainedPair.c2Error);
     }
 
     private static String resource(String name) throws Exception {

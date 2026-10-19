@@ -20,8 +20,27 @@ public class YkaCompatibilityProfileTest {
         Assert.assertEquals("yslzm-cn-compact-mppc-v1", profile.profileId);
         Assert.assertTrue(profile.isKnownServicePort(9227));
         Assert.assertFalse(profile.isKnownServicePort(44333));
-        Assert.assertEquals("00000103", profile.catalogBundleId);
+        Assert.assertEquals("00000003", profile.catalogBundleId);
+        Assert.assertEquals(3, profile.catalogBundleIdValue);
         Assert.assertEquals(1, profile.parserVersion);
+    }
+
+    @Test public void builtInFallbackIsNotPinnedToOneCatalog() {
+        // The fallback candidate always runs against the verified bundle's catalogs; a
+        // pinned id made it fail every time the remote config moved to a new catalog.
+        YkaCompatibilityProfile builtIn = YkaCompatibilityProfile.builtIn();
+        Assert.assertFalse(builtIn.bindsCatalogBundle());
+        Assert.assertTrue(builtIn.isKnownServicePort(9227));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void loadedProfileCannotClaimTheUnboundCatalogId() throws Exception {
+        String json = new String(Files.readAllBytes(
+                Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
+                StandardCharsets.UTF_8)
+                .replace("\"catalog_bundle_id\":\"00000003\"",
+                        "\"catalog_bundle_id\":\"00000000\"");
+        YkaCompatibilityProfile.load(json);
     }
 
     @Test(expected = IllegalArgumentException.class)
@@ -29,7 +48,7 @@ public class YkaCompatibilityProfileTest {
         String invalid = "{\"schema_version\":1,\"active_profile_id\":\"p\","
                 + "\"profiles\":[{\"profile_id\":\"p\",\"service_ports\":[9227],"
                 + "\"transport\":\"compact-mppc-v1\",\"parser_version\":2,"
-                + "\"catalog_bundle_id\":\"00000102\",\"protocol_signature\":{"
+                + "\"catalog_bundle_id\":\"1\",\"protocol_signature\":{"
                 + "\"client_authentication_type_ids\":[3],"
                 + "\"server_handshake_type_ids\":[1],"
                 + "\"server_business_wrapper_type_ids\":[34]}}]}";

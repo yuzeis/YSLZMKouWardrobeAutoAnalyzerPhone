@@ -12,6 +12,25 @@ public class YkaCompatibilityModeTest {
         assertFalse(out == report);
         assertEquals("partial", out.get("analysis_status").getAsString());
     }
+
+    @Test public void projectionSharesLargeEvidenceButCopiesVerdictAndBlockers() {
+        JsonObject report = reportWithWardrobe(true);
+        JsonObject evidence = new JsonObject();
+        evidence.addProperty("payload", "large");
+        report.add("large_evidence", evidence);
+        JsonObject verdict = report.getAsJsonObject("verdict");
+        JsonArray blockers = verdict.getAsJsonArray("blockers");
+        blockers.add("wardrobe_snapshot_incomplete");
+
+        JsonObject out = YkaCompatibilityMode.apply(report, true);
+
+        assertSame(evidence, out.get("large_evidence"));
+        assertNotSame(verdict, out.get("verdict"));
+        assertNotSame(blockers, out.getAsJsonObject("verdict").get("blockers"));
+        out.getAsJsonObject("verdict").getAsJsonArray("blockers")
+                .add("changed_after_projection");
+        assertEquals(1, blockers.size());
+    }
     @Test public void wardrobeEvidenceRelaxesOnlyKnownBlockers() {
         JsonObject report = new JsonObject(); report.addProperty("analysis_status", "partial"); report.addProperty("export_allowed", false);
         JsonObject cov = new JsonObject(); JsonObject w = new JsonObject(); w.addProperty("status", "observed_present"); w.addProperty("snapshot_observed", true); w.add("fashions", new JsonArray()); cov.add("wardrobe_presence", w); report.add("data_coverage", cov);

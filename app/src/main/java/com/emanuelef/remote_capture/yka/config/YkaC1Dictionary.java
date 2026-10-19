@@ -32,7 +32,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * Verified, self-contained catalog dictionary for C1 wire decoding.
+ * Verified, self-contained catalog dictionary for C2 wire decoding.
  *
  * <p>The signed dictionary fixes transport and codec metadata to compile-time
  * contracts. Remote data selects immutable catalogs but cannot redefine how a
@@ -42,7 +42,8 @@ public final class YkaC1Dictionary {
     public static final int MAX_DICTIONARY_BYTES = 4 * 1024 * 1024;
     public static final int MAX_CATALOGS = 64;
 
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
+    private static final int DICTIONARY_VERSION = 4;
     private static final String FORMAT = "YKA-C1-DICTIONARY";
     private static final String SIGNATURE_ALGORITHM =
             "RSA-3072-PKCS1-v1_5-SHA256";
@@ -50,7 +51,6 @@ public final class YkaC1Dictionary {
             "YKA-C1-DICTIONARY-V1\0".getBytes(StandardCharsets.US_ASCII);
     private static final Pattern IDENTIFIER = Pattern.compile(
             "[A-Za-z0-9][A-Za-z0-9._-]{0,127}");
-    private static final Pattern CATALOG_ID = Pattern.compile("[0-9]{8}");
     private static final Pattern UPPER_SHA256 = Pattern.compile("[0-9A-F]{64}");
 
     private static final Set<String> ROOT_KEYS = new HashSet<>(Arrays.asList(
@@ -58,61 +58,81 @@ public final class YkaC1Dictionary {
             "issued_at", "payload_sha256", "payload", "signature"));
     private static final Set<String> PAYLOAD_KEYS = new HashSet<>(Arrays.asList(
             "format", "active_catalog_id", "wire_contract",
-            "codec_contracts", "catalogs"));
+            "format_versions", "catalogs"));
     private static final Set<String> SIGNATURE_KEYS = new HashSet<>(Arrays.asList(
             "algorithm", "key_id", "value"));
     private static final Set<String> WIRE_CONTRACT_KEYS =
             new HashSet<>(Arrays.asList(
             "profile", "header_domain", "catalog_id_encoding", "crc32",
-            "crc_input", "zero_padding"));
-    private static final Set<String> CODEC_CONTRACT_KEYS =
-            new HashSet<>(Arrays.asList("codec_id", "profile"));
-    private static final String[] CODEC_PROFILES = {
-            "C1-H1-S-v1",
-            "C1-H1-SB-v1",
-            "C1-H1-SD-v1",
-            "C1-H1-SDB-v1",
-            "C1-D2-OE-v1"
-    };
+            "crc_input", "entropy_coder", "probability_precision",
+            "transport"));
+    private static final Set<String> FORMAT_VERSION_KEYS =
+            new HashSet<>(Arrays.asList("version", "profile"));
 
     private final long dictionaryVersion;
     private final String dictionaryId;
     private final long issuedAt;
     private final String payloadSha;
-    private final String activeCatalogId;
-    private final int supportedCodecCount;
-    private final Map<String, YkaCompactCodec.Catalog> catalogs;
+    private final int activeCatalogId;
+    private final Map<Integer, YkaCompactCodec.Catalog> catalogs;
 
     private YkaC1Dictionary(long dictionaryVersion, String dictionaryId,
                             long issuedAt, String payloadSha,
-                            String activeCatalogId, int supportedCodecCount,
-                            Map<String, YkaCompactCodec.Catalog> catalogs) {
+                            int activeCatalogId,
+                            Map<Integer, YkaCompactCodec.Catalog> catalogs) {
         this.dictionaryVersion = dictionaryVersion;
         this.dictionaryId = dictionaryId;
         this.issuedAt = issuedAt;
         this.payloadSha = payloadSha;
         this.activeCatalogId = activeCatalogId;
-        this.supportedCodecCount = supportedCodecCount;
         this.catalogs = Collections.unmodifiableMap(new LinkedHashMap<>(catalogs));
     }
 
+    /** Verified dictionaries keyed by the SHA-256 of the exact document and trust bytes. */
+    private static final int VERIFIED_CACHE_ENTRIES = 4;
+    private static final Map<String, YkaC1Dictionary> VERIFIED =
+            new LinkedHashMap<>(8, 0.75f, true);
+
     /** Parse and verify one standalone dictionary and its RSA trust binding. */
     public static YkaC1Dictionary load(byte[] documentBytes, byte[] trustBytes) {
-        requireBounded(documentBytes, MAX_DICTIONARY_BYTES, "C1 dictionary");
+        requireBounded(documentBytes, MAX_DICTIONARY_BYTES, "C2 dictionary");
         requireBounded(trustBytes, 64 * 1024, "trust store");
+        // Nothing in the dictionary check depends on the clock, so identical bytes
+        // always verify identically; the stores re-read it several times per snapshot.
+        String key = sha256(documentBytes) + ":" + sha256(trustBytes);
+        YkaC1Dictionary verified;
+        synchronized(VERIFIED) {
+            verified = VERIFIED.get(key);
+        }
+        if(verified != null)
+            return verified;
+        verified = loadUncached(documentBytes, trustBytes);
+        synchronized(VERIFIED) {
+            VERIFIED.put(key, verified);
+            while(VERIFIED.size() > VERIFIED_CACHE_ENTRIES)
+                VERIFIED.remove(VERIFIED.keySet().iterator().next());
+        }
+        return verified;
+    }
 
+    private static YkaC1Dictionary loadUncached(byte[] documentBytes,
+                                                byte[] trustBytes) {
         JsonObject root = YkaConfigVerifier.parseObject(
-                strictUtf8(documentBytes, "C1 dictionary"), "C1 dictionary");
+                strictUtf8(documentBytes, "C2 dictionary"), "C2 dictionary");
         JsonObject trust = YkaConfigVerifier.parseObject(
                 strictUtf8(trustBytes, "trust store"), "trust store");
-        requireExactKeys(root, ROOT_KEYS, "C1 dictionary root");
+        requireExactKeys(root, ROOT_KEYS, "C2 dictionary root");
 
         int schemaVersion = requiredInt(root, "schema_version", 1,
                 Integer.MAX_VALUE);
         if(schemaVersion != SCHEMA_VERSION)
-            throw failure("unsupported C1 dictionary schema");
+            throw failure("unsupported C2 dictionary schema");
         long dictionaryVersion = requiredLong(root, "dictionary_version", 1,
                 YkaCompactCodec.MAX_SAFE_INTEGER);
+        // 4 is the first C2 dictionary generation; later generations keep the
+        // same schema and advance the version for the anti-rollback floor.
+        if(dictionaryVersion < DICTIONARY_VERSION)
+            throw failure("unsupported C2 dictionary version");
         String dictionaryId = requiredString(root, "dictionary_id", 1, 128);
         if(!IDENTIFIER.matcher(dictionaryId).matches())
             throw failure("dictionary_id is invalid");
@@ -123,15 +143,15 @@ public final class YkaC1Dictionary {
 
         JsonObject signatureObject = requiredObject(root, "signature");
         requireExactKeys(signatureObject, SIGNATURE_KEYS,
-                "C1 dictionary signature");
+                "C2 dictionary signature");
         String algorithm = requiredString(signatureObject, "algorithm", 1, 64);
         if(!SIGNATURE_ALGORITHM.equals(algorithm))
-            throw failure("unsupported C1 dictionary signature algorithm");
+            throw failure("unsupported C2 dictionary signature algorithm");
         String keyId = requiredString(signatureObject, "key_id", 1, 128);
         byte[] signature = decodeBase64(requiredString(signatureObject,
-                "value", 1, 8192), "C1 dictionary signature");
+                "value", 1, 8192), "C2 dictionary signature");
         if(signature.length != 384)
-            throw failure("C1 dictionary signature length is invalid");
+            throw failure("C2 dictionary signature length is invalid");
         PublicKey trustedKey = YkaConfigVerifier.trustedKey(
                 trust, keyId, algorithm);
 
@@ -147,46 +167,43 @@ public final class YkaC1Dictionary {
         YkaConfigVerifier.verifySignature(trustedKey, signedBytes, signature);
 
         JsonObject payload = requiredObject(root, "payload");
-        requireExactKeys(payload, PAYLOAD_KEYS, "C1 dictionary payload");
+        requireExactKeys(payload, PAYLOAD_KEYS, "C2 dictionary payload");
         String actualPayloadSha = sha256(YkaConfigVerifier.canonicalBytes(payload));
         if(!payloadSha.equals(actualPayloadSha))
-            throw failure("C1 dictionary payload hash does not match");
+            throw failure("C2 dictionary payload hash does not match");
         if(!FORMAT.equals(requiredString(payload, "format", 1, 64)))
-            throw failure("unsupported C1 dictionary format");
+            throw failure("unsupported C2 dictionary format");
 
-        String activeCatalogId = requiredCatalogId(payload, "active_catalog_id");
+        int activeCatalogId = requiredCatalogId(payload, "active_catalog_id");
         verifyWireContract(requiredObject(payload, "wire_contract"));
-        int supportedCodecCount =
-                verifyCodecContracts(requiredArray(payload, "codec_contracts"));
-        Map<String, YkaCompactCodec.Catalog> catalogs =
+        verifyFormatVersions(requiredArray(payload, "format_versions"));
+        Map<Integer, YkaCompactCodec.Catalog> catalogs =
                 loadCatalogs(requiredArray(payload, "catalogs"));
         if(!catalogs.containsKey(activeCatalogId))
-            throw failure("active C1 catalog is missing");
+            throw failure("active C2 catalog is missing");
 
         return new YkaC1Dictionary(dictionaryVersion, dictionaryId, issuedAt,
-                payloadSha, activeCatalogId, supportedCodecCount, catalogs);
+                payloadSha, activeCatalogId, catalogs);
     }
 
     public YkaCompactCodec.Catalog activeCatalog() {
         return catalogs.get(activeCatalogId);
     }
 
-    public YkaCompactCodec.Catalog catalog(String catalogId) {
-        if(catalogId == null || !CATALOG_ID.matcher(catalogId).matches())
-            throw failure("C1 catalog_id is invalid");
+    public YkaCompactCodec.Catalog catalog(int catalogId) {
+        requireCatalogId(catalogId, "catalog_id");
         YkaCompactCodec.Catalog catalog = catalogs.get(catalogId);
         if(catalog == null)
-            throw failure("C1 catalog_id is unknown");
+            throw failure("C2 catalog_id is unknown");
         return catalog;
     }
 
-    /** Select the exact immutable catalog named by the C1 wire header. */
+    /** Select the exact immutable catalog named by the C2 wire header. */
     public YkaCompactCodec.Catalog catalogForWire(byte[] wire) {
-        if(wire == null || wire.length < 9)
-            throw failure("C1 wire length is invalid");
-        int codecId = wire[4] & 0xFF;
-        if(codecId >= supportedCodecCount)
-            throw failure("C1 codec_id is not covered by this dictionary");
+        if(wire == null || wire.length < 7)
+            throw failure("C2 wire length is invalid");
+        if((wire[0] & 0xFF) != 1)
+            throw failure("unsupported C2 wire format_version");
         return catalog(decodeCatalogId(wire));
     }
 
@@ -210,91 +227,85 @@ public final class YkaC1Dictionary {
         return payloadSha;
     }
 
-    /** Number of contiguous codec ids (0..count-1) covered by this dictionary. */
-    public int supportedCodecCount() {
-        return supportedCodecCount;
-    }
-
     private static void verifyWireContract(JsonObject contract) {
         requireExactKeys(contract, WIRE_CONTRACT_KEYS,
-                "C1 wire contract");
-        requireExactString(contract, "profile", "YSLZM-WIRE-H1-v1");
-        requireExactString(contract, "header_domain", "YSLZM-WIRE-H1");
-        requireExactString(contract, "catalog_id_encoding", "BCD8");
+                "C2 wire contract");
+        requireExactString(contract, "profile", "YSLZM-WIRE-2-v1");
+        requireExactString(contract, "header_domain", "YSLZM-WIRE-2");
+        requireExactString(contract, "catalog_id_encoding", "u16be");
         requireExactString(contract, "crc32", "IEEE-BE");
-        requireExactString(contract, "crc_input", "domain|prefix|payload");
-        requireExactString(contract, "zero_padding", "required");
+        requireExactString(contract, "crc_input", "domain|header|payload");
+        requireExactString(contract, "entropy_coder", "RC-1");
+        if(requiredInt(contract, "probability_precision", 1, 32) != 16)
+            throw failure("C2 probability precision does not match compiled contract");
+        JsonArray transport = requiredArray(contract, "transport");
+        if(transport.size() != 1 || !transport.get(0).isJsonPrimitive()
+                || !"base64".equals(transport.get(0).getAsString()))
+            throw failure("C2 transport does not match compiled contract");
     }
 
-    private static int verifyCodecContracts(JsonArray contracts) {
-        if(contracts.size() != CODEC_PROFILES.length)
-            throw failure("C1 codec contracts do not match the compiled set");
-        for(int index = 0; index < contracts.size(); index++) {
-            JsonElement element = contracts.get(index);
+    private static void verifyFormatVersions(JsonArray versions) {
+        if(versions.size() != 1)
+            throw failure("C2 format_versions do not match the compiled set");
+        for(int index = 0; index < versions.size(); index++) {
+            JsonElement element = versions.get(index);
             if(!element.isJsonObject())
-                throw failure("C1 codec contract must be an object");
-            JsonObject contract = element.getAsJsonObject();
-            requireExactKeys(contract, CODEC_CONTRACT_KEYS,
-                    "C1 codec contract");
-            if(requiredInt(contract, "codec_id", 0, 255) != index)
-                throw failure("C1 codec contracts are duplicated or out of order");
-            requireExactString(contract, "profile", CODEC_PROFILES[index]);
+                throw failure("C2 format_version must be an object");
+            JsonObject version = element.getAsJsonObject();
+            requireExactKeys(version, FORMAT_VERSION_KEYS, "C2 format_version");
+            if(requiredInt(version, "version", 1, 1) != 1
+                    || !"C1-D3-AC-v1".equals(
+                    requiredString(version, "profile", 1, 128)))
+                throw failure("C2 format_versions do not match the compiled set");
         }
-        return contracts.size();
     }
 
-    private static Map<String, YkaCompactCodec.Catalog> loadCatalogs(
+    private static Map<Integer, YkaCompactCodec.Catalog> loadCatalogs(
             JsonArray source) {
         if(source.size() == 0 || source.size() > MAX_CATALOGS)
-            throw failure("C1 dictionary catalog count is invalid");
-        LinkedHashMap<String, YkaCompactCodec.Catalog> catalogs =
+            throw failure("C2 dictionary catalog count is invalid");
+        LinkedHashMap<Integer, YkaCompactCodec.Catalog> catalogs =
                 new LinkedHashMap<>();
-        String previousId = null;
+        int previousId = 0;
         for(JsonElement element : source) {
             if(!element.isJsonObject())
-                throw failure("C1 catalog entry must be a full catalog object");
+                throw failure("C2 catalog entry must be a full catalog object");
             JsonObject catalogObject = element.getAsJsonObject();
-            String catalogId = requiredCatalogId(catalogObject, "catalog_id");
-            if(previousId != null && previousId.compareTo(catalogId) >= 0)
-                throw failure(previousId.equals(catalogId)
-                        ? "C1 dictionary contains a duplicate catalog_id"
-                        : "C1 dictionary catalogs are not sorted by catalog_id");
+            int catalogId = requiredCatalogId(catalogObject, "catalog_id");
+            if(previousId != 0 && previousId >= catalogId)
+                throw failure(previousId == catalogId
+                        ? "C2 dictionary contains a duplicate catalog_id"
+                        : "C2 dictionary catalogs are not sorted by catalog_id");
             YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
                     catalogObject.toString(), null);
-            if(!catalogId.equals(catalog.catalogId()))
-                throw failure("C1 catalog_id binding does not match");
+            if(catalogId != catalog.catalogIdValue())
+                throw failure("C2 catalog_id binding does not match");
             if(catalogs.put(catalogId, catalog) != null)
-                throw failure("C1 dictionary contains a duplicate catalog_id");
+                throw failure("C2 dictionary contains a duplicate catalog_id");
             previousId = catalogId;
         }
         return catalogs;
     }
 
-    private static String decodeCatalogId(byte[] wire) {
-        StringBuilder output = new StringBuilder(8);
-        for(int index = 0; index < 4; index++) {
-            int value = wire[index] & 0xFF;
-            int high = value >>> 4;
-            int low = value & 0x0F;
-            if(high > 9 || low > 9)
-                throw failure("C1 catalog_id contains invalid BCD");
-            output.append((char)('0' + high));
-            output.append((char)('0' + low));
-        }
-        return output.toString();
+    private static int decodeCatalogId(byte[] wire) {
+        return ((wire[1] & 0xFF) << 8) | (wire[2] & 0xFF);
     }
 
     private static void requireExactString(JsonObject source, String key,
                                            String expected) {
         if(!expected.equals(requiredString(source, key, 1, 128)))
-            throw failure("C1 contract does not match compiled " + key);
+            throw failure("C2 contract does not match compiled " + key);
     }
 
-    private static String requiredCatalogId(JsonObject source, String key) {
-        String value = requiredString(source, key, 8, 8);
-        if(!CATALOG_ID.matcher(value).matches())
-            throw failure(key + " must contain exactly eight decimal digits");
+    private static int requiredCatalogId(JsonObject source, String key) {
+        int value = requiredInt(source, key, 1, 0xFFFF);
+        requireCatalogId(value, key);
         return value;
+    }
+
+    private static void requireCatalogId(int value, String key) {
+        if(value < 1 || value > 0xFFFF)
+            throw failure(key + " must be an unsigned uint16 catalog id");
     }
 
     private static JsonObject requiredObject(JsonObject source, String key) {

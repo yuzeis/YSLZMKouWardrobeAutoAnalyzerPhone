@@ -13,23 +13,48 @@ import java.io.OutputStreamWriter;
 import java.io.Reader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 
-/** Thread-safe bounded history of completed or failed diagnostics. */
+/**
+ * Thread-safe bounded history of completed or failed diagnostics.
+ *
+ * <p>Callers include the VPN packet thread (traffic stats every 2 s) and the main thread,
+ * so persistence never runs on the caller: {@link #add}/{@link #update}/{@link #clear}
+ * only mark the history dirty and a single background writer serializes and rewrites the
+ * file after a short coalescing delay.</p>
+ */
 public final class YkaDiagnosticRepository {
     public static final int DEFAULT_LIMIT = 5;
+    static final long WRITE_DELAY_MS = 1_000L;
+    private static final String FILE_NAME = "yka-diagnostics.json";
+    /** One writer for every repository instance, so writes to the same file never interleave. */
+    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "yka-diagnostics-writer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static YkaDiagnosticRepository shared;
+
     private final int limit;
     private final Deque<YkaDiagnosticSession> sessions = new ArrayDeque<>();
     private final File persistenceFile;
+    private final long writeDelayMillis;
     private final Gson gson = new Gson();
+    private boolean writeScheduled;
+    private Future<?> lastWrite;
 
     public YkaDiagnosticRepository() {
-        this(DEFAULT_LIMIT, null);
+        this(DEFAULT_LIMIT, (File) null, 0L);
     }
 
     public YkaDiagnosticRepository(int limit) {
-        this(limit, null);
+        this(limit, (File) null, 0L);
     }
 
     public YkaDiagnosticRepository(Context context) {
@@ -37,10 +62,27 @@ public final class YkaDiagnosticRepository {
     }
 
     public YkaDiagnosticRepository(int limit, Context context) {
+        this(limit, context == null ? null
+                : new File(context.getApplicationContext().getFilesDir(), FILE_NAME),
+                WRITE_DELAY_MS);
+    }
+
+    YkaDiagnosticRepository(int limit, File persistenceFile, long writeDelayMillis) {
         if (limit < 1) throw new IllegalArgumentException("limit must be positive");
         this.limit = limit;
-        this.persistenceFile = context == null ? null : new File(context.getApplicationContext().getFilesDir(), "yka-diagnostics.json");
+        this.persistenceFile = persistenceFile;
+        this.writeDelayMillis = Math.max(0L, writeDelayMillis);
         load();
+    }
+
+    /**
+     * The process-wide history. The recorder and the viewer must share it: a second
+     * instance would keep its own copy and overwrite the other's changes (for example a
+     * "clear" would be undone by the next write).
+     */
+    public static synchronized YkaDiagnosticRepository shared(Context context) {
+        if (shared == null) shared = new YkaDiagnosticRepository(context);
+        return shared;
     }
 
     public synchronized void add(YkaDiagnosticSession session) {
@@ -74,6 +116,16 @@ public final class YkaDiagnosticRepository {
         persist();
     }
 
+    /** Blocks until every write requested so far has reached the file. */
+    void flush() throws Exception {
+        Future<?> pending;
+        synchronized (this) {
+            pending = lastWrite;
+        }
+        if (pending != null) pending.get(10, TimeUnit.SECONDS);
+        WRITER.submit(() -> { }).get(10, TimeUnit.SECONDS);
+    }
+
     private void load() {
         if (persistenceFile == null || !persistenceFile.isFile()) return;
         try (Reader reader = new InputStreamReader(new java.io.FileInputStream(persistenceFile), StandardCharsets.UTF_8)) {
@@ -90,11 +142,36 @@ public final class YkaDiagnosticRepository {
         } catch (Exception ignored) { }
     }
 
+    /** Called with this repository's monitor held; only schedules the write. */
     private void persist() {
-        if (persistenceFile == null) return;
+        if (persistenceFile == null || writeScheduled) return;
+        writeScheduled = true;
+        try {
+            lastWrite = WRITER.submit(() -> {
+                if (writeDelayMillis > 0) {
+                    try {
+                        Thread.sleep(writeDelayMillis);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                writeNow();
+            });
+        } catch (RuntimeException rejected) {
+            writeScheduled = false;
+        }
+    }
+
+    private void writeNow() {
+        List<YkaDiagnosticSession> copy;
+        synchronized (this) {
+            writeScheduled = false;
+            copy = new ArrayList<>(sessions);
+        }
+        // Serialize outside the repository monitor; each session guards its own state.
+        List<String> json = new ArrayList<>(copy.size());
+        for (YkaDiagnosticSession session : copy) json.add(session.toJson());
         File tmp = new File(persistenceFile.getParentFile(), persistenceFile.getName() + ".tmp");
-        List<String> json = new ArrayList<>();
-        for (YkaDiagnosticSession session : sessions) json.add(session.toJson());
         try (Writer writer = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
             gson.toJson(json, writer);
         } catch (Exception ignored) {

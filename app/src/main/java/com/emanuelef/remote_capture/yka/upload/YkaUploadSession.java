@@ -58,11 +58,14 @@ public final class YkaUploadSession {
     private final File directory;
     private final File pcap;
     private final byte[] pcapHeader;
+    private final YkaConfigDictionaryPairStore.Snapshot configPair;
 
-    private YkaUploadSession(File directory, byte[] pcapHeader) {
+    private YkaUploadSession(File directory, byte[] pcapHeader,
+                             YkaConfigDictionaryPairStore.Snapshot configPair) {
         this.directory = directory;
         this.pcap = new File(directory, "capture.pcapng");
         this.pcapHeader = YkaPrivatePcapDumper.normalizePcapNgHeader(pcapHeader);
+        this.configPair = configPair;
     }
 
     public static YkaUploadSession create(Context context, String sessionId) throws IOException {
@@ -71,6 +74,22 @@ public final class YkaUploadSession {
 
     public static YkaUploadSession create(Context context, String sessionId,
                                           byte[] pcapHeader) throws IOException {
+        final YkaConfigDictionaryPairStore.Snapshot snapshot;
+        try {
+            snapshot = YkaConfigDictionaryPairStore.open(context).snapshot();
+        } catch(RuntimeException error) {
+            throw new IOException("verified YKA configuration/dictionary pair is unavailable",
+                    error);
+        }
+        return create(context, sessionId, pcapHeader, snapshot);
+    }
+
+    public static YkaUploadSession create(Context context, String sessionId,
+                                          byte[] pcapHeader,
+                                          YkaConfigDictionaryPairStore.Snapshot configPair)
+            throws IOException {
+        if(configPair == null)
+            throw new IOException("verified YKA configuration/dictionary pair is unavailable");
         String safeId = sessionId == null ? "" : sessionId.replaceAll("[^A-Za-z0-9_-]", "_");
         if(safeId.isEmpty()) throw new IOException("upload session id is empty");
         File root = new File(context.getNoBackupFilesDir(), ROOT).getCanonicalFile();
@@ -79,7 +98,7 @@ public final class YkaUploadSession {
         File directory = new File(root, safeId).getCanonicalFile();
         if(!isInside(root, directory) || (!directory.isDirectory() && !directory.mkdirs()))
             throw new IOException("could not create private upload session");
-        return new YkaUploadSession(directory, pcapHeader);
+        return new YkaUploadSession(directory, pcapHeader, configPair);
     }
 
     public File directory() { return directory; }
@@ -129,6 +148,7 @@ public final class YkaUploadSession {
                          String diagnosticJson) throws IOException {
         if(result == null)
             throw new IllegalArgumentException("successful upload requires an analysis result");
+        validateResultSnapshot(result);
         validateUploadInputs(settings);
         JsonObject capture = result.report.has("capture")
                 && result.report.get("capture").isJsonObject()
@@ -136,7 +156,7 @@ public final class YkaUploadSession {
         writeCommonArtifacts(context, settings, capture, GSON.toJson(result.report),
                 diagnosticJson, true);
         writeText("canonical.json", result.canonicalJson);
-        writeText("import-code.json", result.j1);
+        writeText("import-code.json", result.c2Base64);
     }
 
     public void completeFailure(Context context, CaptureSettings settings, String failureReason,
@@ -182,6 +202,22 @@ public final class YkaUploadSession {
             throw new IOException("upload consent does not match the collector endpoint/schema");
         if(!pcap.isFile() || pcap.length() == 0)
             throw new IOException("private upload PCAP is empty");
+    }
+
+    private void validateResultSnapshot(YkaAutoCaptureProcessor.Result result)
+            throws IOException {
+        YkaConfigBundle config = configPair.config();
+        if(!config.configId().equals(result.configId)
+                || config.configVersion() != result.configVersion
+                || !config.signedPayloadSha256().equals(result.configPayloadSha256)
+                || !configPair.dictionary().dictionaryId().equals(result.dictionaryId)
+                || configPair.dictionary().dictionaryVersion() != result.dictionaryVersion
+                || !configPair.dictionary().payloadSha().equals(
+                result.dictionaryPayloadSha256)
+                || configPair.catalog().catalogIdValue() != result.catalogId
+                || !configPair.catalog().contentSha256().equals(
+                result.catalogContentSha256))
+            throw new IOException("analysis result does not match the upload session snapshot");
     }
 
     private void writeCommonArtifacts(Context context, CaptureSettings settings, JsonObject capture,
@@ -411,9 +447,7 @@ public final class YkaUploadSession {
 
     private JsonObject config(Context context) throws IOException {
         try {
-            YkaConfigDictionaryPairStore.Snapshot snapshot =
-                    YkaConfigDictionaryPairStore.open(context).snapshot();
-            YkaConfigBundle config = snapshot.config();
+            YkaConfigBundle config = configPair.config();
             JsonObject value = new JsonObject();
             value.addProperty("schema_version", config.schemaVersion());
             value.addProperty("config_id", config.configId());
@@ -429,9 +463,14 @@ public final class YkaUploadSession {
             value.add("compact_catalog", parse(config.compactCatalogJson()));
             value.add("compact_registry", parse(config.compactRegistryJson()));
             value.add("pool_catalog", parse(config.poolCatalogJson()));
-            value.addProperty("dictionary_id", snapshot.dictionary().dictionaryId());
-            value.addProperty("dictionary_version", snapshot.dictionary().dictionaryVersion());
-            value.addProperty("dictionary_payload_sha256", snapshot.dictionary().payloadSha());
+            value.addProperty("dictionary_id", configPair.dictionary().dictionaryId());
+            value.addProperty("dictionary_version",
+                    configPair.dictionary().dictionaryVersion());
+            value.addProperty("dictionary_payload_sha256",
+                    configPair.dictionary().payloadSha());
+            value.addProperty("catalog_id", configPair.catalog().catalogIdValue());
+            value.addProperty("catalog_content_sha256",
+                    configPair.catalog().contentSha256());
             return value;
         } catch(RuntimeException error) {
             throw new IOException("could not snapshot effective parser configuration", error);

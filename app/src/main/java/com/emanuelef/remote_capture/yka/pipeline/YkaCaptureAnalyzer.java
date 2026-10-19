@@ -19,6 +19,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
+import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.nio.charset.StandardCharsets;
@@ -31,9 +32,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -48,6 +48,7 @@ public final class YkaCaptureAnalyzer {
     private static final int MAX_BUSINESS_CACHE_ENTRIES = 2;
     private static final int MAX_FRAME_EVIDENCE = 4096;
     private static final int MAX_OPCODE_EVIDENCE = 4096;
+    private static final int MAX_DECODE_ERRORS = 512;
     private static final Pattern ACCOUNT_IDENTITY_PATTERN = Pattern.compile(
             "([1-9][0-9]{5,14})\\$([A-Za-z0-9_-]{1,32})@([1-9][0-9]{0,9})");
 
@@ -118,11 +119,14 @@ public final class YkaCaptureAnalyzer {
         private final String captureSha256;
         private final int packetCount;
         private final List<String> packetErrors;
+        private final int packetErrorTotalCount;
         private final List<YkaTcpFlow> observedFlows;
         private final Set<Integer> servicePorts;
-        private final ConcurrentHashMap<String, DecodedPair> decodeCache =
-                new ConcurrentHashMap<>();
-        private final AtomicInteger decodeCacheHits = new AtomicInteger();
+        private final ReentrantLock decodeCacheLock = new ReentrantLock();
+        private final LinkedHashMap<String, DecodedPair> decodeCache =
+                new LinkedHashMap<String, DecodedPair>(MAX_DECODE_CACHE_ENTRIES,
+                        0.75f, true);
+        private int decodeCacheHits;
         private final YkaProtocol.ProtobufParseCache protobufParseCache =
                 new YkaProtocol.ProtobufParseCache();
         /**
@@ -130,22 +134,24 @@ public final class YkaCaptureAnalyzer {
          * the immutable base report here; callers receive a fork before any analyzer
          * or catalog metadata is appended.
          */
-        private final Object businessCacheLock = new Object();
+        private final ReentrantLock businessCacheLock = new ReentrantLock();
         private final LinkedHashMap<String, JsonObject> businessCache =
                 new LinkedHashMap<String, JsonObject>(MAX_BUSINESS_CACHE_ENTRIES, 0.75f, true);
         private int businessCacheHits;
         private int businessCacheBuilds;
 
         private PreparedCapture(int captureLength,
-                                String captureSha256, int packetCount,
-                                List<String> packetErrors,
-                                List<YkaTcpFlow> observedFlows,
+                                 String captureSha256, int packetCount,
+                                 List<String> packetErrors,
+                                 int packetErrorTotalCount,
+                                 List<YkaTcpFlow> observedFlows,
                                 Set<Integer> servicePorts) {
             this.captureLength = captureLength;
             this.captureSha256 = captureSha256;
             this.packetCount = packetCount;
             this.packetErrors = Collections.unmodifiableList(
                     new ArrayList<>(packetErrors));
+            this.packetErrorTotalCount = packetErrorTotalCount;
             this.observedFlows = Collections.unmodifiableList(
                     new ArrayList<>(observedFlows));
             this.servicePorts = Collections.unmodifiableSet(
@@ -161,11 +167,21 @@ public final class YkaCaptureAnalyzer {
         }
 
         int decodeCacheSize() {
-            return decodeCache.size();
+            acquireDecodeCacheLockInterruptibly();
+            try {
+                return decodeCache.size();
+            } finally {
+                decodeCacheLock.unlock();
+            }
         }
 
         int decodeCacheHits() {
-            return decodeCacheHits.get();
+            acquireDecodeCacheLockInterruptibly();
+            try {
+                return decodeCacheHits;
+            } finally {
+                decodeCacheLock.unlock();
+            }
         }
 
         YkaProtocol.ProtobufParseCache protobufParseCache() {
@@ -173,27 +189,37 @@ public final class YkaCaptureAnalyzer {
         }
 
         int businessCacheSize() {
-            synchronized(businessCacheLock) {
+            acquireBusinessCacheLockInterruptibly();
+            try {
                 return businessCache.size();
+            } finally {
+                businessCacheLock.unlock();
             }
         }
 
         int businessCacheHits() {
-            synchronized(businessCacheLock) {
+            acquireBusinessCacheLockInterruptibly();
+            try {
                 return businessCacheHits;
+            } finally {
+                businessCacheLock.unlock();
             }
         }
 
         int businessCacheBuilds() {
-            synchronized(businessCacheLock) {
+            acquireBusinessCacheLockInterruptibly();
+            try {
                 return businessCacheBuilds;
+            } finally {
+                businessCacheLock.unlock();
             }
         }
 
         JsonObject businessReport(List<YkaProtocol.CompactFrame> serverFrames,
                                   List<YkaProtocol.CompactFrame> clientFrames) {
             String key = businessContentKey(serverFrames, clientFrames);
-            synchronized(businessCacheLock) {
+            acquireBusinessCacheLockInterruptibly();
+            try {
                 JsonObject base = businessCache.get(key);
                 if(base == null) {
                     checkCancelled();
@@ -209,6 +235,17 @@ public final class YkaCaptureAnalyzer {
                     businessCacheHits++;
                 }
                 return forkBusinessReport(base);
+            } finally {
+                businessCacheLock.unlock();
+            }
+        }
+
+        private void acquireBusinessCacheLockInterruptibly() {
+            try {
+                businessCacheLock.lockInterruptibly();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("YKA analysis cancelled");
             }
         }
 
@@ -219,29 +256,45 @@ public final class YkaCaptureAnalyzer {
         }
 
         private DecodedPair decoded(YkaTcpFlow flow, YkaCompatibilityProfile profile) {
+            // decodeServerStream also reads the wrapper ids and business opcodes (tail
+            // recovery), so they are part of the key; otherwise two race candidates with
+            // different profiles get whichever decode ran first.
             String key = profile.parserVersion + ":"
                     + profile.serverHandshakeTypeIds + ":"
-                    + profile.keyExchangeTypeIds + ":" + flow.connectionIndex;
-            DecodedPair existing = decodeCache.get(key);
-            if(existing != null) {
-                decodeCacheHits.incrementAndGet();
-                return existing;
+                    + profile.keyExchangeTypeIds + ":"
+                    + profile.serverBusinessWrapperTypeIds + ":"
+                    + profile.businessOpcodes + ":" + flow.connectionIndex;
+            acquireDecodeCacheLockInterruptibly();
+            try {
+                DecodedPair existing = decodeCache.get(key);
+                if(existing != null) {
+                    decodeCacheHits++;
+                    return existing;
+                }
+                checkCancelled();
+                DecodedPair decoded = new DecodedPair(
+                        YkaProtocol.decodeClientStream(stream(flow.connectionIndex,
+                                flow.clientToServer, flow.clientGapBytes,
+                                flow.clientConflictBytes)),
+                        YkaProtocol.decodeServerStream(stream(flow.connectionIndex,
+                                flow.serverToClient, flow.serverGapBytes,
+                                flow.serverConflictBytes), profile));
+                decodeCache.put(key, decoded);
+                while(decodeCache.size() > MAX_DECODE_CACHE_ENTRIES)
+                    decodeCache.remove(decodeCache.entrySet().iterator().next().getKey());
+                return decoded;
+            } finally {
+                decodeCacheLock.unlock();
             }
-            DecodedPair decoded = decodeCache.computeIfAbsent(key, ignored ->
-                    new DecodedPair(
-                            YkaProtocol.decodeClientStream(stream(flow.connectionIndex,
-                                    flow.clientToServer, flow.clientGapBytes,
-                                    flow.clientConflictBytes)),
-                            YkaProtocol.decodeServerStream(stream(flow.connectionIndex,
-                                    flow.serverToClient, flow.serverGapBytes,
-                                    flow.serverConflictBytes), profile)));
-            if(decodeCache.size() > MAX_DECODE_CACHE_ENTRIES) {
-                String first = decodeCache.keys().hasMoreElements()
-                        ? decodeCache.keys().nextElement() : null;
-                if(first != null && !first.equals(key))
-                    decodeCache.remove(first);
+        }
+
+        private void acquireDecodeCacheLockInterruptibly() {
+            try {
+                decodeCacheLock.lockInterruptibly();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("YKA analysis cancelled");
             }
-            return decoded;
         }
     }
 
@@ -301,8 +354,8 @@ public final class YkaCaptureAnalyzer {
         checkCancelled();
         return new PreparedCapture(captureLength,
                 captureSha(pcapng, captureLength, precomputedCaptureSha256),
-                capture.packets.size(), capture.packetErrors(), observedFlows,
-                servicePorts);
+                capture.packets.size(), capture.packetErrors(),
+                capture.packetErrorTotalCount(), observedFlows, servicePorts);
     }
 
     /** Analyze without catalogs. A capture cannot become exportable through this overload. */
@@ -424,6 +477,32 @@ public final class YkaCaptureAnalyzer {
             if(profile == null)
                 throw new IllegalArgumentException(
                         "verified compatibility profile is missing");
+            prepared.requireCompatible(profile);
+            return analyzePreparedInternal(prepared, bundle.poolCatalogJson(),
+                    bundle.compactCatalogJson(), profile, bundle);
+        } catch(CancellationException cancelled) {
+            throw cancelled;
+        } catch(PcapNgException | RuntimeException error) {
+            return instrumentationUnreadable(error, null,
+                    prepared == null ? 0 : prepared.captureLength,
+                    prepared == null ? null : prepared.captureSha256);
+        }
+    }
+
+    /**
+     * Fallback race candidate: built-in protocol constants against the catalogs of an
+     * already verified bundle. Going through the bundle keys the catalog cache by the
+     * verified section hashes, instead of hashing ~0.9 MB of catalog text on every
+     * analysis tick (≈10 ms per tick on a desktop JVM) and caching a second copy.
+     */
+    public static JsonObject analyzeWithBuiltInProfile(PreparedCapture prepared,
+                                                       YkaConfigBundle bundle) {
+        try {
+            if(prepared == null)
+                throw new IllegalArgumentException("prepared capture is missing");
+            if(bundle == null)
+                throw new IllegalArgumentException("verified configuration is missing");
+            YkaCompatibilityProfile profile = YkaCompatibilityProfile.builtIn();
             prepared.requireCompatible(profile);
             return analyzePreparedInternal(prepared, bundle.poolCatalogJson(),
                     bundle.compactCatalogJson(), profile, bundle);
@@ -598,6 +677,7 @@ public final class YkaCaptureAnalyzer {
         JsonArray frameEvidence = new JsonArray();
         int frameEvidenceTotalCount = 0;
         JsonArray decodeErrors = new JsonArray();
+        int decodeErrorTotalCount = prepared.packetErrorTotalCount;
         for(String packetError : prepared.packetErrors) {
             checkCancelled();
             addError(decodeErrors, -1, "packet", "packet_skipped", packetError);
@@ -686,23 +766,28 @@ public final class YkaCaptureAnalyzer {
                     recoverableTrailingTruncation);
 
             if(flow.reassemblyError != null) {
+                decodeErrorTotalCount++;
                 addError(decodeErrors, flow.connectionIndex, "tcp", "reassembly_error",
                         flow.reassemblyError);
             }
 
             if(client.getPartialFrame() != null) {
+                decodeErrorTotalCount++;
                 addError(decodeErrors, flow.connectionIndex, "client", "partial_frame",
                         "compact frame is incomplete");
             }
             if(server.getPartialFrame() != null) {
+                decodeErrorTotalCount++;
                 addError(decodeErrors, flow.connectionIndex, "server", "partial_frame",
                         "compact frame is incomplete");
             }
             if(client.getDecodeError() != null) {
+                decodeErrorTotalCount++;
                 addError(decodeErrors, flow.connectionIndex, "client", "decode_error",
                         client.getDecodeError());
             }
             if(server.getDecodeError() != null) {
+                decodeErrorTotalCount++;
                 addError(decodeErrors, flow.connectionIndex, "server", "decode_error",
                         server.getDecodeError());
             }
@@ -878,7 +963,7 @@ public final class YkaCaptureAnalyzer {
                 resolved.resolutions.size() > opcodeMap.size());
         JsonObject captureEvidence = captureEvidence(prepared, observedFlows, flows,
                 serverFrames, clientFrames, flowEvidence, decodeErrors,
-                frameEvidence, frameEvidenceTotalCount);
+                decodeErrorTotalCount, frameEvidence, frameEvidenceTotalCount);
         captureEvidence.addProperty("compatibility_profile_id", profile.profileId);
         captureEvidence.addProperty("compatibility_parser_version", profile.parserVersion);
         captureEvidence.addProperty("expected_catalog_bundle_id", profile.catalogBundleId);
@@ -932,7 +1017,8 @@ public final class YkaCaptureAnalyzer {
                 YkaCatalogBundle catalogs = configBundle == null
                         ? YkaCatalogBundle.load(poolCatalogJson, compactCatalogJson)
                         : YkaCatalogBundle.load(configBundle);
-                if(!profile.catalogBundleId.equals(catalogs.catalogId()))
+                if(profile.bindsCatalogBundle()
+                        && profile.catalogBundleIdValue != catalogs.catalogIdValue())
                     throw new IllegalArgumentException(
                             "compatibility profile catalog bundle does not match loaded catalog");
                 catalogs.enrich(report);
@@ -1164,9 +1250,10 @@ public final class YkaCaptureAnalyzer {
                                               List<YkaTcpFlow> candidateFlows,
                                               List<YkaProtocol.CompactFrame> serverFrames,
                                               List<YkaProtocol.CompactFrame> clientFrames,
-                                              JsonArray flowEvidence,
-                                              JsonArray decodeErrors,
-                                              JsonArray frameEvidence,
+                                               JsonArray flowEvidence,
+                                               JsonArray decodeErrors,
+                                               int decodeErrorTotalCount,
+                                               JsonArray frameEvidence,
                                               int frameEvidenceTotalCount) {
         JsonObject evidence = new JsonObject();
         evidence.addProperty("format", "pcapng");
@@ -1193,6 +1280,11 @@ public final class YkaCaptureAnalyzer {
                 Math.max(0, frameEvidenceTotalCount - includedFrameCount));
         evidence.addProperty("frame_evidence_truncated",
                 frameEvidenceTotalCount > includedFrameCount);
+        evidence.addProperty("decode_error_total_count", decodeErrorTotalCount);
+        evidence.addProperty("decode_errors_truncated_count",
+                Math.max(0, decodeErrorTotalCount - decodeErrors.size()));
+        evidence.addProperty("decode_errors_truncated",
+                decodeErrorTotalCount > decodeErrors.size());
         evidence.add("flows", flowEvidence);
         evidence.add("frames", frameEvidence);
         evidence.add("decode_errors", decodeErrors);
@@ -1301,10 +1393,9 @@ public final class YkaCaptureAnalyzer {
                     YkaProtocol.ProtobufParseResult parsed = cache == null
                             ? YkaProtocol.parseProtobuf(frame.getPayload())
                             : cache.parse(frame.getPayload());
-                    if(parsed.isComplete()
-                            && !YkaProtocol.protobufVarints(parsed, 32).isEmpty()
-                            && YkaProtocol.protobufVarints(parsed, 32)
-                            .get(0).signum() == 0)
+                    List<BigInteger> cursors = YkaProtocol.protobufVarints(parsed, 32);
+                    if(parsed.isComplete() && !cursors.isEmpty()
+                            && cursors.get(0).signum() == 0)
                         terminalCursor = true;
                 } else if(typeId == YkaBusiness.DIY_FASHION_DATA) {
                     diyWardrobe = true;
@@ -1325,10 +1416,9 @@ public final class YkaCaptureAnalyzer {
                 YkaProtocol.ProtobufParseResult parsed = cache == null
                         ? YkaProtocol.parseProtobuf(frame.getPayload())
                         : cache.parse(frame.getPayload());
-                if(parsed.isComplete()
-                        && !YkaProtocol.protobufVarints(parsed, 2).isEmpty()
-                        && YkaProtocol.protobufVarints(parsed, 2)
-                        .get(0).signum() == 0) {
+                List<BigInteger> cursors = YkaProtocol.protobufVarints(parsed, 2);
+                if(parsed.isComplete() && !cursors.isEmpty()
+                        && cursors.get(0).signum() == 0) {
                     terminalAck = true;
                     break;
                 }
@@ -1528,6 +1618,12 @@ public final class YkaCaptureAnalyzer {
             return false;
         if(pool != null && conflictingEvidenceStatus(stringValue(pool, "status")))
             return false;
+        // Draws made after the last pool snapshot leave its amounts stale.
+        JsonElement drawsAfter = draw.get("draws_after_snapshot");
+        if(drawsAfter != null && drawsAfter.isJsonPrimitive()
+                && drawsAfter.getAsJsonPrimitive().isNumber()
+                && drawsAfter.getAsLong() > 0)
+            return false;
         return !booleanValue(draw, "snapshot_observed")
                 || booleanValue(draw, "snapshot_complete");
     }
@@ -1666,6 +1762,8 @@ public final class YkaCaptureAnalyzer {
 
     private static void addError(JsonArray errors, int streamId, String direction,
                                  String kind, String message) {
+        if(errors.size() >= MAX_DECODE_ERRORS)
+            return;
         JsonObject error = new JsonObject();
         error.addProperty("stream_id", streamId);
         error.addProperty("direction", direction);

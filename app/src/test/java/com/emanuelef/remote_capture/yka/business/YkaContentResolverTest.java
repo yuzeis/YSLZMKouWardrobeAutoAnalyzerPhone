@@ -2,6 +2,7 @@ package com.emanuelef.remote_capture.yka.business;
 
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
+import com.google.gson.JsonObject;
 import org.junit.Test;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
@@ -164,12 +165,19 @@ public class YkaContentResolverTest {
         assertTrue(result.ambiguousObservedOpcodes.contains(9002L));
     }
 
-    @Test public void configuredTruncatedPayloadIsUnknown() {
+    @Test public void configuredTruncatedServerPayloadIsKeptAsMalformed() {
+        // Dropping it let the remaining fragments of a wardrobe batch look complete
+        // (Erlosung C2); kept, the business layer marks the batch partial.
         YkaContentResolver.Result result = YkaContentResolver.resolve(
                 Arrays.asList(YkaProtocol.normalizedFrame(0, YkaBusiness.FASHION_INFO,
                         new byte[]{0x12, 0x05, 0x01}, "mppc")),
                 Arrays.<YkaProtocol.CompactFrame>asList(), YkaCompatibilityProfile.builtIn());
-        assertTrue(result.serverFrames.isEmpty());
+        assertEquals(1, result.serverFrames.size());
+        assertTrue(result.serverFrames.get(0).getTransport()
+                .startsWith("profile_malformed:"));
+        JsonObject wardrobe = YkaBusiness.analyze(result.serverFrames, result.clientFrames)
+                .getAsJsonObject("wardrobe_presence");
+        assertEquals("partial", wardrobe.get("status").getAsString());
     }
 
     @Test public void configuredCompleteWrongPayloadIsNeverValidatedProfile() {

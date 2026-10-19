@@ -26,9 +26,6 @@ import java.util.concurrent.Executors;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 28)
 public class YkaAutoCaptureProcessorBundleRaceTest {
-    private static final String EXPECTED_CANONICAL_SHA256 =
-            "375D7F1380EED595319B77660DEE8704A1BBA2041C2FE9733C3583D08530BCC4";
-    private static final int EXPECTED_CANONICAL_LENGTH = 9585;
 
     @Test public void bundleOverloadKeepsConfigurationAsPreferredCandidate()
             throws Exception {
@@ -81,6 +78,7 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
                 Files.readAllBytes(asset("YKAC1Dictionary.json")), trust);
         YkaCompactCodec.Catalog compactCatalog = dictionary.activeCatalog();
         String stableBinding = null;
+        String stableCanonical = null;
         for(int round = 1; round <= 20; round++) {
             long started = System.nanoTime();
             YkaAutoCaptureProcessor.Result result =
@@ -92,19 +90,21 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
             Assert.assertEquals("round " + round,
                     YkaAutoCaptureProcessor.SOURCE_CONFIGURATION,
                     result.analysisSource);
-            Assert.assertEquals("round " + round,
-                    EXPECTED_CANONICAL_SHA256, result.canonicalSha256);
-            Assert.assertEquals("round " + round,
-                    EXPECTED_CANONICAL_LENGTH,
-                    result.canonicalJson.getBytes(StandardCharsets.UTF_8).length);
-            if(round == 1)
+            if(round == 1) {
                 assertOnlyCurrentPoolPartsChanged(expected,
                         result.canonicalJson);
+                stableCanonical = result.canonicalSha256;
+            } else {
+                Assert.assertEquals("round " + round,
+                        stableCanonical, result.canonicalSha256);
+            }
             byte[] wire = YkaCompactCodec.encode(
-                    result.canonicalJson, compactCatalog, null,
-                    dictionary.supportedCodecCount());
+                    YkaCompactCodec.projectCanonicalJson(
+                            result.canonicalJson, compactCatalog),
+                    compactCatalog, null);
             Assert.assertEquals("round " + round,
-                    result.canonicalJson,
+                    YkaCompactCodec.projectCanonicalJson(
+                            result.canonicalJson, compactCatalog),
                     YkaCompactCodec.decode(wire, dictionary));
             Assert.assertTrue("round " + round + " exceeded 10 seconds",
                     elapsedMillis <= 10_000);
@@ -113,7 +113,7 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
             else
                 Assert.assertEquals("round " + round,
                         stableBinding, result.accountBindingSha256);
-            System.out.println("Ver1.2 simulation " + round
+            System.out.println("Ver1.4-beta2 simulation " + round
                     + "/20 PASS " + elapsedMillis + " ms "
                     + result.canonicalSha256.substring(0, 12));
         }
@@ -121,18 +121,43 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
 
     private static void assertOnlyCurrentPoolPartsChanged(
             byte[] historicalGolden,
-            String currentCanonicalJson) {
+            String currentCanonicalJson) throws Exception {
         JsonArray historical = JsonParser.parseString(new String(
                 historicalGolden, StandardCharsets.UTF_8)).getAsJsonArray();
         JsonArray current = JsonParser.parseString(
                 currentCanonicalJson).getAsJsonArray();
-        Assert.assertEquals(historical.size(), current.size());
+        JsonArray currentPools = JsonParser.parseString(new String(Files.readAllBytes(
+                asset("YKAPoolCatalog.json")), StandardCharsets.UTF_8))
+                .getAsJsonObject().getAsJsonArray("pools");
+        Assert.assertEquals(currentPools.size(), current.size());
+
+        com.google.gson.JsonObject historicalByKey = new com.google.gson.JsonObject();
+        for(int index = 0; index < historical.size(); index++) {
+            JsonArray row = historical.get(index).getAsJsonArray();
+            historicalByKey.add(row.get(0).getAsString(), row);
+        }
+
+        int additions = 0;
         for(int index = 0; index < current.size(); index++) {
-            JsonArray oldRow = historical.get(index).getAsJsonArray();
             JsonArray newRow = current.get(index).getAsJsonArray();
-            String key = oldRow.get(0).getAsString();
-            Assert.assertEquals(key, newRow.get(0).getAsString());
-            if("lx29".equals(key)) {
+            String key = newRow.get(0).getAsString();
+            Assert.assertEquals(currentPools.get(index).getAsJsonObject()
+                    .get("key").getAsString(), key);
+            if(!historicalByKey.has(key)) {
+                Assert.assertTrue("unexpected current pool " + key,
+                        isCurrentSourceAddition(key));
+                if(!isNewlyMapped(key))
+                    Assert.assertEquals(JsonParser.parseString(key.startsWith("bg")
+                            ? "[\"" + key + "\",0]" : "[\"" + key + "\",0,0]"), newRow);
+                additions++;
+                continue;
+            }
+            JsonArray oldRow = historicalByKey.get(key).getAsJsonArray();
+            if(isNewlyMapped(key)) {
+                // Mapped for the first time by the rev27 release; the value depends on the
+                // captured account, so only the row shape is fixed.
+                Assert.assertEquals("row shape of " + key, oldRow.size(), newRow.size());
+            } else if("lx29".equals(key)) {
                 Assert.assertEquals(JsonParser.parseString(
                         "[\"lx29\",40,0,\"\",[73,92,73,173,73,255]]"),
                         newRow);
@@ -145,13 +170,34 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
                         oldRow, newRow);
             }
         }
+        Assert.assertEquals(22, additions);
+    }
+
+    private static boolean isCurrentSourceAddition(String key) {
+        return "wxz30".equals(key) || "wxf30".equals(key)
+                || "xmcl1".equals(key) || "xmcl2".equals(key)
+                || "xmcl3".equals(key) || "xmcl4".equals(key)
+                || "xmcl5".equals(key)
+                || "wxz31".equals(key) || "wxf31".equals(key)
+                || "lx30".equals(key) || "pp30".equals(key)
+                || "mh11".equals(key) || "cl31".equals(key)
+                || "bg127".equals(key) || "bg128".equals(key)
+                || "bg129".equals(key) || "bg130".equals(key)
+                || "bg131".equals(key) || "bg132".equals(key)
+                || "lx31".equals(key) || "pp31".equals(key)
+                || "cl32".equals(key);
+    }
+
+    private static boolean isNewlyMapped(String key) {
+        return "cl31".equals(key) || "bg123".equals(key) || "bg124".equals(key)
+                || "bg125".equals(key) || "bg126".equals(key) || "bg130".equals(key);
     }
 
     private static YkaConfigBundle builtinBundle() throws Exception {
         byte[] document = Files.readAllBytes(asset("YKAConfigBuiltin.json"));
         byte[] trust = Files.readAllBytes(asset("YKAConfigTrust.json"));
         return YkaConfigVerifier.verify(document, trust,
-                Instant.parse("2026-08-04T02:00:00Z").toEpochMilli(),
+                Instant.parse("2026-10-20T00:00:00Z").toEpochMilli(),
                 10003, 1072, false);
     }
 

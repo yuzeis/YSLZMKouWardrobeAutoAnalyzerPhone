@@ -18,7 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 /**
- * Durable current/previous/builtin chain for the standalone C1 dictionary.
+ * Durable current/previous/builtin chain for the standalone C2 dictionary.
  *
  * <p>This store deliberately has no dependency on {@link YkaConfigStore}.
  * A dictionary remains usable when the general remote configuration is
@@ -28,7 +28,13 @@ public final class YkaC1DictionaryStore {
     private static final Object FILE_LOCK = YkaConfigDictionaryPairStore.FILE_LOCK;
     private static final String BUILTIN_ASSET = "yka/YKAC1Dictionary.json";
     private static final String TRUST_ASSET = "yka/YKAConfigTrust.json";
+    private static final String LAST_SUCCESSFUL_UPDATE =
+            "last-successful-update-ms.txt";
     private static final int MAX_TRUST_BYTES = 64 * 1024;
+
+    // APK assets never change while the process lives; read them once.
+    private static byte[] sBuiltinAsset;
+    private static byte[] sTrustAsset;
 
     private final File directory;
     private final byte[] builtinBytes;
@@ -44,12 +50,20 @@ public final class YkaC1DictionaryStore {
     public static YkaC1DictionaryStore open(Context context) {
         Context app = context.getApplicationContext();
         try {
+            byte[] builtin;
+            byte[] trust;
+            synchronized(YkaC1DictionaryStore.class) {
+                if(sBuiltinAsset == null)
+                    sBuiltinAsset = readBounded(app.getAssets().open(BUILTIN_ASSET),
+                            YkaC1Dictionary.MAX_DICTIONARY_BYTES);
+                if(sTrustAsset == null)
+                    sTrustAsset = readBounded(app.getAssets().open(TRUST_ASSET),
+                            MAX_TRUST_BYTES);
+                builtin = sBuiltinAsset;
+                trust = sTrustAsset;
+            }
             return new YkaC1DictionaryStore(
-                    new File(app.getFilesDir(), "yka-c1-dictionary"),
-                    readBounded(app.getAssets().open(BUILTIN_ASSET),
-                            YkaC1Dictionary.MAX_DICTIONARY_BYTES),
-                    readBounded(app.getAssets().open(TRUST_ASSET),
-                            MAX_TRUST_BYTES));
+                    new File(app.getFilesDir(), "yka-c1-dictionary"), builtin, trust);
         } catch(IOException error) {
             throw new IllegalStateException(
                     "bundled C1 dictionary is unavailable", error);
@@ -72,6 +86,21 @@ public final class YkaC1DictionaryStore {
                     highest);
             if(previous != null) return previous;
             return verifyOrThrow(builtinBytes);
+        }
+    }
+
+    /** Last successful remote dictionary activation, or 0 when none is recorded. */
+    public long lastSuccessfulUpdateMillis() {
+        synchronized(FILE_LOCK) {
+            byte[] stored = readFileBounded(file(LAST_SUCCESSFUL_UPDATE), 64);
+            if(stored == null) return 0;
+            try {
+                long value = Long.parseLong(new String(stored,
+                        StandardCharsets.US_ASCII).trim());
+                return value > 0 ? value : 0;
+            } catch(NumberFormatException ignored) {
+                return 0;
+            }
         }
     }
 
@@ -99,6 +128,16 @@ public final class YkaC1DictionaryStore {
     long rollbackFloor() {
         synchronized(FILE_LOCK) {
             return highestKnownVersion();
+        }
+    }
+
+    /** Verify without FILE_LOCK so the locked check of the same bytes is a cache hit. */
+    void prewarm(byte[] candidateBytes) {
+        if(candidateBytes == null) return;
+        try {
+            verifyOrThrow(candidateBytes);
+        } catch(RuntimeException ignored) {
+            // Reported by the authoritative check under the lock.
         }
     }
 
@@ -152,6 +191,16 @@ public final class YkaC1DictionaryStore {
                     candidate.dictionaryVersion()).getBytes(
                     StandardCharsets.US_ASCII));
             return true;
+        }
+    }
+
+    /** Record a verified, committed remote pair update (including unchanged 200/304). */
+    void recordSuccessfulUpdate() {
+        synchronized(FILE_LOCK) {
+            ensureDirectory();
+            writeAtomic(file(LAST_SUCCESSFUL_UPDATE), Long.toString(
+                    Math.max(1L, System.currentTimeMillis())).getBytes(
+                    StandardCharsets.US_ASCII));
         }
     }
 
@@ -245,11 +294,9 @@ public final class YkaC1DictionaryStore {
     }
 
     private static byte[] readFileBounded(File source, int maximum) {
-        if(!source.isFile() || source.length() <= 0
-                || source.length() > maximum) {
-            return null;
-        }
-        try(FileInputStream input = new FileInputStream(source)) {
+        // Written through AtomicFile; openRead() restores an interrupted write on
+        // Android 5-10 instead of returning truncated bytes.
+        try(FileInputStream input = new AtomicFile(source).openRead()) {
             return readBounded(input, maximum);
         } catch(IOException error) {
             return null;

@@ -1,0 +1,131 @@
+package com.emanuelef.remote_capture.yka.export;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import org.junit.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+/** Java half of the frozen S1-S5 Python/Java differential. */
+public class YkaC2FreezeTest {
+    private static final Path ROOT = Path.of("..", "data");
+
+    @Test
+    public void fivePythonVectorsDecodeAndReencodeExactly() throws Exception {
+        String catalogJson = readUtf8(ROOT.resolve("YKACompactCatalog.json"));
+        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(catalogJson, null);
+        JsonObject vectors = JsonParser.parseString(readUtf8(
+                ROOT.resolve("vectors/c2_vectors.json")))
+                .getAsJsonObject();
+        JsonArray samples = vectors.getAsJsonArray("samples");
+        assertEquals(5, samples.size());
+        for(int index = 0; index < samples.size(); index++) {
+            JsonObject sample = samples.get(index).getAsJsonObject();
+            String id = sample.get("id").getAsString();
+            assertEquals("sample order", "S" + (index + 1), id);
+            String canonical = readUtf8(ROOT.resolve(
+                    sample.get("canonical_json_file").getAsString()));
+            byte[] wire = YkaExportCodec.decodeBase64(
+                    sample.get("wire_base64").getAsString());
+            assertEquals(id, sample.get("canonical_json_bytes").getAsInt(),
+                    canonical.getBytes(StandardCharsets.UTF_8).length);
+            assertEquals(id, sample.get("wire_bytes").getAsInt(), wire.length);
+            assertEquals(id, canonical, YkaCompactCodec.decode(wire, catalog));
+            assertArrayEquals(id, wire, YkaCompactCodec.encode(canonical, catalog, null));
+            assertEquals(id, sample.get("wire_base64").getAsString(),
+                    YkaExportCodec.encodeBase64(wire));
+        }
+    }
+
+    @Test
+    public void syntheticCatalogWithDynamicDimensionsRoundTrips() throws Exception {
+        JsonObject synthetic = JsonParser.parseString(readUtf8(
+                ROOT.resolve("YKACompactCatalog.json"))).getAsJsonObject().deepCopy();
+        JsonArray sourceOrdinary = synthetic.getAsJsonArray("ordinary");
+        JsonArray ordinary = new JsonArray();
+        for(int index = 0; index < sourceOrdinary.size() && ordinary.size() < 5;
+                index++) {
+            JsonObject pool = sourceOrdinary.get(index).getAsJsonObject().deepCopy();
+            if(pool.get("n").getAsInt() < 6)
+                continue;
+            int syntheticIndex = ordinary.size() + 1;
+            pool.addProperty("key", "synthetic" + syntheticIndex);
+            pool.addProperty("name", "synthetic-" + syntheticIndex);
+            pool.addProperty("n", 6);
+            pool.add("slots", firstEntries(pool.getAsJsonArray("slots"), 6));
+            pool.add("center_integer_pairs",
+                    firstEntries(pool.getAsJsonArray("center_integer_pairs"), 6));
+            ordinary.add(pool);
+        }
+        assertEquals(5, ordinary.size());
+        synthetic.addProperty("catalog_id", 7);
+        synthetic.add("ordinary", ordinary);
+        synthetic.add("background", firstEntries(synthetic.getAsJsonArray("background"), 3));
+        JsonObject params = synthetic.getAsJsonObject("params").deepCopy();
+        params.addProperty("max_n", 6);
+        synthetic.add("params", params);
+        synthetic.remove("priors");
+        synthetic.addProperty("content_sha256", "");
+        synthetic.addProperty("content_sha256", YkaExportCodec.sha256Utf8(synthetic.toString()));
+
+        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(synthetic.toString(), null);
+        assertEquals(7, catalog.catalogIdValue());
+        assertEquals(5, catalog.ordinaryCount());
+        assertEquals(3, catalog.backgroundCount());
+        assertEquals(6, catalog.maxN);
+
+        int[][] selections = {new int[0], {0, 2, 5}, {0, 1, 2, 3, 4, 5},
+                new int[0], {1, 4}};
+        int[] draws = {0, 17, 42, 0, 99};
+        int[] statuses = {0, 1, 2, 3, 4};
+        JsonArray rows = new JsonArray();
+        for(int index = 0; index < catalog.ordinary.size(); index++) {
+            YkaCompactCodec.OrdinaryPool pool = catalog.ordinary.get(index);
+            JsonArray row = new JsonArray();
+            row.add(pool.key);
+            row.add(draws[index]);
+            row.add(statuses[index]);
+            if(selections[index].length != 0) {
+                JsonArray coordinates = new JsonArray();
+                List<int[]> points = YkaCompactCodec.slotPoints(
+                        pool, catalog.defaultWidth, catalog.scale);
+                for(int slot : selections[index]) {
+                    coordinates.add(points.get(slot)[0]);
+                    coordinates.add(points.get(slot)[1]);
+                }
+                row.add("");
+                row.add(coordinates);
+            }
+            rows.add(row);
+        }
+        for(int index = 0; index < catalog.backgrounds.size(); index++) {
+            JsonArray row = new JsonArray();
+            row.add(catalog.backgrounds.get(index));
+            row.add(index == 1 ? 1 : 0);
+            rows.add(row);
+        }
+        String canonical = YkaExportCodec.canonicalJson(rows);
+        byte[] wire = YkaCompactCodec.encode(canonical, catalog, null);
+        assertEquals(canonical, YkaCompactCodec.decode(wire, catalog));
+        assertArrayEquals(wire, YkaCompactCodec.encode(canonical, catalog, null));
+    }
+
+    private static JsonArray firstEntries(JsonArray source, int count) {
+        JsonArray result = new JsonArray();
+        for(int index = 0; index < count; index++)
+            result.add(source.get(index).deepCopy());
+        return result;
+    }
+
+    private static String readUtf8(Path path) throws Exception {
+        return new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+    }
+}

@@ -9,7 +9,6 @@ import androidx.preference.PreferenceManager;
 
 import com.emanuelef.remote_capture.model.CaptureSettings;
 import com.emanuelef.remote_capture.model.Prefs;
-import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureProcessor;
 import com.emanuelef.remote_capture.yka.pcap.PcapNgReader;
 
 import org.junit.Assert;
@@ -28,7 +27,6 @@ import com.google.gson.JsonParser;
 
 import java.io.File;
 import java.io.FileOutputStream;
-import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -37,47 +35,6 @@ import java.util.HashSet;
 
 @RunWith(RobolectricTestRunner.class)
 public class YkaUploadSessionCompatTest {
-    @Test
-    public void successfulSessionWritesJ1ToImportCodeInsteadOfCanonicalJson()
-            throws Exception {
-        Context context = ApplicationProvider.getApplicationContext();
-        CaptureSettings settings = uploadSettings(context);
-        YkaUploadSession session = YkaUploadSession.create(context,
-                "success-session-" + System.nanoTime());
-        String canonical = "{\"format\":\"canonical-json\"}";
-        String j1 = "J1:distinct-import-code";
-        try {
-            try(FileOutputStream output = new FileOutputStream(session.pcapFile())) {
-                output.write(minimalPcapNg());
-            }
-            session.complete(context, settings, result(canonical, j1), "diagnostic");
-
-            String savedCanonical = read(new File(session.directory(), "canonical.json"));
-            String savedImportCode = read(new File(session.directory(), "import-code.json"));
-            Assert.assertNotEquals(savedCanonical, savedImportCode);
-            Assert.assertEquals(canonical, savedCanonical);
-            Assert.assertEquals(j1, savedImportCode);
-
-            File bundleRoot = java.nio.file.Files.createTempDirectory(
-                    "yka-success-session-bundle").toFile();
-            YkaUploadBundleBuilder builder = new YkaUploadBundleBuilder(
-                    "success-session-bundle", 1L, new YkaPrivateUploadStore(bundleRoot));
-            for (String path : builder.requiredPaths())
-                builder.add(path, new File(session.directory(), path));
-            YkaUploadBundle bundle = builder.build();
-            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(bundle.archive())) {
-                java.util.zip.ZipEntry importEntry = zip.getEntry("import-code.json");
-                Assert.assertNotNull(importEntry);
-                try (java.io.InputStream input = zip.getInputStream(importEntry)) {
-                    Assert.assertEquals(j1, new String(input.readAllBytes(),
-                            StandardCharsets.UTF_8));
-                }
-            }
-        } finally {
-            deleteTree(session.directory());
-        }
-    }
-
     @Test
     public void failedAnalysisSessionKeepsRawEvidenceWithoutInventingAnImportCode()
             throws Exception {
@@ -197,21 +154,6 @@ public class YkaUploadSessionCompatTest {
                 "m5.ctymc.cn", 23406, "by.ctymc.cn", 23406,
                 YkaUploadConsent.DISCLOSURE_VERSION);
         return settings;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static YkaAutoCaptureProcessor.Result result(String canonical, String j1)
-            throws Exception {
-        Constructor<YkaAutoCaptureProcessor.Result> constructor =
-                (Constructor<YkaAutoCaptureProcessor.Result>)
-                        YkaAutoCaptureProcessor.Result.class.getDeclaredConstructors()[0];
-        constructor.setAccessible(true);
-        JsonObject report = new JsonObject();
-        report.add("capture", new JsonObject());
-        String hash = String.join("", Collections.nCopies(64, "A"));
-        return constructor.newInstance(report, canonical, j1, Collections.emptyList(),
-                "123456", hash, hash, hash, hash, "profile", "built_in",
-                "built_in", "config-id", 1L, hash, "dictionary-id", 1L, hash);
     }
 
     private static String read(File value) throws Exception {

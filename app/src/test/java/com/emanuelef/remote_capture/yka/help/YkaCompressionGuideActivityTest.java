@@ -29,8 +29,8 @@ public class YkaCompressionGuideActivityTest {
         String boundary = ((TextView) activity.findViewById(
                 R.id.yka_compression_guide_boundary)).getText().toString();
 
-        assertTrue(raw.contains("J1:"));
-        assertTrue(compact.contains("U+4E00..U+5DFF"));
+        assertTrue(raw.contains("canonical"));
+        assertTrue(compact.contains("YSLZM-WIRE-2"));
         assertTrue(validation.contains("16 MiB"));
         assertTrue(validation.contains("2800"));
         assertTrue(boundary.contains("Compression is not encryption"));

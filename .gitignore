@@ -13,6 +13,8 @@ Build/
 dist/
 .externalNativeBuild/
 .cxx/
+.yka-build/
+.yka-gradle-cache/
 app/release/
 app/debug/
 app/standard/

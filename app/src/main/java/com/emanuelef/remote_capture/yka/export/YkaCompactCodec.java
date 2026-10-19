@@ -1,8 +1,3 @@
-/*
- * YKAPhone is free software: you can redistribute it and/or modify it under
- * the terms of the GNU General Public License as published by the Free
- * Software Foundation, either version 3 of the License, or any later version.
- */
 package com.emanuelef.remote_capture.yka.export;
 
 import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
@@ -12,8 +7,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 
-import java.io.ByteArrayOutputStream;
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -22,46 +15,62 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.zip.CRC32;
 
-/** Canonical C1 compact import codec shared with the YKA 1.0 desktop format. */
+/** Public C2 compact-codec entry point and catalog value object. */
 public final class YkaCompactCodec {
     public static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
     public static final int MIN_WIDTH = 120;
     public static final int MAX_WIDTH = 1200;
-    private static final byte[] HEADER_DOMAIN =
-            "YSLZM-WIRE-H1".getBytes(StandardCharsets.US_ASCII);
+    public static final int MAX_WIRE_BYTES = 16 * 1024 * 1024;
+    public static final int FORMAT_VERSION = 1;
 
     private YkaCompactCodec() {
     }
 
-    /** Parsed and hash-verified immutable compact catalog. */
     public static final class Catalog {
         private final JsonObject source;
-        final String catalogId;
+        final int catalogIdValue;
         final int defaultWidth;
         final int statusCount;
         final int scale;
+        final String coordinateRuleVersion;
         final List<OrdinaryPool> ordinary;
         final List<String> backgrounds;
+        final int maxN;
+        final int alphabetMaxBound;
+        final int[] anchorKBuckets;
+        final Priors priors;
 
-        private Catalog(JsonObject source, String catalogId, int defaultWidth, int statusCount,
-                        int scale, List<OrdinaryPool> ordinary, List<String> backgrounds) {
+        private Catalog(JsonObject source, int catalogId, int defaultWidth,
+                        int statusCount, int scale, String coordinateRuleVersion,
+                        List<OrdinaryPool> ordinary, List<String> backgrounds,
+                        int maxN, int alphabetMaxBound, int[] anchorKBuckets,
+                        Priors priors) {
             this.source = source;
-            this.catalogId = catalogId;
+            this.catalogIdValue = catalogId;
             this.defaultWidth = defaultWidth;
             this.statusCount = statusCount;
             this.scale = scale;
+            this.coordinateRuleVersion = coordinateRuleVersion;
             this.ordinary = Collections.unmodifiableList(ordinary);
             this.backgrounds = Collections.unmodifiableList(backgrounds);
+            this.maxN = maxN;
+            this.alphabetMaxBound = alphabetMaxBound;
+            this.anchorKBuckets = anchorKBuckets.clone();
+            this.priors = priors;
         }
 
+        /** Decimal catalog id retained for existing Android metadata callers. */
         public String catalogId() {
-            return catalogId;
+            return Integer.toString(catalogIdValue);
+        }
+
+        public int catalogIdValue() {
+            return catalogIdValue;
         }
 
         public int defaultWidth() {
@@ -78,6 +87,62 @@ public final class YkaCompactCodec {
 
         public String contentSha256() {
             return source.get("content_sha256").getAsString();
+        }
+
+        int[] statusPrior(String key) {
+            return priors.status.get(key);
+        }
+
+        int[] modePrior(String key) {
+            return priors.mode.get(key);
+        }
+
+        int[] kPrior(String key) {
+            return priors.k.get(key);
+        }
+
+        int[] slotWeight(String key) {
+            return priors.slotWeight.get(key);
+        }
+
+        int[] drawZeroPrior(int firstMode, int secondMode) {
+            return priors.drawZero.get(firstMode + "_" + secondMode);
+        }
+
+        int[] overridePrior() {
+            return priors.override;
+        }
+
+        int[] valueFlagPrior(int bucket) {
+            ValuePrior value = priors.value.get(bucket);
+            return value == null ? null : value.flag;
+        }
+
+        int[] valueSymbolPrior(int bucket, int alphabetSize) {
+            ValuePrior value = priors.value.get(bucket);
+            if(value == null)
+                return null;
+            if(value.symbol.length < alphabetSize)
+                throw failure("value prior dimension does not match the alphabet");
+            return value.symbol.length == alphabetSize
+                    ? value.symbol : Arrays.copyOf(value.symbol, alphabetSize);
+        }
+
+        int[] alphabetWeight(int count) {
+            if(priors.alphabetWeight == null)
+                return null;
+            if(count < 0 || count > priors.alphabetWeight.length)
+                throw failure("alphabet prior dimension does not match the bound");
+            return count == priors.alphabetWeight.length
+                    ? priors.alphabetWeight : Arrays.copyOf(priors.alphabetWeight, count);
+        }
+
+        int[] backgroundWeight(int count) {
+            if(priors.backgroundWeight == null)
+                return null;
+            if(count != priors.backgroundWeight.length)
+                throw failure("background prior dimension does not match the catalog");
+            return priors.backgroundWeight;
         }
     }
 
@@ -113,7 +178,28 @@ public final class YkaCompactCodec {
         }
     }
 
-    /** Load and verify a catalog and, when supplied, its registry binding. */
+    static final class Priors {
+        final Map<String, int[]> status = new HashMap<>();
+        final Map<String, int[]> mode = new HashMap<>();
+        final Map<String, int[]> k = new HashMap<>();
+        final Map<String, int[]> slotWeight = new HashMap<>();
+        final Map<String, int[]> drawZero = new HashMap<>();
+        final Map<Integer, ValuePrior> value = new HashMap<>();
+        int[] override;
+        int[] alphabetWeight;
+        int[] backgroundWeight;
+    }
+
+    static final class ValuePrior {
+        final int[] flag;
+        final int[] symbol;
+
+        ValuePrior(int[] flag, int[] symbol) {
+            this.flag = flag;
+            this.symbol = symbol;
+        }
+    }
+
     public static Catalog loadCatalog(String catalogJson, String registryJson) {
         JsonElement root;
         try {
@@ -124,15 +210,38 @@ public final class YkaCompactCodec {
         if(!root.isJsonObject())
             throw failure("compact catalog root must be an object");
         JsonObject source = root.getAsJsonObject();
-        String catalogId = requiredString(source, "catalog_id");
-        if(!catalogId.matches("[0-9]{8}"))
-            throw failure("catalog_id must contain exactly eight decimal digits");
+        requireKeys(source, new HashSet<>(Arrays.asList("schema_version",
+                "catalog_id", "scale", "default_width", "status_count",
+                "coordinate_rule_version", "ordinary", "background",
+                "params", "content_sha256")),
+                Collections.singleton("priors"), "compact catalog");
+        if(requiredInt(source, "schema_version", 0, Integer.MAX_VALUE) != 2)
+            throw failure("compact catalog schema is unsupported");
+        int catalogId = requiredInt(source, "catalog_id", 1, 0xFFFF);
         int defaultWidth = requiredInt(source, "default_width", MIN_WIDTH, MAX_WIDTH);
-        int statusCount = requiredInt(source, "status_count", 1, Integer.MAX_VALUE);
+        int statusCount = requiredInt(source, "status_count", 2, 64);
         int scale = requiredInt(source, "scale", 1, Integer.MAX_VALUE);
+        String coordinateRuleVersion = requiredString(source, "coordinate_rule_version");
+        JsonObject params = requiredObject(source, "params");
+        requireKeys(params, new HashSet<>(Arrays.asList("anchor_k_buckets",
+                "max_n", "alphabet_max_bound")), Collections.emptySet(),
+                "compact catalog params");
+        JsonArray bucketJson = requiredArray(params, "anchor_k_buckets");
+        int[] anchorKBuckets = new int[bucketJson.size()];
+        for(int index = 0; index < anchorKBuckets.length; index++) {
+            anchorKBuckets[index] = jsonInt(bucketJson.get(index), 0,
+                    Integer.MAX_VALUE, "anchor k bucket");
+            if(index > 0 && anchorKBuckets[index] <= anchorKBuckets[index - 1])
+                throw failure("anchor k buckets are not strictly increasing");
+        }
+        int maxN = requiredInt(params, "max_n", 2, 65536);
+        int alphabetMaxBound = requiredInt(params, "alphabet_max_bound", 1, 65537);
 
         JsonArray ordinaryJson = requiredArray(source, "ordinary");
         JsonArray backgroundJson = requiredArray(source, "background");
+        if(ordinaryJson.size() < 1 || ordinaryJson.size() > 65535
+                || backgroundJson.size() > 65535)
+            throw failure("compact catalog pool counts are out of range");
         ArrayList<OrdinaryPool> ordinary = new ArrayList<>(ordinaryJson.size());
         ArrayList<String> backgrounds = new ArrayList<>(backgroundJson.size());
         HashSet<String> keys = new HashSet<>();
@@ -140,273 +249,153 @@ public final class YkaCompactCodec {
             if(!element.isJsonObject())
                 throw failure("ordinary catalog entry must be an object");
             JsonObject pool = element.getAsJsonObject();
+            requireKeys(pool, new HashSet<>(Arrays.asList("key", "name", "n",
+                    "slots", "source", "center_integer_pairs")),
+                    Collections.emptySet(), "ordinary catalog entry");
             String key = requiredString(pool, "key");
-            if(key.isEmpty() || !keys.add(key))
-                throw failure("compact catalog contains an invalid or duplicate key");
-            int n = requiredInt(pool, "n", 0, Integer.MAX_VALUE);
+            if(!keys.add(key))
+                throw failure("compact catalog contains a duplicate key");
+            JsonElement poolName = pool.get("name");
+            if(poolName == null || !poolName.isJsonPrimitive()
+                    || !poolName.getAsJsonPrimitive().isString())
+                throw failure("ordinary pool name is invalid: " + key);
+            int n = requiredInt(pool, "n", 0, maxN);
+            JsonArray slots = requiredArray(pool, "slots");
+            if(slots.size() != n)
+                throw failure("pool slot count does not match n: " + key);
+            for(JsonElement slot : slots)
+                validatePair(slot, Integer.MAX_VALUE, "pool slot: " + key);
             JsonArray sourceSize = requiredArray(pool, "source");
             if(sourceSize.size() != 2)
                 throw failure("pool source dimensions are invalid: " + key);
-            int sourceWidth = arrayInt(sourceSize, 0, n == 0 ? 0 : 1, Integer.MAX_VALUE);
-            int sourceHeight = arrayInt(sourceSize, 1, n == 0 ? 0 : 1, Integer.MAX_VALUE);
+            int sourceWidth = jsonInt(sourceSize.get(0), 0,
+                    Integer.MAX_VALUE, "pool source width");
+            int sourceHeight = jsonInt(sourceSize.get(1), 0,
+                    Integer.MAX_VALUE, "pool source height");
             JsonArray centersJson = requiredArray(pool, "center_integer_pairs");
             if(centersJson.size() != n)
                 throw failure("pool center count does not match n: " + key);
             ArrayList<int[]> centers = new ArrayList<>(n);
             for(JsonElement centerElement : centersJson) {
-                if(!centerElement.isJsonArray() || centerElement.getAsJsonArray().size() != 2)
+                if(!centerElement.isJsonArray()
+                        || centerElement.getAsJsonArray().size() != 2)
                     throw failure("pool center is invalid: " + key);
                 JsonArray center = centerElement.getAsJsonArray();
-                centers.add(new int[]{arrayInt(center, 0, 0, scale),
-                        arrayInt(center, 1, 0, scale)});
+                centers.add(new int[]{jsonInt(center.get(0), 0, scale,
+                                "pool center x"),
+                        jsonInt(center.get(1), 0, scale, "pool center y")});
             }
             ordinary.add(new OrdinaryPool(key, n, sourceWidth, sourceHeight, centers));
         }
         for(JsonElement element : backgroundJson) {
             if(!element.isJsonObject())
                 throw failure("background catalog entry must be an object");
-            String key = requiredString(element.getAsJsonObject(), "key");
-            if(key.isEmpty() || !keys.add(key))
-                throw failure("compact catalog contains an invalid or duplicate key");
+            JsonObject background = element.getAsJsonObject();
+            requireKeys(background, new HashSet<>(Arrays.asList("key", "name")),
+                    Collections.emptySet(), "background catalog entry");
+            String key = requiredString(background, "key");
+            JsonElement name = background.get("name");
+            if(name == null || (!name.isJsonNull()
+                    && (!name.isJsonPrimitive()
+                    || !name.getAsJsonPrimitive().isString())))
+                throw failure("background name is invalid: " + key);
+            if(!keys.add(key))
+                throw failure("compact catalog contains a duplicate key");
             backgrounds.add(key);
         }
 
         String expectedHash = requiredString(source, "content_sha256");
-        if(!expectedHash.matches("[0-9a-f]{64}"))
+        if(!expectedHash.matches("[0-9a-fA-F]{64}"))
             throw failure("compact catalog content_sha256 is invalid");
         JsonObject hashInput = source.deepCopy();
         hashInput.addProperty("content_sha256", "");
         String actualHash = sha256(hashInput.toString().getBytes(StandardCharsets.UTF_8));
-        if(!actualHash.equals(expectedHash))
+        if(!actualHash.equalsIgnoreCase(expectedHash))
             throw failure("compact catalog content_sha256 does not match");
 
-        if(registryJson != null) {
-            JsonElement registryRoot;
-            try {
-                registryRoot = JsonParser.parseString(registryJson);
-            } catch(RuntimeException error) {
-                throw failure("compact registry is not valid JSON", error);
-            }
-            if(!registryRoot.isJsonObject())
-                throw failure("compact registry root must be an object");
-            JsonElement catalogsElement = registryRoot.getAsJsonObject().get("catalogs");
-            if(catalogsElement == null || !catalogsElement.isJsonObject())
-                throw failure("compact registry has no catalogs object");
-            JsonElement registered = catalogsElement.getAsJsonObject().get(catalogId);
-            if(registered == null || !registered.isJsonPrimitive()
-                    || !expectedHash.equals(registered.getAsString()))
-                throw failure("compact catalog is not registered with the same hash");
-        }
-        return new Catalog(source.deepCopy(), catalogId, defaultWidth, statusCount, scale,
-                ordinary, backgrounds);
+        Priors priors = parsePriors(source.get("priors"), ordinary, backgrounds,
+                statusCount, maxN, alphabetMaxBound);
+        if(registryJson != null)
+            verifyRegistry(registryJson, catalogId, expectedHash);
+        return new Catalog(source.deepCopy(), catalogId, defaultWidth, statusCount,
+                scale, coordinateRuleVersion, ordinary, backgrounds, maxN,
+                alphabetMaxBound, anchorKBuckets, priors);
     }
 
-    /** Encode using the complete codec set declared by the D2 dictionary. */
-    public static byte[] encode(String canonicalJson, Catalog catalog, Integer targetWidth,
-                                int codecCount) {
-        if(codecCount != 5)
-            throw failure("C1 codec capability count is invalid");
-        byte[] legacy = encodeLegacy(canonicalJson, catalog, targetWidth);
-        byte[] codec4 = YkaCompactCodec4.encode(canonicalJson, catalog, targetWidth);
-        return codec4.length < legacy.length ? codec4 : legacy;
+    public static byte[] encode(String canonicalJson, Catalog catalog,
+                                Integer targetWidth) {
+        return YkaC2Codec.encode(canonicalJson, catalog, targetWidth);
     }
 
-    /** Legacy C1-H1 profiles 0..3, retained byte-for-byte for conformance. */
-    static byte[] encodeLegacy(String canonicalJson, Catalog catalog, Integer targetWidth) {
-        if(catalog == null)
-            throw failure("compact catalog is required");
-        int width = targetWidth == null ? catalog.defaultWidth : targetWidth;
-        if(width < MIN_WIDTH || width > MAX_WIDTH)
-            throw failure("detail image width must be between 120 and 1200");
-        String canonical = YkaExportCodec.canonicalizeJsonText(canonicalJson);
-        JsonArray rows = JsonParser.parseString(canonical).getAsJsonArray();
-        ParsedRows parsed = parseRows(rows, catalog, width);
-        boolean hasDraws = false;
-        for(long draw : parsed.draws)
-            hasDraws |= draw != 0;
-        boolean hasBackgrounds = parsed.backgrounds != null;
-        int codecId = hasDraws ? (hasBackgrounds ? 3 : 2) : (hasBackgrounds ? 1 : 0);
-
-        BitWriter writer = new BitWriter();
-        if(width == catalog.defaultWidth) {
-            writer.writeLong(0, 1);
-        } else {
-            writer.writeLong(1, 1);
-            writer.writeLong(width - MIN_WIDTH, 11);
-        }
-
-        int[] histogram = new int[catalog.statusCount];
-        for(int status : parsed.statuses)
-            histogram[status]++;
-        BigInteger histogramCount = combination(
-                catalog.ordinary.size() + catalog.statusCount - 1,
-                catalog.statusCount - 1);
-        writeTruncated(writer, rankHistogram(histogram, catalog.ordinary.size(),
-                catalog.statusCount), histogramCount);
-        BigInteger sequenceCount = permutations(histogram);
-        writeTruncated(writer, rankSequence(parsed.statuses, histogram), sequenceCount);
-
-        for(int index = 0; index < catalog.ordinary.size(); index++)
-            writeSubset(writer, catalog.ordinary.get(index).slotCount, parsed.subsets.get(index));
-
-        if(hasDraws) {
-            ArrayList<Integer> nonzero = new ArrayList<>();
-            for(int index = 0; index < parsed.draws.length; index++) {
-                if(parsed.draws[index] > 0)
-                    nonzero.add(index);
-            }
-            writeTruncated(writer, BigInteger.valueOf(nonzero.size()),
-                    BigInteger.valueOf(catalog.ordinary.size() + 1L));
-            writeTruncated(writer,
-                    rankCombination(catalog.ordinary.size(), nonzero.size(), nonzero),
-                    combination(catalog.ordinary.size(), nonzero.size()));
-            for(int index : nonzero)
-                writeGamma(writer, parsed.draws[index]);
-        }
-        if(hasBackgrounds) {
-            for(int value : parsed.backgrounds)
-                writer.writeLong(value, 1);
-        }
-
-        byte[] payload = writer.toByteArray();
-        byte[] prefix = new byte[5];
-        byte[] catalogBytes = catalogIdBytes(catalog.catalogId);
-        System.arraycopy(catalogBytes, 0, prefix, 0, 4);
-        prefix[4] = (byte)codecId;
-        CRC32 checksum = new CRC32();
-        checksum.update(HEADER_DOMAIN);
-        checksum.update(prefix);
-        checksum.update(payload);
-        long crc = checksum.getValue();
-        byte[] wire = new byte[9 + payload.length];
-        System.arraycopy(prefix, 0, wire, 0, 5);
-        wire[5] = (byte)(crc >>> 24);
-        wire[6] = (byte)(crc >>> 16);
-        wire[7] = (byte)(crc >>> 8);
-        wire[8] = (byte)crc;
-        System.arraycopy(payload, 0, wire, 9, payload.length);
-        if(wire.length > YkaExportCodec.MAX_WIRE_BYTES)
-            throw failure("C1 wire exceeds the safety limit");
-        return wire;
-    }
-
-    /** Decode C1 wire and reject all non-canonical encodings. */
     public static String decode(byte[] wire, YkaC1Dictionary dictionary) {
         if(dictionary == null)
-            throw failure("C1 dictionary is required");
+            throw failure("C2 dictionary is required");
         return decode(wire, dictionary.catalogForWire(wire));
     }
 
-    /** Decode C1 wire and reject all non-canonical encodings. */
     public static String decode(byte[] wire, Catalog catalog) {
-        if(wire == null || wire.length < 9 || wire.length > YkaExportCodec.MAX_WIRE_BYTES)
-            throw failure("C1 wire length is invalid");
-        String catalogId = decodeCatalogId(Arrays.copyOfRange(wire, 0, 4));
-        int codecId = wire[4] & 0xFF;
-        if(codecId == YkaCompactCodec4.ID)
-            return YkaCompactCodec4.decode(wire, catalog);
-        if(codecId < 0 || codecId > 3)
-            throw failure("C1 codec_id is unknown");
-        if(!catalog.catalogId.equals(catalogId))
-            throw failure("C1 catalog_id does not match the local catalog");
-        boolean hasDraws = codecId == 2 || codecId == 3;
-        boolean hasBackgrounds = codecId == 1 || codecId == 3;
-        if(hasBackgrounds && catalog.backgrounds.isEmpty())
-            throw failure("C1 declares backgrounds but the catalog has none");
-        CRC32 checksum = new CRC32();
-        checksum.update(HEADER_DOMAIN);
-        checksum.update(wire, 0, 5);
-        checksum.update(wire, 9, wire.length - 9);
-        long expected = ((long)(wire[5] & 0xFF) << 24)
-                | ((long)(wire[6] & 0xFF) << 16)
-                | ((long)(wire[7] & 0xFF) << 8)
-                | (wire[8] & 0xFFL);
-        if(checksum.getValue() != expected)
-            throw failure("C1 CRC32 check failed");
-
-        BitReader reader = new BitReader(Arrays.copyOfRange(wire, 9, wire.length));
-        int width = catalog.defaultWidth;
-        if(reader.readInt(1) != 0) {
-            int offset = reader.readInt(11);
-            if(offset > MAX_WIDTH - MIN_WIDTH)
-                throw failure("C1 width offset is out of range");
-            width = MIN_WIDTH + offset;
-            if(width == catalog.defaultWidth)
-                throw failure("default width must not use the override representation");
-        }
-        BigInteger histogramCount = combination(
-                catalog.ordinary.size() + catalog.statusCount - 1,
-                catalog.statusCount - 1);
-        int[] histogram = unrankHistogram(catalog.ordinary.size(), catalog.statusCount,
-                readTruncated(reader, histogramCount));
-        int[] statuses = unrankSequence(histogram,
-                readTruncated(reader, permutations(histogram)));
-        ArrayList<List<Integer>> subsets = new ArrayList<>(catalog.ordinary.size());
-        for(OrdinaryPool pool : catalog.ordinary)
-            subsets.add(readSubset(reader, pool.slotCount));
-        long[] draws = new long[catalog.ordinary.size()];
-        if(hasDraws) {
-            int nonzeroCount = intValueExact(readTruncated(reader,
-                    BigInteger.valueOf(catalog.ordinary.size() + 1L)));
-            List<Integer> nonzero = unrankCombination(catalog.ordinary.size(), nonzeroCount,
-                    readTruncated(reader, combination(catalog.ordinary.size(), nonzeroCount)));
-            for(int index : nonzero)
-                draws[index] = readGamma(reader);
-        }
-        int[] backgrounds = null;
-        if(hasBackgrounds) {
-            backgrounds = new int[catalog.backgrounds.size()];
-            for(int index = 0; index < backgrounds.length; index++)
-                backgrounds[index] = reader.readInt(1);
-        }
-        reader.requireZeroPadding();
-
-        JsonArray rows = new JsonArray();
-        for(int index = 0; index < catalog.ordinary.size(); index++) {
-            OrdinaryPool pool = catalog.ordinary.get(index);
-            JsonArray row = new JsonArray();
-            row.add(pool.key);
-            row.add(draws[index]);
-            row.add(statuses[index]);
-            if(!subsets.get(index).isEmpty()) {
-                row.add("");
-                JsonArray coordinates = new JsonArray();
-                List<int[]> points = slotPoints(pool, width, catalog.scale);
-                for(int slot : subsets.get(index)) {
-                    coordinates.add(points.get(slot)[0]);
-                    coordinates.add(points.get(slot)[1]);
-                }
-                row.add(coordinates);
-            }
-            rows.add(row);
-        }
-        if(backgrounds != null) {
-            for(int index = 0; index < backgrounds.length; index++) {
-                JsonArray row = new JsonArray();
-                row.add(catalog.backgrounds.get(index));
-                row.add(backgrounds[index]);
-                rows.add(row);
-            }
-        }
-        String canonical = YkaExportCodec.canonicalJson(rows);
-        byte[] encoded = encodeLegacy(canonical, catalog, width);
-        if(!Arrays.equals(encoded, wire))
-            throw failure("C1 wire is not canonical");
-        return canonical;
+        return YkaC2Codec.decode(wire, catalog);
     }
 
-    public static int wireCodecId(byte[] wire) {
-        if(wire == null || wire.length < 9)
-            throw failure("C1 wire length is invalid");
-        return wire[4] & 0xFF;
+    public static int wireFormatVersion(byte[] wire) {
+        if(wire == null || wire.length < 7 || wire.length > MAX_WIRE_BYTES
+                || wire.length - 7 < 4)
+            throw failure("C2 wire length is invalid");
+        return wire[0] & 0xFF;
+    }
+
+    /**
+     * Projects a full import array onto the immutable catalog domain. Unknown
+     * pools remain unreported; every in-domain row is kept and validated.
+     */
+    public static String projectCanonicalJson(String canonicalJson, Catalog catalog) {
+        if(catalog == null)
+            throw failure("C2 catalog is required");
+        String canonical = YkaExportCodec.canonicalizeJsonText(canonicalJson);
+        JsonArray source = JsonParser.parseString(canonical).getAsJsonArray();
+        LinkedHashMap<String, JsonArray> rows = new LinkedHashMap<>();
+        HashSet<String> domain = new HashSet<>();
+        for(OrdinaryPool pool : catalog.ordinary)
+            domain.add(pool.key);
+        domain.addAll(catalog.backgrounds);
+        for(JsonElement element : source) {
+            if(!element.isJsonArray() || element.getAsJsonArray().size() < 2
+                    || !element.getAsJsonArray().get(0).isJsonPrimitive()
+                    || !element.getAsJsonArray().get(0).getAsJsonPrimitive().isString())
+                throw failure("import JSON contains an invalid row");
+            JsonArray row = element.getAsJsonArray();
+            String key = row.get(0).getAsString();
+            if(domain.contains(key) && rows.put(key, row.deepCopy()) != null)
+                throw failure("import JSON contains a duplicate in-domain pool: " + key);
+        }
+        JsonArray projected = new JsonArray();
+        for(OrdinaryPool pool : catalog.ordinary) {
+            JsonArray row = rows.get(pool.key);
+            if(row == null)
+                throw failure("import JSON is missing an in-domain pool: " + pool.key);
+            projected.add(row);
+        }
+        int backgrounds = 0;
+        for(String key : catalog.backgrounds)
+            if(rows.containsKey(key))
+                backgrounds++;
+        if(backgrounds != 0 && backgrounds != catalog.backgrounds.size())
+            throw failure("import JSON contains only part of the in-domain backgrounds");
+        if(backgrounds != 0)
+            for(String key : catalog.backgrounds)
+                projected.add(rows.get(key));
+        parseRows(projected, catalog, catalog.defaultWidth);
+        return YkaExportCodec.canonicalJson(projected);
     }
 
     static ParsedRows parseRows(JsonArray rows, Catalog catalog, int width) {
         int ordinaryCount = catalog.ordinary.size();
         int backgroundCount = catalog.backgrounds.size();
-        if(rows.size() != ordinaryCount && rows.size() != ordinaryCount + backgroundCount)
+        if(rows.size() != ordinaryCount
+                && rows.size() != ordinaryCount + backgroundCount)
             throw failure("import JSON must contain every ordinary pool and optional full backgrounds");
-        boolean hasBackgrounds = backgroundCount > 0 && rows.size() == ordinaryCount + backgroundCount;
+        boolean hasBackgrounds = backgroundCount > 0
+                && rows.size() == ordinaryCount + backgroundCount;
         int[] statuses = new int[ordinaryCount];
         long[] draws = new long[ordinaryCount];
         ArrayList<List<Integer>> subsets = new ArrayList<>(ordinaryCount);
@@ -439,9 +428,9 @@ public final class YkaCompactCodec {
             ArrayList<Integer> selected = new ArrayList<>(coordinates.size() / 2);
             for(int offset = 0; offset < coordinates.size(); offset += 2) {
                 int x = (int)jsonLong(coordinates.get(offset), Integer.MIN_VALUE,
-                        Integer.MAX_VALUE, "coordinate is not an integer: " + pool.key);
+                        Integer.MAX_VALUE, "coordinate is not an integer");
                 int y = (int)jsonLong(coordinates.get(offset + 1), Integer.MIN_VALUE,
-                        Integer.MAX_VALUE, "coordinate is not an integer: " + pool.key);
+                        Integer.MAX_VALUE, "coordinate is not an integer");
                 Integer slot = pointToIndex.get(pointKey(x, y));
                 if(slot == null)
                     throw failure("coordinate is not in the compact catalog: " + pool.key);
@@ -462,7 +451,8 @@ public final class YkaCompactCodec {
                 if(!element.isJsonArray() || element.getAsJsonArray().size() != 2
                         || !isExactString(element.getAsJsonArray().get(0), key))
                     throw failure("background order or shape is invalid: " + key);
-                backgrounds[index] = (int)jsonLong(element.getAsJsonArray().get(1), 0, 1,
+                backgrounds[index] = (int)jsonLong(
+                        element.getAsJsonArray().get(1), 0, 1,
                         "background value is invalid: " + key);
             }
         }
@@ -479,7 +469,8 @@ public final class YkaCompactCodec {
             long yNumerator = 2L * center[1] * pool.sourceHeight * width
                     - (long)markerSize * scale * pool.sourceWidth
                     + (long)scale * pool.sourceWidth;
-            long y = Math.floorDiv(yNumerator, 2L * scale * pool.sourceWidth);
+            long y = Math.floorDiv(yNumerator,
+                    2L * scale * pool.sourceWidth);
             if(x < Integer.MIN_VALUE || x > Integer.MAX_VALUE
                     || y < Integer.MIN_VALUE || y > Integer.MAX_VALUE)
                 throw failure("slot coordinate exceeds integer range: " + pool.key);
@@ -491,315 +482,240 @@ public final class YkaCompactCodec {
         return points;
     }
 
-    private static long pointKey(int x, int y) {
-        return ((long)x << 32) ^ (y & 0xFFFFFFFFL);
+    static YkaTransportException failure(String message) {
+        return new YkaTransportException(message);
     }
 
-    static BigInteger rankHistogram(int[] counts, int poolCount, int statusCount) {
-        if(counts.length != statusCount || Arrays.stream(counts).sum() != poolCount)
-            throw failure("status histogram is invalid");
-        BigInteger rank = BigInteger.ZERO;
-        int remaining = poolCount;
-        for(int status = 0; status < statusCount - 1; status++) {
-            if(counts[status] < 0)
-                throw failure("status histogram is invalid");
-            for(int value = 0; value < counts[status]; value++)
-                rank = rank.add(combination(remaining - value + statusCount - status - 2,
-                        statusCount - status - 2));
-            remaining -= counts[status];
-        }
-        return rank;
+    static YkaTransportException failure(String message, Throwable cause) {
+        return new YkaTransportException(message, cause);
     }
 
-    static int[] unrankHistogram(int poolCount, int statusCount, BigInteger rank) {
-        BigInteger total = combination(poolCount + statusCount - 1, statusCount - 1);
-        requireRank(rank, total, "status histogram rank");
-        int[] counts = new int[statusCount];
-        int remaining = poolCount;
-        for(int status = 0; status < statusCount - 1; status++) {
-            boolean found = false;
-            for(int value = 0; value <= remaining; value++) {
-                BigInteger block = combination(remaining - value + statusCount - status - 2,
-                        statusCount - status - 2);
-                if(rank.compareTo(block) < 0) {
-                    counts[status] = value;
-                    remaining -= value;
-                    found = true;
-                    break;
-                }
-                rank = rank.subtract(block);
-            }
-            if(!found)
-                throw failure("status histogram cannot be restored");
-        }
-        counts[statusCount - 1] = remaining;
-        if(rank.signum() != 0)
-            throw failure("status histogram rank has a remainder");
-        return counts;
-    }
-
-    static BigInteger permutations(int[] counts) {
-        int total = Arrays.stream(counts).sum();
-        BigInteger value = factorial(total);
-        for(int count : counts)
-            value = value.divide(factorial(count));
-        return value;
-    }
-
-    static BigInteger rankSequence(int[] statuses, int[] counts) {
-        int[] remaining = counts.clone();
-        BigInteger rank = BigInteger.ZERO;
-        for(int status : statuses) {
-            if(status < 0 || status >= remaining.length || remaining[status] <= 0)
-                throw failure("status sequence does not match its histogram");
-            for(int candidate = 0; candidate < status; candidate++) {
-                if(remaining[candidate] > 0) {
-                    remaining[candidate]--;
-                    rank = rank.add(permutations(remaining));
-                    remaining[candidate]++;
-                }
-            }
-            remaining[status]--;
-        }
-        if(Arrays.stream(remaining).anyMatch(value -> value != 0))
-            throw failure("status sequence did not consume its histogram");
-        return rank;
-    }
-
-    static int[] unrankSequence(int[] counts, BigInteger rank) {
-        requireRank(rank, permutations(counts), "status sequence rank");
-        int[] remaining = counts.clone();
-        int[] statuses = new int[Arrays.stream(counts).sum()];
-        for(int position = 0; position < statuses.length; position++) {
-            boolean found = false;
-            for(int candidate = 0; candidate < remaining.length; candidate++) {
-                if(remaining[candidate] == 0)
-                    continue;
-                remaining[candidate]--;
-                BigInteger block = permutations(remaining);
-                if(rank.compareTo(block) < 0) {
-                    statuses[position] = candidate;
-                    found = true;
-                    break;
-                }
-                rank = rank.subtract(block);
-                remaining[candidate]++;
-            }
-            if(!found)
-                throw failure("status sequence cannot be restored");
-        }
-        if(rank.signum() != 0 || Arrays.stream(remaining).anyMatch(value -> value != 0))
-            throw failure("status sequence was not fully consumed");
-        return statuses;
-    }
-
-    static BigInteger rankCombination(int n, int k, List<Integer> selected) {
-        if(k < 0 || k > n || selected.size() != k)
-            throw failure("combination indexes are invalid");
-        ArrayList<Integer> sorted = new ArrayList<>(new HashSet<>(selected));
-        Collections.sort(sorted);
-        if(!selected.equals(sorted))
-            throw failure("combination indexes are invalid");
-        BigInteger rank = BigInteger.ZERO;
-        int previous = -1;
-        for(int position = 0; position < selected.size(); position++) {
-            int current = selected.get(position);
-            if(current < 0 || current >= n)
-                throw failure("combination index is out of range");
-            for(int candidate = previous + 1; candidate < current; candidate++)
-                rank = rank.add(combination(n - candidate - 1, k - position - 1));
-            previous = current;
-        }
-        return rank;
-    }
-
-    static List<Integer> unrankCombination(int n, int k, BigInteger rank) {
-        BigInteger count = k >= 0 && k <= n ? combination(n, k) : BigInteger.ZERO;
-        requireRank(rank, count, "combination rank");
-        ArrayList<Integer> selected = new ArrayList<>(k);
-        int previous = -1;
-        for(int position = 0; position < k; position++) {
-            boolean found = false;
-            for(int candidate = previous + 1; candidate < n; candidate++) {
-                BigInteger block = combination(n - candidate - 1, k - position - 1);
-                if(rank.compareTo(block) < 0) {
-                    selected.add(candidate);
-                    previous = candidate;
-                    found = true;
-                    break;
-                }
-                rank = rank.subtract(block);
-            }
-            if(!found)
-                throw failure("combination rank cannot be restored");
-        }
-        if(rank.signum() != 0)
-            throw failure("combination rank has a remainder");
-        return selected;
-    }
-
-    private static void writeSubset(BitWriter writer, int n, List<Integer> selected) {
-        int k = selected.size();
-        rankCombination(n, k, selected);
-        if(n <= 0) {
-            if(k != 0)
-                throw failure("pool without slots cannot contain coordinates");
-            return;
-        }
-        if(k == 0) {
-            writer.writeLong(0, 2);
-            return;
-        }
-        if(k == n) {
-            writer.writeLong(1, 2);
-            return;
-        }
-        writer.writeLong(1, 1);
-        BigInteger combinationRank = rankCombination(n, k, selected);
-        BigInteger combinationCount = combination(n, k);
-        int combinationLength = truncatedLength(BigInteger.valueOf(k - 1L),
-                BigInteger.valueOf(n - 1L)) + truncatedLength(combinationRank, combinationCount);
-        if(combinationLength <= n) {
-            writer.writeLong(0, 1);
-            writeTruncated(writer, BigInteger.valueOf(k - 1L), BigInteger.valueOf(n - 1L));
-            writeTruncated(writer, combinationRank, combinationCount);
-        } else {
-            writer.writeLong(1, 1);
-            BigInteger bitmap = BigInteger.ZERO;
-            for(int index : selected)
-                bitmap = bitmap.setBit(n - index - 1);
-            writer.write(bitmap, n);
-        }
-    }
-
-    private static List<Integer> readSubset(BitReader reader, int n) {
-        if(n <= 0)
-            return Collections.emptyList();
-        int first = reader.readInt(1);
-        if(first == 0)
-            return reader.readInt(1) == 0 ? Collections.emptyList() : range(n);
-        int representation = reader.readInt(1);
-        if(representation == 0) {
-            int k = intValueExact(readTruncated(reader,
-                    BigInteger.valueOf(n - 1L))) + 1;
-            BigInteger rank = readTruncated(reader, combination(n, k));
-            return unrankCombination(n, k, rank);
-        }
-        BigInteger bitmap = reader.read(n);
-        ArrayList<Integer> selected = new ArrayList<>();
-        for(int index = 0; index < n; index++) {
-            if(bitmap.testBit(n - index - 1))
-                selected.add(index);
-        }
-        if(selected.isEmpty() || selected.size() == n)
-            throw failure("raw subset bitmap cannot encode NONE or ALL");
-        return selected;
-    }
-
-    static void writeGamma(BitWriter writer, long value) {
-        if(value < 1 || value > MAX_SAFE_INTEGER)
-            throw failure("draw count exceeds the JavaScript safe integer range");
-        int suffixWidth = 63 - Long.numberOfLeadingZeros(value);
-        writer.writeLong(0, suffixWidth);
-        writer.write(BigInteger.valueOf(value), suffixWidth + 1);
-    }
-
-    static long readGamma(BitReader reader) {
-        int zeroCount = 0;
-        while(reader.readInt(1) == 0) {
-            zeroCount++;
-            if(zeroCount > 52)
-                throw failure("draw count gamma encoding exceeds the safe range");
-        }
-        long suffix = longValueExact(reader.read(zeroCount));
-        long value = (1L << zeroCount) | suffix;
-        if(value > MAX_SAFE_INTEGER)
-            throw failure("draw count exceeds the JavaScript safe integer range");
-        return value;
-    }
-
-    static void writeTruncated(BitWriter writer, BigInteger value, BigInteger count) {
-        requireRank(value, count, "truncated binary value");
-        if(BigInteger.ONE.equals(count))
-            return;
-        int baseWidth = count.bitLength() - 1;
-        BigInteger threshold = BigInteger.ONE.shiftLeft(baseWidth + 1).subtract(count);
-        if(value.compareTo(threshold) < 0)
-            writer.write(value, baseWidth);
-        else
-            writer.write(value.add(threshold), baseWidth + 1);
-    }
-
-    static BigInteger readTruncated(BitReader reader, BigInteger count) {
-        if(count.signum() <= 0)
-            throw failure("truncated binary range is invalid");
-        if(BigInteger.ONE.equals(count))
-            return BigInteger.ZERO;
-        int baseWidth = count.bitLength() - 1;
-        BigInteger threshold = BigInteger.ONE.shiftLeft(baseWidth + 1).subtract(count);
-        BigInteger prefix = reader.read(baseWidth);
-        if(prefix.compareTo(threshold) < 0)
-            return prefix;
-        return prefix.shiftLeft(1).or(reader.read(1)).subtract(threshold);
-    }
-
-    static int truncatedLength(BigInteger value, BigInteger count) {
-        requireRank(value, count, "truncated binary value");
-        if(BigInteger.ONE.equals(count))
-            return 0;
-        int baseWidth = count.bitLength() - 1;
-        BigInteger threshold = BigInteger.ONE.shiftLeft(baseWidth + 1).subtract(count);
-        return value.compareTo(threshold) < 0 ? baseWidth : baseWidth + 1;
-    }
-
-    static BigInteger combination(int n, int k) {
-        if(k < 0 || k > n)
-            return BigInteger.ZERO;
-        int reduced = Math.min(k, n - k);
-        BigInteger value = BigInteger.ONE;
-        for(int index = 1; index <= reduced; index++)
-            value = value.multiply(BigInteger.valueOf(n - reduced + index))
-                    .divide(BigInteger.valueOf(index));
-        return value;
-    }
-
-    private static BigInteger factorial(int value) {
-        BigInteger result = BigInteger.ONE;
-        for(int index = 2; index <= value; index++)
-            result = result.multiply(BigInteger.valueOf(index));
+    private static Priors parsePriors(JsonElement element, List<OrdinaryPool> ordinary,
+                                     List<String> backgrounds, int statusCount,
+                                     int maxN, int alphabetMaxBound) {
+        Priors result = new Priors();
+        if(element == null)
+            return result;
+        JsonObject root = requiredObject(element, "priors");
+        Set<String> known = new HashSet<>(Arrays.asList("status", "mode", "k",
+                "slot_weight", "draw_zero", "override", "value",
+                "alphabet_weight", "bg_weight"));
+        for(String key : root.keySet())
+            if(!known.contains(key))
+                throw failure("unknown prior field: " + key);
+        parsePoolPrior(root.get("status"), result.status, ordinary, statusCount,
+                "status");
+        parsePoolPrior(root.get("mode"), result.mode, ordinary, 3, "mode");
+        parsePoolPrior(root.get("k"), result.k, ordinary, maxN - 1, "k");
+        parsePoolPriorBySize(root.get("slot_weight"), result.slotWeight, ordinary,
+                "slot_weight");
+        parseContextPrior(root.get("draw_zero"), result.drawZero, 4, "draw_zero");
+        if(root.has("override"))
+            result.override = vector(root.get("override"), 2, "override");
+        if(root.has("alphabet_weight"))
+            result.alphabetWeight = vector(root.get("alphabet_weight"),
+                    alphabetMaxBound - 1, "alphabet_weight");
+        if(root.has("bg_weight"))
+            result.backgroundWeight = vector(root.get("bg_weight"),
+                    backgrounds.size(), "bg_weight");
+        parseValuePriors(root.get("value"), result.value);
         return result;
     }
 
-    private static void requireRank(BigInteger value, BigInteger count, String label) {
-        if(count.signum() <= 0 || value.signum() < 0 || value.compareTo(count) >= 0)
-            throw failure(label + " is out of range");
-    }
-
-    private static byte[] catalogIdBytes(String catalogId) {
-        byte[] output = new byte[4];
-        for(int offset = 0; offset < 8; offset += 2)
-            output[offset / 2] = (byte)(((catalogId.charAt(offset) - '0') << 4)
-                    | (catalogId.charAt(offset + 1) - '0'));
-        return output;
-    }
-
-    private static String decodeCatalogId(byte[] data) {
-        StringBuilder output = new StringBuilder(8);
-        for(byte raw : data) {
-            int high = (raw >>> 4) & 0xF;
-            int low = raw & 0xF;
-            if(high > 9 || low > 9)
-                throw failure("catalog_id contains an invalid BCD nibble");
-            output.append((char)('0' + high)).append((char)('0' + low));
+    private static void parsePoolPrior(JsonElement element, Map<String, int[]> output,
+                                       List<OrdinaryPool> ordinary, int dimension,
+                                       String name) {
+        if(element == null)
+            return;
+        JsonObject source = requiredObject(element, name);
+        Set<String> keys = new HashSet<>();
+        for(OrdinaryPool pool : ordinary)
+            keys.add(pool.key);
+        for(Map.Entry<String, JsonElement> entry : source.entrySet()) {
+            if(!keys.contains(entry.getKey()))
+                throw failure(name + " prior has an unknown pool key");
+            output.put(entry.getKey(), vector(entry.getValue(), dimension, name));
         }
-        return output.toString();
     }
 
-    private static List<Integer> range(int count) {
-        ArrayList<Integer> values = new ArrayList<>(count);
-        for(int index = 0; index < count; index++)
-            values.add(index);
+    private static void parsePoolPriorBySize(JsonElement element,
+                                             Map<String, int[]> output,
+                                             List<OrdinaryPool> ordinary,
+                                             String name) {
+        if(element == null)
+            return;
+        JsonObject source = requiredObject(element, name);
+        for(Map.Entry<String, JsonElement> entry : source.entrySet()) {
+            OrdinaryPool match = null;
+            for(OrdinaryPool pool : ordinary)
+                if(pool.key.equals(entry.getKey())) {
+                    match = pool;
+                    break;
+                }
+            if(match == null)
+                throw failure(name + " prior has an unknown pool key");
+            output.put(entry.getKey(), vector(entry.getValue(), match.slotCount, name));
+        }
+    }
+
+    private static void parseContextPrior(JsonElement element, Map<String, int[]> output,
+                                          int dimension, String name) {
+        if(element == null)
+            return;
+        JsonObject source = requiredObject(element, name);
+        for(Map.Entry<String, JsonElement> entry : source.entrySet()) {
+            if("draw_zero".equals(name)
+                    && !entry.getKey().matches("[0-3]_[0-3]"))
+                throw failure("draw_zero prior context is invalid");
+            output.put(entry.getKey(), vector(entry.getValue(), dimension, name));
+        }
+    }
+
+    private static void parseValuePriors(JsonElement element,
+                                         Map<Integer, ValuePrior> output) {
+        if(element == null)
+            return;
+        JsonObject source = requiredObject(element, "value");
+        for(Map.Entry<String, JsonElement> entry : source.entrySet()) {
+            if(!entry.getKey().matches("[0-9]+"))
+                throw failure("value prior bucket is invalid");
+            int bucket;
+            try {
+                bucket = Integer.parseInt(entry.getKey());
+            } catch(NumberFormatException error) {
+                throw failure("value prior bucket is invalid", error);
+            }
+            if(bucket < 0)
+                throw failure("value prior bucket is invalid");
+            JsonObject value = requiredObject(entry.getValue(), "value prior");
+            if(value.size() != 2 || !value.has("flag") || !value.has("sym"))
+                throw failure("value prior fields are invalid");
+            int[] flag = vector(value.get("flag"), 2, "value flag");
+            int[] symbol = vector(value.get("sym"), -1, "value symbols");
+            output.put(bucket, new ValuePrior(flag, symbol));
+        }
+    }
+
+    private static int[] vector(JsonElement element, int expectedLength, String name) {
+        if(element == null || !element.isJsonArray())
+            throw failure(name + " prior is not an array");
+        JsonArray array = element.getAsJsonArray();
+        if(expectedLength >= 0 && array.size() != expectedLength)
+            throw failure(name + " prior has the wrong length");
+        if(array.size() == 0 && expectedLength != 0)
+            throw failure(name + " prior is empty");
+        int[] values = new int[array.size()];
+        for(int index = 0; index < values.length; index++)
+            values[index] = jsonInt(array.get(index), 1, Integer.MAX_VALUE,
+                    name + " prior value");
+        if(name.equals("slot_weight") || name.equals("bg_weight")
+                || name.equals("alphabet_weight")) {
+            long suffix = 0;
+            for(int index = values.length - 1; index >= 0; index--) {
+                suffix += values[index];
+                if(suffix > YkaRangeCoder.LIMIT)
+                    throw failure(name + " prior suffix is too large");
+            }
+        }
         return values;
+    }
+
+    private static void verifyRegistry(String registryJson, int catalogId,
+                                       String expectedHash) {
+        JsonElement root;
+        try {
+            root = JsonParser.parseString(registryJson);
+        } catch(RuntimeException error) {
+            throw failure("compact registry is not valid JSON", error);
+        }
+        if(!root.isJsonObject())
+            throw failure("compact registry root must be an object");
+        JsonObject registry = root.getAsJsonObject();
+        requireKeys(registry, new HashSet<>(Arrays.asList("schema_version",
+                "catalogs")), Collections.emptySet(), "compact registry");
+        if(requiredInt(registry, "schema_version", 2, 2) != 2)
+            throw failure("compact registry schema is unsupported");
+        JsonElement catalogs = registry.get("catalogs");
+        if(catalogs == null || !catalogs.isJsonObject())
+            throw failure("compact registry has no catalogs object");
+        JsonElement registered = catalogs.getAsJsonObject().get(Integer.toString(catalogId));
+        if(registered == null || !registered.isJsonPrimitive()
+                || !expectedHash.equalsIgnoreCase(registered.getAsString()))
+            throw failure("compact catalog is not registered with the same hash");
+    }
+
+    private static JsonObject requiredObject(JsonElement element, String name) {
+        if(element == null || !element.isJsonObject())
+            throw failure(name + " must be an object");
+        return element.getAsJsonObject();
+    }
+
+    private static void requireKeys(JsonObject object, Set<String> required,
+                                    Set<String> optional, String name) {
+        if(!object.keySet().containsAll(required))
+            throw failure(name + " is missing required fields");
+        HashSet<String> allowed = new HashSet<>(required);
+        allowed.addAll(optional);
+        if(!allowed.containsAll(object.keySet()))
+            throw failure(name + " contains unknown fields");
+    }
+
+    private static void validatePair(JsonElement element, int maximum,
+                                     String name) {
+        if(element == null || !element.isJsonArray()
+                || element.getAsJsonArray().size() != 2)
+            throw failure(name + " is invalid");
+        jsonInt(element.getAsJsonArray().get(0), 0, maximum, name);
+        jsonInt(element.getAsJsonArray().get(1), 0, maximum, name);
+    }
+
+    private static JsonObject requiredObject(JsonObject source, String key) {
+        return requiredObject(source.get(key), key);
+    }
+
+    private static JsonArray requiredArray(JsonObject source, String key) {
+        JsonElement value = source.get(key);
+        if(value == null || !value.isJsonArray())
+            throw failure(key + " must be an array");
+        return value.getAsJsonArray();
+    }
+
+    private static String requiredString(JsonObject source, String key) {
+        JsonElement value = source.get(key);
+        if(value == null || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive().isString()
+                || value.getAsString().isEmpty())
+            throw failure(key + " must be a non-empty string");
+        return value.getAsString();
+    }
+
+    private static int requiredInt(JsonObject source, String key, int minimum,
+                                   int maximum) {
+        return jsonInt(source.get(key), minimum, maximum, key);
+    }
+
+    private static int jsonInt(JsonElement element, int minimum, int maximum,
+                               String name) {
+        long value = jsonLong(element, minimum, maximum, name);
+        return (int)value;
+    }
+
+    private static long jsonLong(JsonElement element, long minimum, long maximum,
+                                 String name) {
+        if(element == null || !element.isJsonPrimitive())
+            throw failure(name + " must be an integer");
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        String text = primitive.toString();
+        if(!primitive.isNumber() || !text.matches("-?(0|[1-9][0-9]*)"))
+            throw failure(name + " must be an integer");
+        try {
+            long value = Long.parseLong(text);
+            if(value < minimum || value > maximum)
+                throw failure(name + " is out of range");
+            return value;
+        } catch(NumberFormatException error) {
+            throw failure(name + " is out of range", error);
+        }
     }
 
     private static boolean isExactString(JsonElement value, String expected) {
@@ -808,45 +724,8 @@ public final class YkaCompactCodec {
                 && expected.equals(value.getAsString());
     }
 
-    private static long jsonLong(JsonElement value, long minimum, long maximum, String message) {
-        if(value == null || !value.isJsonPrimitive())
-            throw failure(message);
-        JsonPrimitive primitive = value.getAsJsonPrimitive();
-        if(!primitive.isNumber() || !primitive.toString().matches("-?(0|[1-9][0-9]*)"))
-            throw failure(message);
-        try {
-            long result = primitive.getAsLong();
-            if(result < minimum || result > maximum)
-                throw failure(message);
-            return result;
-        } catch(NumberFormatException error) {
-            throw failure(message, error);
-        }
-    }
-
-    private static String requiredString(JsonObject object, String key) {
-        JsonElement value = object.get(key);
-        if(value == null || !value.isJsonPrimitive()
-                || !value.getAsJsonPrimitive().isString())
-            throw failure("compact catalog field is not a string: " + key);
-        return value.getAsString();
-    }
-
-    private static int requiredInt(JsonObject object, String key, int minimum, int maximum) {
-        return (int)jsonLong(object.get(key), minimum, maximum,
-                "compact catalog field is not a bounded integer: " + key);
-    }
-
-    private static int arrayInt(JsonArray array, int index, int minimum, int maximum) {
-        return (int)jsonLong(array.get(index), minimum, maximum,
-                "compact catalog array value is not a bounded integer");
-    }
-
-    private static JsonArray requiredArray(JsonObject object, String key) {
-        JsonElement value = object.get(key);
-        if(value == null || !value.isJsonArray())
-            throw failure("compact catalog field is not an array: " + key);
-        return value.getAsJsonArray();
+    private static long pointKey(int x, int y) {
+        return ((long)x << 32) ^ (y & 0xFFFFFFFFL);
     }
 
     private static String sha256(byte[] data) {
@@ -854,100 +733,10 @@ public final class YkaCompactCodec {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
             StringBuilder output = new StringBuilder(digest.length * 2);
             for(byte value : digest)
-                output.append(String.format(Locale.ROOT, "%02x", value & 0xFF));
+                output.append(String.format("%02x", value & 0xFF));
             return output.toString();
         } catch(NoSuchAlgorithmException error) {
             throw new IllegalStateException("SHA-256 is unavailable", error);
-        }
-    }
-
-    static int intValueExact(BigInteger value) {
-        int result = value.intValue();
-        if(!BigInteger.valueOf(result).equals(value))
-            throw new ArithmeticException("BigInteger does not fit in int");
-        return result;
-    }
-
-    static long longValueExact(BigInteger value) {
-        long result = value.longValue();
-        if(!BigInteger.valueOf(result).equals(value))
-            throw new ArithmeticException("BigInteger does not fit in long");
-        return result;
-    }
-
-    static YkaTransportException failure(String message) {
-        return new YkaTransportException(message);
-    }
-
-    private static YkaTransportException failure(String message, Throwable cause) {
-        return new YkaTransportException(message, cause);
-    }
-
-    static final class BitWriter {
-        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
-        private int current;
-        private int bitCount;
-
-        void writeLong(long value, int width) {
-            write(BigInteger.valueOf(value), width);
-        }
-
-        void write(BigInteger value, int width) {
-            if(width < 0 || value.signum() < 0 || value.bitLength() > width)
-                throw failure("bit field is out of range");
-            for(int bit = width - 1; bit >= 0; bit--) {
-                current = (current << 1) | (value.testBit(bit) ? 1 : 0);
-                bitCount++;
-                if(bitCount == 8) {
-                    output.write(current);
-                    current = 0;
-                    bitCount = 0;
-                }
-            }
-        }
-
-        byte[] toByteArray() {
-            if(bitCount != 0) {
-                output.write(current << (8 - bitCount));
-                current = 0;
-                bitCount = 0;
-            }
-            return output.toByteArray();
-        }
-    }
-
-    static final class BitReader {
-        private final byte[] data;
-        private int position;
-
-        BitReader(byte[] data) {
-            this.data = data;
-        }
-
-        BigInteger read(int width) {
-            if(width < 0 || (long)position + width > (long)data.length * 8)
-                throw failure("C1 payload ended early");
-            BigInteger value = BigInteger.ZERO;
-            for(int index = 0; index < width; index++) {
-                int bit = ((data[position / 8] & 0xFF) >>> (7 - (position & 7))) & 1;
-                value = value.shiftLeft(1);
-                if(bit != 0)
-                    value = value.or(BigInteger.ONE);
-                position++;
-            }
-            return value;
-        }
-
-        int readInt(int width) {
-            return intValueExact(read(width));
-        }
-
-        void requireZeroPadding() {
-            int remaining = data.length * 8 - position;
-            if(remaining >= 8)
-                throw failure("C1 payload contains trailing data");
-            if(read(remaining).signum() != 0)
-                throw failure("C1 payload padding is not zero");
         }
     }
 }

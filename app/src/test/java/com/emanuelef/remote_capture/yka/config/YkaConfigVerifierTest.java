@@ -41,7 +41,7 @@ public class YkaConfigVerifierTest {
     private static final long VALID_NOW =
             Instant.parse("2026-07-24T00:00:00Z").toEpochMilli();
     private static final long REAL_BUILTIN_NOW =
-            Instant.parse("2026-08-04T02:00:00Z").toEpochMilli();
+            Instant.parse("2026-10-20T00:00:00Z").toEpochMilli();
     private static byte[] realBuiltin;
     private static byte[] realDictionary;
     private static byte[] realTrust;
@@ -69,9 +69,9 @@ public class YkaConfigVerifierTest {
     @Test public void acceptsRealBuiltinSignatureAndBindings() {
         YkaConfigBundle bundle = YkaConfigVerifier.verify(realBuiltin, realTrust,
                 REAL_BUILTIN_NOW, 10003, 1072, false);
-        Assert.assertEquals(4, bundle.configVersion());
+        Assert.assertEquals(9, bundle.configVersion());
         Assert.assertEquals("com.zulong.yslzm", bundle.targetPackage());
-        Assert.assertEquals("00000103",
+        Assert.assertEquals("00000003",
                 bundle.compatibilityProfile().catalogBundleId);
     }
 

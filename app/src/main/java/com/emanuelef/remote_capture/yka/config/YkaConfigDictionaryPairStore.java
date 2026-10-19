@@ -21,24 +21,35 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Coordinates the signed configuration and signed C1 dictionary as one logical
+ * Coordinates the signed configuration and signed C2 dictionary as one logical
  * generation. The manifest is committed only after both independent stores
  * have durably accepted their candidates.
  */
 public final class YkaConfigDictionaryPairStore {
     static final Object FILE_LOCK = new Object();
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
     private static final int MAX_MANIFEST_BYTES = 4 * 1024;
     private static final String CURRENT = "current-pair.json";
     private static final String PREVIOUS = "previous-pair.json";
     private static final String HIGHEST = "highest-pair.json";
+    private static final String PAIR_DIRECTORY = "yka-config-pair";
     private static final Set<String> MANIFEST_KEYS = new HashSet<>(Arrays.asList(
             "schema_version", "generation", "config_id", "config_version",
             "config_payload_sha256", "catalog_id", "catalog_content_sha256",
             "dictionary_id", "dictionary_version",
             "dictionary_payload_sha256"));
+
+    /**
+     * Last verified pair per store directory, produced by {@link #snapshot()} or by a
+     * committed activation. Capture start reads it without taking FILE_LOCK, which the
+     * background update check and the drawer status refresh hold for long stretches
+     * right after the app opens - exactly when the user taps Start.
+     */
+    private static final ConcurrentHashMap<String, Snapshot> LATEST =
+            new ConcurrentHashMap<>();
 
     private final File directory;
     private final YkaConfigStore configStore;
@@ -54,8 +65,15 @@ public final class YkaConfigDictionaryPairStore {
     public static YkaConfigDictionaryPairStore open(Context context) {
         Context app = context.getApplicationContext();
         return new YkaConfigDictionaryPairStore(new File(app.getFilesDir(),
-                "yka-config-pair"), YkaConfigStore.open(app),
+                PAIR_DIRECTORY), YkaConfigStore.open(app),
                 YkaC1DictionaryStore.open(app));
+    }
+
+    /** Whether this process already holds a verified pair for {@link #open} stores. */
+    public static boolean hasLatest(Context context) {
+        File directory = new File(context.getApplicationContext().getFilesDir(),
+                PAIR_DIRECTORY);
+        return LATEST.containsKey(directory.getAbsolutePath());
     }
 
     static YkaConfigDictionaryPairStore forTests(File directory,
@@ -68,6 +86,28 @@ public final class YkaConfigDictionaryPairStore {
     /** Return one verified configuration/dictionary snapshot, never a mix. */
     public Snapshot snapshot() {
         synchronized(FILE_LOCK) {
+            Snapshot result = computeSnapshotLocked();
+            LATEST.put(latestKey(), result);
+            return result;
+        }
+    }
+
+    /**
+     * The pair this process last verified or activated, without waiting for FILE_LOCK;
+     * falls back to {@link #snapshot()} when nothing was verified yet. Every value is a
+     * complete verified pair, and activation replaces it as soon as it commits.
+     */
+    public Snapshot latestOrSnapshot() {
+        Snapshot latest = LATEST.get(latestKey());
+        return latest != null ? latest : snapshot();
+    }
+
+    private String latestKey() {
+        return directory.getAbsolutePath();
+    }
+
+    private Snapshot computeSnapshotLocked() {
+        {
             Manifest highest = readManifest(HIGHEST);
             Manifest current = readManifest(CURRENT);
             if(current != null && highest != null && current.equals(highest)) {
@@ -150,17 +190,24 @@ public final class YkaConfigDictionaryPairStore {
      * active pair.
      */
     public boolean activateRemotePair(byte[] configBytes, byte[] dictionaryBytes) {
+        // Verify the downloaded bytes before taking the lock. Results are cached by the
+        // exact bytes, so the checks inside the lock below are cache hits and the lock
+        // is held only for file writes instead of a full RSA/canonical-JSON pass.
+        configStore.prewarm(configBytes);
+        dictionaryStore.prewarm(dictionaryBytes);
         synchronized(FILE_LOCK) {
             YkaC1Dictionary dictionary = dictionaryStore.verifyCandidate(dictionaryBytes);
             YkaConfigBundle config = configStore.validateCandidatePairing(configBytes,
                     dictionary);
             Snapshot before = snapshot();
             if(samePair(before, config, dictionary)) {
-                // A first HTTP 200 may be byte-identical to bundled assets.
-                // Publish that exact pair once so a later 304 has a manifest
-                // identity to follow.
-                if(!file(CURRENT).exists() && !file(HIGHEST).exists()) {
-                    Manifest initial = new Manifest(1, config, dictionary);
+                // An HTTP 200 may be byte-identical to the pair already in effect (for
+                // example the bundled assets). Publish that exact pair whenever no
+                // committed manifest exists, so a later 304 has an identity to follow.
+                // Checking only for absent files left a stale or torn manifest in
+                // place, and every later 304 then failed until the server changed.
+                if(!hasCommittedManifest()) {
+                    Manifest initial = new Manifest(nextGeneration(), config, dictionary);
                     writeManifest(HIGHEST, initial);
                     writeManifest(CURRENT, initial);
                     if(resolve(initial) == null)
@@ -172,6 +219,16 @@ public final class YkaConfigDictionaryPairStore {
 
             boolean configChanged = !sameConfig(before.config, config);
             boolean dictionaryChanged = !sameDictionary(before.dictionary, dictionary);
+            // Check both anti-rollback floors before writing anything. Activating the
+            // config first and only then rejecting a stale dictionary raised the config
+            // floor above the active manifest and dropped the app back to built-in data.
+            if(configChanged && config.configVersion() <= configStore.rollbackFloor())
+                throw new IllegalArgumentException(
+                        "configuration version does not advance monotonically");
+            if(dictionaryChanged
+                    && dictionary.dictionaryVersion() <= dictionaryStore.rollbackFloor())
+                throw new IllegalArgumentException(
+                        "C1 dictionary version does not advance monotonically");
             if(configChanged) configStore.activateRemote(configBytes);
             if(dictionaryChanged) dictionaryStore.activateRemote(dictionaryBytes);
 
@@ -186,7 +243,22 @@ public final class YkaConfigDictionaryPairStore {
             Snapshot activated = resolve(candidate);
             if(activated == null || !samePair(activated, config, dictionary))
                 throw new IllegalStateException("activated YKA pair could not be read back");
+            LATEST.put(latestKey(), activated);
             return true;
+        }
+    }
+
+    /** Record success only after a complete verified pair has been accepted. */
+    void recordSuccessfulUpdate() {
+        synchronized(FILE_LOCK) {
+            dictionaryStore.recordSuccessfulUpdate();
+        }
+    }
+
+    /** Return the last successful complete-pair update, or 0 when never updated. */
+    public long lastSuccessfulUpdateMillis() {
+        synchronized(FILE_LOCK) {
+            return dictionaryStore.lastSuccessfulUpdateMillis();
         }
     }
 
@@ -217,14 +289,8 @@ public final class YkaConfigDictionaryPairStore {
         if(config == null || config.configVersion() != manifest.configVersion
                 || !manifest.configPayloadSha.equals(config.signedPayloadSha256()))
             return null;
-        YkaCompactCodec.Catalog catalog;
-        try {
-            catalog = YkaCompactCodec.loadCatalog(config.compactCatalogJson(),
-                    config.compactRegistryJson());
-        } catch(RuntimeException ignored) {
-            return null;
-        }
-        if(!manifest.catalogId.equals(catalog.catalogId())
+        YkaCompactCodec.Catalog catalog = config.compactCatalog();
+        if(catalog == null || manifest.catalogId != catalog.catalogIdValue()
                 || !manifest.catalogContentSha.equals(catalog.contentSha256()))
             return null;
         YkaC1Dictionary dictionary = dictionaryStore.findByIdentity(
@@ -248,10 +314,9 @@ public final class YkaConfigDictionaryPairStore {
     }
 
     private Manifest readManifest(String name) {
-        File source = file(name);
-        if(!source.isFile() || source.length() <= 0 || source.length() > MAX_MANIFEST_BYTES)
-            return null;
-        try(FileInputStream input = new FileInputStream(source)) {
+        // AtomicFile.openRead() recovers an interrupted write on Android 5-10, where
+        // the base file can be truncated while the backup still holds the old bytes.
+        try(FileInputStream input = new AtomicFile(file(name)).openRead()) {
             byte[] bytes = YkaConfigStore.readBounded(input, MAX_MANIFEST_BYTES);
             JsonElement parsed = JsonParser.parseString(new String(bytes,
                     StandardCharsets.UTF_8));
@@ -262,7 +327,7 @@ public final class YkaConfigDictionaryPairStore {
             return new Manifest(requiredLong(root, "generation"),
                     requiredString(root, "config_id"), requiredLong(root,
                     "config_version"), requiredSha(root, "config_payload_sha256"),
-                    requiredString(root, "catalog_id"), requiredSha(root,
+                    requiredCatalogId(root, "catalog_id"), requiredSha(root,
                     "catalog_content_sha256"),
                     requiredString(root, "dictionary_id"), requiredLong(root,
                     "dictionary_version"), requiredSha(root,
@@ -321,6 +386,24 @@ public final class YkaConfigDictionaryPairStore {
         return text;
     }
 
+    private static int requiredCatalogId(JsonObject object, String name) {
+        JsonElement value = object.get(name);
+        if(value == null || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive().isNumber())
+            throw new IllegalArgumentException("pair manifest catalog id is invalid");
+        String text = value.getAsString();
+        if(!text.matches("[1-9][0-9]*"))
+            throw new IllegalArgumentException("pair manifest catalog id is invalid");
+        try {
+            int catalogId = Integer.parseInt(text);
+            if(catalogId < 1 || catalogId > 0xFFFF)
+                throw new IllegalArgumentException("pair manifest catalog id is invalid");
+            return catalogId;
+        } catch(NumberFormatException error) {
+            throw new IllegalArgumentException("pair manifest catalog id is invalid", error);
+        }
+    }
+
     private static String requiredSha(JsonObject object, String name) {
         String value = requiredString(object, name);
         if(!value.matches("[0-9A-Fa-f]{64}"))
@@ -350,14 +433,18 @@ public final class YkaConfigDictionaryPairStore {
     public static final class Snapshot {
         private final YkaConfigBundle config;
         private final YkaC1Dictionary dictionary;
+        private final YkaCompactCodec.Catalog catalog;
 
         private Snapshot(YkaConfigBundle config, YkaC1Dictionary dictionary) {
             this.config = config;
             this.dictionary = dictionary;
+            this.catalog = config.compactCatalog();
         }
 
         public YkaConfigBundle config() { return config; }
         public YkaC1Dictionary dictionary() { return dictionary; }
+        /** Catalog captured with this verified pair; never reload live state mid-session. */
+        public YkaCompactCodec.Catalog catalog() { return catalog; }
     }
 
     private static final class Manifest {
@@ -365,7 +452,7 @@ public final class YkaConfigDictionaryPairStore {
         final String configId;
         final long configVersion;
         final String configPayloadSha;
-        final String catalogId;
+        final int catalogId;
         final String catalogContentSha;
         final String dictionaryId;
         final long dictionaryVersion;
@@ -373,18 +460,13 @@ public final class YkaConfigDictionaryPairStore {
 
         Manifest(long generation, YkaConfigBundle config, YkaC1Dictionary dictionary) {
             this(generation, config.configId(), config.configVersion(),
-                    config.signedPayloadSha256(), catalogFor(config).catalogId(),
-                    catalogFor(config).contentSha256(), dictionary.dictionaryId(),
+                    config.signedPayloadSha256(), config.compactCatalog().catalogIdValue(),
+                    config.compactCatalog().contentSha256(), dictionary.dictionaryId(),
                     dictionary.dictionaryVersion(), dictionary.payloadSha());
         }
 
-        private static YkaCompactCodec.Catalog catalogFor(YkaConfigBundle config) {
-            return YkaCompactCodec.loadCatalog(config.compactCatalogJson(),
-                    config.compactRegistryJson());
-        }
-
         Manifest(long generation, String configId, long configVersion,
-                 String configPayloadSha, String catalogId, String catalogContentSha,
+                 String configPayloadSha, int catalogId, String catalogContentSha,
                  String dictionaryId,
                  long dictionaryVersion, String dictionaryPayloadSha) {
             if(generation < 1 || configVersion < 1 || dictionaryVersion < 1)
@@ -393,6 +475,8 @@ public final class YkaConfigDictionaryPairStore {
             this.configId = configId;
             this.configVersion = configVersion;
             this.configPayloadSha = configPayloadSha;
+            if(catalogId < 1 || catalogId > 0xFFFF)
+                throw new IllegalArgumentException("pair manifest catalog id is invalid");
             this.catalogId = catalogId;
             this.catalogContentSha = catalogContentSha;
             this.dictionaryId = dictionaryId;
@@ -423,7 +507,7 @@ public final class YkaConfigDictionaryPairStore {
                     && dictionaryVersion == other.dictionaryVersion
                     && configId.equals(other.configId)
                     && configPayloadSha.equals(other.configPayloadSha)
-                    && catalogId.equals(other.catalogId)
+                    && catalogId == other.catalogId
                     && catalogContentSha.equals(other.catalogContentSha)
                     && dictionaryId.equals(other.dictionaryId)
                     && dictionaryPayloadSha.equals(other.dictionaryPayloadSha);

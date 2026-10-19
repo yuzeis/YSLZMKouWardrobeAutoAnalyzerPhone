@@ -72,11 +72,16 @@ public final class BitReader {
             throw new ProtocolDecodeException("MPPC boundary work budget exceeded");
         }
         long value = 0;
-        for (int index = 0; index < count; index++) {
-            int current = data[byteOffset + (int)(position >>> 3)] & 0xFF;
-            int shift = 7 - (int) (position & 7);
-            value = (value << 1) | ((current >>> shift) & 1);
-            position++;
+        int remaining = count;
+        while (remaining > 0) {
+            int bitOffset = (int) (position & 7);
+            int chunkBits = Math.min(remaining, 8 - bitOffset);
+            int current = data[byteOffset + (int) (position >>> 3)] & 0xFF;
+            int shift = 8 - bitOffset - chunkBits;
+            int mask = (1 << chunkBits) - 1;
+            value = (value << chunkBits) | ((current >>> shift) & mask);
+            position += chunkBits;
+            remaining -= chunkBits;
         }
         return value;
     }

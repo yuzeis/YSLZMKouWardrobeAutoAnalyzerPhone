@@ -5,6 +5,7 @@
  */
 package com.emanuelef.remote_capture.yka.config;
 
+import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
 
 /** Immutable, fully verified configuration used by one capture/analysis run. */
@@ -28,6 +29,8 @@ public final class YkaConfigBundle {
     private final String poolCatalogSha256;
     private final String signedPayloadSha256;
     private final YkaCompatibilityProfile compatibilityProfile;
+    // Parsed once during verification; immutable, so every caller can share it.
+    private final YkaCompactCodec.Catalog compactCatalog;
 
     YkaConfigBundle(int schemaVersion, long configVersion, String configId,
                     long issuedAtMillis, long expiresAtMillis, int minShellVersion,
@@ -37,7 +40,8 @@ public final class YkaConfigBundle {
                     String poolCatalogJson, String compatibilityProfilesSha256,
                     String compactCatalogSha256, String compactRegistrySha256,
                     String poolCatalogSha256, String signedPayloadSha256,
-                    YkaCompatibilityProfile compatibilityProfile) {
+                    YkaCompatibilityProfile compatibilityProfile,
+                    YkaCompactCodec.Catalog compactCatalog) {
         this.schemaVersion = schemaVersion;
         this.configVersion = configVersion;
         this.configId = configId;
@@ -57,6 +61,21 @@ public final class YkaConfigBundle {
         this.poolCatalogSha256 = poolCatalogSha256;
         this.signedPayloadSha256 = signedPayloadSha256;
         this.compatibilityProfile = compatibilityProfile;
+        this.compactCatalog = compactCatalog;
+    }
+
+    /**
+     * A new instance sharing every (immutable) field. The verifier caches one instance
+     * and hands out copies, so nothing a caller does to its instance can reach the cache.
+     */
+    YkaConfigBundle shallowCopy() {
+        return new YkaConfigBundle(schemaVersion, configVersion, configId,
+                issuedAtMillis, expiresAtMillis, minShellVersion, targetPackage,
+                minimumGameVersion, maximumGameVersion, compatibilityProfilesJson,
+                compactCatalogJson, compactRegistryJson, poolCatalogJson,
+                compatibilityProfilesSha256, compactCatalogSha256,
+                compactRegistrySha256, poolCatalogSha256, signedPayloadSha256,
+                compatibilityProfile, compactCatalog);
     }
 
     public int schemaVersion() { return schemaVersion; }
@@ -78,4 +97,5 @@ public final class YkaConfigBundle {
     public String poolCatalogSha256() { return poolCatalogSha256; }
     public String signedPayloadSha256() { return signedPayloadSha256; }
     public YkaCompatibilityProfile compatibilityProfile() { return compatibilityProfile; }
+    public YkaCompactCodec.Catalog compactCatalog() { return compactCatalog; }
 }

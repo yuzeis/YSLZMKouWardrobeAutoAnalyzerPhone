@@ -21,6 +21,28 @@ public class YkaPcapNgPortFilterTest {
         Assert.assertEquals(1, YkaTcpReassembler.reassemble(parsed).size());
     }
 
+    @Test public void filteredResultPreservesBytesAndReportsTargetMatch() {
+        byte[] unrelated = enhancedPacket(ipv4Tcp(40000, 443, new byte[]{1, 2, 3}));
+        byte[] game = enhancedPacket(ipv4Tcp(40000, 9227, new byte[]{4, 5, 6}));
+        byte[] chunk = concat(preamble(), concat(unrelated, game));
+
+        YkaPcapNgPortFilter.FilterResult result =
+                YkaPcapNgPortFilter.retainTcpPortsWithMatch(chunk, Set.of(9227));
+
+        Assert.assertArrayEquals(concat(preamble(), game), result.retainedBytes);
+        Assert.assertArrayEquals(result.retainedBytes,
+                YkaPcapNgPortFilter.retainTcpPorts(chunk, Set.of(9227)));
+        Assert.assertTrue(result.matchedTarget);
+    }
+
+    @Test public void filteredResultDoesNotTreatContextAsTarget() {
+        YkaPcapNgPortFilter.FilterResult result =
+                YkaPcapNgPortFilter.retainTcpPortsWithMatch(preamble(), Set.of(9227));
+
+        Assert.assertArrayEquals(preamble(), result.retainedBytes);
+        Assert.assertFalse(result.matchedTarget);
+    }
+
     @Test public void downloadOnlyChunkDoesNotConsumeAnalysisWindow() {
         byte[] download = enhancedPacket(ipv4Tcp(40000, 443, new byte[64 * 1024]));
         Assert.assertEquals(0, YkaPcapNgPortFilter.retainTcpPorts(
@@ -83,6 +105,19 @@ public class YkaPcapNgPortFilterTest {
     @Test(expected = IllegalArgumentException.class)
     public void rejectsTruncatedPcapngBlock() {
         YkaPcapNgPortFilter.retainTcpPorts(new byte[13], Set.of(9227));
+    }
+
+    @Test public void malformedTailPreservesEarlierTargetMatch() {
+        byte[] game = enhancedPacket(ipv4Tcp(40000, 9227, new byte[]{1, 2, 3}));
+        byte[] malformedTail = new byte[13];
+
+        try {
+            YkaPcapNgPortFilter.retainTcpPortsWithMatch(
+                    concat(game, malformedTail), Set.of(9227));
+            Assert.fail("expected malformed chunk rejection");
+        } catch(YkaPcapNgPortFilter.MalformedChunkException error) {
+            Assert.assertTrue(error.matchedTarget);
+        }
     }
 
     private static byte[] preamble() {

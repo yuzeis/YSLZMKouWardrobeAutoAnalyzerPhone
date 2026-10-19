@@ -49,6 +49,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class YkaProtocolTest {
     @Test
@@ -83,6 +86,53 @@ public class YkaProtocolTest {
         assertTrue(cache.missCount() >= 1);
         assertTrue(cache.parsedVarintCount() >= cache.missCount());
         assertTrue(cache.retainedBytes() <= cache.maxRetainedBytes());
+    }
+
+    @Test
+    public void protobufParseCacheInterruptsQueuedWaiter() throws Exception {
+        YkaProtocol.ProtobufParseCache cache =
+                new YkaProtocol.ProtobufParseCache(2, 1024, 4096);
+        Field lockField = YkaProtocol.ProtobufParseCache.class
+                .getDeclaredField("cacheLock");
+        lockField.setAccessible(true);
+        ReentrantLock lock = (ReentrantLock) lockField.get(cache);
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicReference<Boolean> interrupted = new AtomicReference<>();
+        Thread waiter = new Thread(() -> {
+            started.countDown();
+            try {
+                cache.parse(new byte[]{8, 1});
+                failure.set(new AssertionError("cache parse unexpectedly completed"));
+            } catch (CancellationException expected) {
+                interrupted.set(Thread.currentThread().isInterrupted());
+            } catch (Throwable unexpected) {
+                failure.set(unexpected);
+            }
+        }, "protobuf-cache-waiter");
+
+        boolean completedBeforeUnlock = false;
+        lock.lock();
+        try {
+            waiter.start();
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!lock.hasQueuedThread(waiter) && System.nanoTime() < deadline)
+                Thread.yield();
+            assertTrue("waiter did not queue on cache lock", lock.hasQueuedThread(waiter));
+            waiter.interrupt();
+            waiter.join(5000L);
+            completedBeforeUnlock = !waiter.isAlive();
+        } finally {
+            lock.unlock();
+            if (waiter.isAlive()) {
+                waiter.interrupt();
+                waiter.join(5000L);
+            }
+        }
+        assertTrue("waiter did not cancel before lock release", completedBeforeUnlock);
+        assertNull(failure.get());
+        assertEquals(Boolean.TRUE, interrupted.get());
     }
 
     @Test
@@ -152,6 +202,24 @@ public class YkaProtocolTest {
         BitReader shortReader = new BitReader(hex("80"));
         assertThrows(ProtocolEndOfInputException.class, () -> shortReader.peek(9));
         assertEquals(0, shortReader.getPosition());
+    }
+
+    @Test
+    public void bitReaderChunkedReadsMatchBitByBitReference() {
+        byte[] data = new byte[64];
+        int state = 0x13579BDF;
+        for(int index = 0; index < data.length; index++) {
+            state = state * 1103515245 + 12345;
+            data[index] = (byte) (state >>> 16);
+        }
+        for(int offset = 0; offset < 64; offset++) {
+            for(int count = 0; count <= 63 && offset + count <= data.length * 8;
+                count++) {
+                BitReader reader = new BitReader(data);
+                reader.take(offset);
+                assertEquals(referenceBits(data, offset, count), reader.take(count));
+            }
+        }
     }
 
     @Test
@@ -324,6 +392,16 @@ public class YkaProtocolTest {
         assertFrame(mixed.getFrames().get(1), 2, 2, 0, "", "plaintext");
         assertFrame(mixed.getFrames().get(2), 0, 34, 1, "7a", "mppc");
         assertNull(mixed.getDecodeError());
+    }
+
+    private static long referenceBits(byte[] data, int offset, int count) {
+        long value = 0;
+        for(int index = 0; index < count; index++) {
+            int position = offset + index;
+            int current = data[position >>> 3] & 0xFF;
+            value = (value << 1) | ((current >>> (7 - (position & 7))) & 1);
+        }
+        return value;
     }
 
     @Test

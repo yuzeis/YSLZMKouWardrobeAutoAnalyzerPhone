@@ -7,7 +7,6 @@ package com.emanuelef.remote_capture.yka.pipeline;
 
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
-import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -17,16 +16,24 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Validated binding between the frozen game/pool catalog and compact-code catalog. */
 public final class YkaCatalogBundle {
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
+    private static final int MAX_CACHE_ENTRIES = 2;
+    private static final ReentrantLock CACHE_LOCK = new ReentrantLock();
+    private static final LinkedHashMap<CacheKey, YkaCatalogBundle> CACHE =
+            new LinkedHashMap<>(MAX_CACHE_ENTRIES, 0.75f, true);
 
     private final int poolSchemaVersion;
     private final int poolCount;
@@ -62,7 +69,7 @@ public final class YkaCatalogBundle {
         this.compactOrdinaryCount = compactOrdinaryCount;
         this.compactBackgroundCount = compactBackgroundCount;
         this.compactStatusCount = compactStatusCount;
-        this.poolKeysByLotteryId = poolKeysByLotteryId;
+        this.poolKeysByLotteryId = immutablePoolKeysByLotteryId(poolKeysByLotteryId);
     }
 
     static YkaCatalogBundle load(String poolCatalogJson, String compactCatalogJson) {
@@ -95,6 +102,14 @@ public final class YkaCatalogBundle {
         if(compactCatalogJson == null || compactCatalogJson.trim().isEmpty())
             throw new IllegalArgumentException("bundled compact catalog is missing");
 
+        CacheKey cacheKey = new CacheKey(verifiedPoolCatalogSha256,
+                verifiedCompactCatalogSha256);
+        acquireCacheLockInterruptibly();
+        try {
+            YkaCatalogBundle cached = CACHE.get(cacheKey);
+            if(cached != null)
+                return cached;
+
         JsonObject poolRoot = parseObject(poolCatalogJson, "pool catalog");
         JsonObject compactRoot = parseObject(compactCatalogJson, "compact catalog");
         YkaCompactCodec.Catalog compact = YkaCompactCodec.loadCatalog(
@@ -106,9 +121,6 @@ public final class YkaCatalogBundle {
                 Integer.MAX_VALUE);
         if(declaredPoolCount != pools.size())
             throw new IllegalArgumentException("pool catalog count does not match pools");
-        if(declaredPoolCount != YkaWechatImport.POOL_COUNT)
-            throw new IllegalArgumentException(
-                    "pool catalog does not match the shell import format");
         validateBackgroundShotSources(pools, schemaVersion);
 
         JsonObject gameCatalog = requiredObject(poolRoot, "game_catalog");
@@ -123,15 +135,17 @@ public final class YkaCatalogBundle {
         if(ordinary.size() != compact.ordinaryCount()
                 || background.size() != compact.backgroundCount())
             throw new IllegalArgumentException("compact catalog counts are inconsistent");
-        if(pools.size() != ordinary.size() + background.size())
-            throw new IllegalArgumentException("pool and compact catalogs have different sizes");
 
-        ArrayList<String> compactKeys = new ArrayList<>(pools.size());
+        ArrayList<String> compactKeys = new ArrayList<>(ordinary.size()
+                + background.size());
         addCompactKeys(compactKeys, ordinary, "ordinary");
         addCompactKeys(compactKeys, background, "background");
         Set<String> seenPoolKeys = new HashSet<>();
         LinkedHashMap<String, List<String>> keysByLotteryId = new LinkedHashMap<>();
         int mappedPoolKeys = 0;
+        int poolOrdinaryCount = 0;
+        int poolBackgroundCount = 0;
+        int compactIndex = 0;
         for(int index = 0; index < pools.size(); index++) {
             JsonElement element = pools.get(index);
             if(!element.isJsonObject())
@@ -140,13 +154,33 @@ public final class YkaCatalogBundle {
             String key = requiredString(pool, "key");
             if(key.isEmpty() || !seenPoolKeys.add(key))
                 throw new IllegalArgumentException("pool catalog contains an invalid or duplicate key");
-            if(!key.equals(compactKeys.get(index)))
-                throw new IllegalArgumentException("pool and compact catalog key order differs");
+            boolean backgroundPool = isBackgroundPool(pool);
+            if(backgroundPool)
+                poolBackgroundCount++;
+            else
+                poolOrdinaryCount++;
+            boolean included = compactIndex < compactKeys.size()
+                    && key.equals(compactKeys.get(compactIndex));
+            String exclusion = c2ExclusionReason(pool);
+            if(included) {
+                boolean compactBackground = compactIndex >= ordinary.size();
+                if(compactBackground != backgroundPool)
+                    throw new IllegalArgumentException(
+                            "pool and compact catalog categories differ: " + key);
+                if(exclusion != null)
+                    throw new IllegalArgumentException(
+                            "compact pool cannot carry c2_excluded_reason: " + key);
+                compactIndex++;
+            } else if(exclusion == null) {
+                throw new IllegalArgumentException(
+                        "pool catalog entry is absent from compact catalog without c2_excluded_reason: "
+                                + key);
+            }
 
             JsonElement lotteryId = pool.get("lottery_pool_id");
             if(lotteryId == null || lotteryId.isJsonNull())
                 continue;
-            if(index >= ordinary.size())
+            if(backgroundPool)
                 throw new IllegalArgumentException("background pool has a lottery_pool_id");
             long numericId = requiredLong(lotteryId, 1, MAX_SAFE_INTEGER,
                     "lottery_pool_id");
@@ -154,24 +188,34 @@ public final class YkaCatalogBundle {
             keysByLotteryId.computeIfAbsent(id, ignored -> new ArrayList<>()).add(key);
             mappedPoolKeys++;
         }
+        if(compactIndex != compactKeys.size())
+            throw new IllegalArgumentException(
+                    "compact catalog key is not an ordered subset of the pool catalog");
 
         JsonObject poolCounts = requiredObject(poolRoot, "pool_counts");
-        if(requiredInt(poolCounts, "ordinary", 0, Integer.MAX_VALUE) != ordinary.size()
+        if(requiredInt(poolCounts, "ordinary", 0, Integer.MAX_VALUE) != poolOrdinaryCount
                 || requiredInt(poolCounts, "background", 0, Integer.MAX_VALUE)
-                != background.size()
+                != poolBackgroundCount
                 || requiredInt(poolCounts, "total", 1, Integer.MAX_VALUE) != pools.size()
                 || requiredInt(poolCounts, "lottery_mapped", 0, Integer.MAX_VALUE)
                 != mappedPoolKeys)
             throw new IllegalArgumentException("declared pool category counts are inconsistent");
 
-        int statusCount = requiredInt(compactRoot, "status_count", 1,
-                Integer.MAX_VALUE);
-        return new YkaCatalogBundle(schemaVersion, pools.size(), mappedPoolKeys,
+        int statusCount = requiredInt(compactRoot, "status_count", 2, 64);
+        YkaCatalogBundle loaded = new YkaCatalogBundle(schemaVersion, pools.size(), mappedPoolKeys,
                 fashionSha, fashionCount,
                 verifiedPoolCatalogSha256,
                 verifiedCompactCatalogSha256,
                 compact.catalogId(), compact.contentSha256(), ordinary.size(),
                 background.size(), statusCount, keysByLotteryId);
+        CACHE.put(cacheKey, loaded);
+        while(CACHE.size() > MAX_CACHE_ENTRIES) {
+            CACHE.remove(CACHE.keySet().iterator().next());
+        }
+        return loaded;
+        } finally {
+            CACHE_LOCK.unlock();
+        }
     }
 
     void enrich(JsonObject report) {
@@ -193,6 +237,10 @@ public final class YkaCatalogBundle {
 
     String catalogId() {
         return compactCatalogId;
+    }
+
+    int catalogIdValue() {
+        return Integer.parseInt(compactCatalogId);
     }
 
     private void enrichDrawCount(JsonObject drawCount, JsonObject lottery) {
@@ -297,6 +345,27 @@ public final class YkaCatalogBundle {
                 throw new IllegalArgumentException(name + " compact key is empty");
             output.add(key);
         }
+    }
+
+    private static boolean isBackgroundPool(JsonObject item) {
+        JsonElement poolType = item.get("pool_type");
+        JsonElement attType = item.get("att_type");
+        return (poolType != null && poolType.isJsonPrimitive()
+                && "background".equalsIgnoreCase(poolType.getAsString()))
+                || (attType != null && attType.isJsonPrimitive()
+                && "attbg".equalsIgnoreCase(attType.getAsString()));
+    }
+
+    private static String c2ExclusionReason(JsonObject item) {
+        JsonElement value = item.get("c2_excluded_reason");
+        if(value == null)
+            return null;
+        if(!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()
+                || value.getAsString().trim().isEmpty())
+            throw new IllegalArgumentException(
+                    "c2_excluded_reason must be a non-empty string: "
+                            + requiredString(item, "key"));
+        return value.getAsString();
     }
 
     private static void validateBackgroundShotSources(JsonArray entries,
@@ -421,6 +490,54 @@ public final class YkaCatalogBundle {
         JsonElement value = source.get(key);
         return value != null && value.isJsonPrimitive()
                 && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
+    }
+
+    private static Map<String, List<String>> immutablePoolKeysByLotteryId(
+            Map<String, List<String>> source) {
+        LinkedHashMap<String, List<String>> copy = new LinkedHashMap<>();
+        for(Map.Entry<String, List<String>> entry : source.entrySet())
+            copy.put(entry.getKey(), Collections.unmodifiableList(
+                    new ArrayList<>(entry.getValue())));
+        return Collections.unmodifiableMap(copy);
+    }
+
+    private static void acquireCacheLockInterruptibly() {
+        try {
+            CACHE_LOCK.lockInterruptibly();
+        } catch(InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("YKA catalog loading cancelled");
+        }
+    }
+
+    private static final class CacheKey {
+        private final String poolCatalogSha256;
+        private final String compactCatalogSha256;
+
+        private CacheKey(String poolCatalogSha256, String compactCatalogSha256) {
+            this.poolCatalogSha256 = normalizeIdentity(poolCatalogSha256);
+            this.compactCatalogSha256 = normalizeIdentity(compactCatalogSha256);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if(this == other)
+                return true;
+            if(!(other instanceof CacheKey))
+                return false;
+            CacheKey key = (CacheKey)other;
+            return Objects.equals(poolCatalogSha256, key.poolCatalogSha256)
+                    && Objects.equals(compactCatalogSha256, key.compactCatalogSha256);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(poolCatalogSha256, compactCatalogSha256);
+        }
+    }
+
+    private static String normalizeIdentity(String value) {
+        return value == null ? null : value.toUpperCase(Locale.ROOT);
     }
 
     private static String sha256(byte[] bytes) {

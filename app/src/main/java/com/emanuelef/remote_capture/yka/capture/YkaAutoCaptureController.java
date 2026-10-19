@@ -94,18 +94,21 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private int mNextAnalysisBytes;
     private int mCapacityRetries;
     private int mAnalysisTimeoutRetries;
+    private boolean mReplayLastSnapshot;
 
     public YkaAutoCaptureController(Context context, Listener listener) throws IOException {
+        this(context, listener, snapshot(context));
+    }
+
+    public YkaAutoCaptureController(Context context, Listener listener,
+                                    YkaConfigDictionaryPairStore.Snapshot configPair)
+            throws IOException {
         mCompatibilityMode = Prefs.isYkaCompatibilityMode(
                 PreferenceManager.getDefaultSharedPreferences(context));
-        try {
-            mConfigPair = YkaConfigDictionaryPairStore.open(context).snapshot();
-            mConfigBundle = mConfigPair.config();
-        } catch(RuntimeException error) {
-            throw new IOException(
-                    "verified YKA configuration/dictionary pair is unavailable",
-                    error);
-        }
+        if(configPair == null)
+            throw new IOException("verified YKA configuration/dictionary pair is unavailable");
+        mConfigPair = configPair;
+        mConfigBundle = mConfigPair.config();
         YkaCompatibilityProfile parsedProfile = mConfigBundle.compatibilityProfile();
         mServicePorts = new LinkedHashSet<>(parsedProfile.servicePorts);
         mPrimaryServicePort = mServicePorts.iterator().next();
@@ -113,13 +116,54 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         File cacheDirectory = context == null ? null : context.getCacheDir();
         if(cacheDirectory == null)
             throw new IOException("automatic-capture cache directory is unavailable");
-        mSpool = new YkaPcapNgRollingSpool(
-                new File(cacheDirectory, "yka-auto-capture"), null,
+        File spoolDirectory = new File(cacheDirectory, "yka-auto-capture");
+        deleteStaleSpoolFiles(spoolDirectory);
+        mSpool = new YkaPcapNgRollingSpool(spoolDirectory, null,
                 MAX_ANALYSIS_WINDOW_BYTES);
+    }
+
+    /**
+     * Only one controller exists at a time (CaptureService closes the previous one first),
+     * so any spool file present now was left by a killed process; deleteOnExit never ran.
+     */
+    static int deleteStaleSpoolFiles(File directory) {
+        File[] stale = directory.listFiles((parent, name) ->
+                name.startsWith("yka-auto-") && name.endsWith(".pcapng"));
+        if(stale == null)
+            return 0;
+        int deleted = 0;
+        for(File file : stale) {
+            if(file.delete())
+                deleted++;
+            else
+                Log.w(TAG, "Could not delete stale automatic-capture spool file "
+                        + file.getName());
+        }
+        return deleted;
+    }
+
+    private static YkaConfigDictionaryPairStore.Snapshot snapshot(Context context)
+            throws IOException {
+        try {
+            return YkaConfigDictionaryPairStore.open(context).snapshot();
+        } catch(RuntimeException error) {
+            throw new IOException(
+                    "verified YKA configuration/dictionary pair is unavailable", error);
+        }
     }
 
     public int primaryServicePort() {
         return mPrimaryServicePort;
+    }
+
+    public static final class OfferResult {
+        public final boolean accepted;
+        public final boolean matchedTarget;
+
+        private OfferResult(boolean accepted, boolean matchedTarget) {
+            this.accepted = accepted;
+            this.matchedTarget = matchedTarget;
+        }
     }
 
     /** Uses the same versioned service-port set as live analysis. */
@@ -134,51 +178,59 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     }
 
     public boolean offer(byte[] chunk) {
+        return offerResult(chunk).accepted;
+    }
+
+    public OfferResult offerResult(byte[] chunk) {
         try {
             return offerInternal(chunk);
         } catch(OutOfMemoryError | StackOverflowError error) {
             handleAnalysisError(error);
-            return true;
+            return new OfferResult(true, false);
         }
     }
 
-    private boolean offerInternal(byte[] chunk) {
+    private OfferResult offerInternal(byte[] chunk) {
         if(chunk == null || chunk.length == 0)
-            return false;
+            return new OfferResult(false, false);
         boolean discardAtSessionLimit;
         synchronized(mLock) {
             if(mClosed || mCompleted)
-                return false;
+                return new OfferResult(false, false);
             if(mFinalizingCandidate)
-                return true;
+                return new OfferResult(true, false);
             if(mSessionLimitReached)
-                return true;
+                return new OfferResult(true, false);
             discardAtSessionLimit = !fitsSessionLimit(mSessionCaptureBytes, chunk.length);
             mSessionCaptureBytes = advanceSessionBytes(mSessionCaptureBytes, chunk.length);
             mSessionLimitReached = sessionLimitReached(mSessionCaptureBytes);
         }
         if(discardAtSessionLimit) {
             finishIfLimitReachedWithoutData();
-            return true;
+            return new OfferResult(true, false);
         }
-        byte[] analysisChunk;
+        YkaPcapNgPortFilter.FilterResult filtered;
         try {
-            analysisChunk = YkaPcapNgPortFilter.retainTcpPorts(chunk, mServicePorts);
+            filtered = YkaPcapNgPortFilter.retainTcpPortsWithMatch(chunk, mServicePorts);
+        } catch(YkaPcapNgPortFilter.MalformedChunkException error) {
+            Log.w(TAG, "Ignoring malformed live PCAPNG chunk: " + safeMessage(error));
+            return new OfferResult(true, error.matchedTarget);
         } catch(IllegalArgumentException error) {
             Log.w(TAG, "Ignoring malformed live PCAPNG chunk: " + safeMessage(error));
-            return true;
+            return new OfferResult(true, false);
         }
+        byte[] analysisChunk = filtered.retainedBytes;
         if(analysisChunk.length == 0) {
             finishIfLimitReachedWithoutData();
-            return true;
+            return new OfferResult(true, filtered.matchedTarget);
         }
         synchronized(mLock) {
             if(mClosed || mCompleted)
-                return false;
+                return new OfferResult(false, filtered.matchedTarget);
             // The append lock is the finalization linearization point. A chunk
             // filtered concurrently with the freeze belongs after the frozen watermark.
             if(mFinalizingCandidate)
-                return true;
+                return new OfferResult(true, filtered.matchedTarget);
             if(!mHeaderAdded) {
                 byte[] header = CaptureService.getPcapHeader();
                 if(header != null && header.length > 0) {
@@ -188,7 +240,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                     } catch(IOException error) {
                         stopLocked("automatic analysis header is unavailable: "
                                 + safeMessage(error));
-                        return true;
+                        return new OfferResult(true, filtered.matchedTarget);
                     }
                 }
             }
@@ -204,7 +256,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             }
             if(mHeaderAdded && !mAnalysisRunning)
                 scheduleAnalysisLocked(analysisDelayLocked());
-            return true;
+            return new OfferResult(true, filtered.matchedTarget);
         }
     }
 
@@ -247,14 +299,20 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                 return;
             }
             if(segment == null) {
-                if(mCandidateResult == null || mLastAnalysisBytes == 0) {
-                    finishIfLimitReachedLocked();
+                if(!canAnalyzeWithoutSegment(mReplayLastSnapshot, mLastAnalysisBytes)) {
+                    // Re-reading an unchanged snapshot cannot change its result. A
+                    // retained candidate is settled by the completion timer instead.
+                    if(mCandidateResult != null)
+                        scheduleRetainedCompletionCheckLocked();
+                    else
+                        finishIfLimitReachedLocked();
                     return;
                 }
                 snapshotLength = mLastAnalysisBytes;
             } else {
                 snapshotLength = segment.length;
             }
+            mReplayLastSnapshot = false;
             snapshotCaptureGeneration = mCaptureGeneration;
             mNextAnalysisBytes = nextAnalysisThreshold(snapshotLength);
             mAnalysisRunning = true;
@@ -263,7 +321,13 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         if(segment != null) {
             try {
                 mSpool.readInto(segment, mAnalysisBuffer);
-                mLastAnalysisBytes = snapshotLength;
+                synchronized(mLock) {
+                    if(mClosed || mCompleted) {
+                        mSpool.release(segment);
+                        return;
+                    }
+                    mLastAnalysisBytes = snapshotLength;
+                }
             } catch(IOException error) {
                 mSpool.release(segment);
                 analysisReadFailed(error);
@@ -326,11 +390,32 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             if(mCandidateResult == null
                     || !expectedFingerprint.equals(mCandidateFingerprint))
                 return;
-            if(mCandidateCaptureGeneration < expectedCaptureGeneration)
-                return;
-            if(mCandidateConfirmations < 2) {
+            if(mCandidateCaptureGeneration != expectedCaptureGeneration) {
                 scheduleAnalysisLocked(0);
                 return;
+            }
+            // Newer capture data that was fully analyzed without producing a different
+            // candidate does not invalidate the retained one (see
+            // scheduleRetainedCandidateLocked). Only unanalyzed data forces another pass.
+            boolean retainedAfterNewerData = mCaptureGeneration != expectedCaptureGeneration;
+            if(retainedAfterNewerData && !retainedCandidateSettled(
+                    mLastAnalyzedCaptureGeneration, mCaptureGeneration,
+                    mSpool.hasPendingData(), mAnalysisRunning)) {
+                scheduleAnalysisLocked(0);
+                return;
+            }
+            if(mCandidateConfirmations < 2 && retainedAfterNewerData) {
+                mCandidateConfirmations = 2;
+            } else if(mCandidateConfirmations < 2) {
+                if(!candidateCanConfirmFromTimer(
+                        expectedFingerprint.equals(mCandidateFingerprint),
+                        mCandidateConfirmations, mCandidateCaptureGeneration,
+                        expectedCaptureGeneration, mLastAnalyzedCaptureGeneration,
+                        mCaptureGeneration, mSpool.hasPendingData(), mAnalysisRunning)) {
+                    scheduleAnalysisLocked(0);
+                    return;
+                }
+                mCandidateConfirmations = 2;
             }
             if(!candidateCanCompleteFromTimer(true, mCandidateConfirmations,
                     mLastAnalyzedCaptureGeneration, mCaptureGeneration,
@@ -449,6 +534,12 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             hasNewCaptureData = mSpool.hasPendingData()
                     || mCaptureGeneration != snapshotCaptureGeneration;
             timeoutRetryIndex = mAnalysisTimeoutRetries;
+            // A capacity result right after a timeout is the cancelled worker still
+            // unwinding; it must not reset the consecutive-timeout budget.
+            mAnalysisTimeoutRetries = analysisTimeoutRetryStateAfterOutcome(
+                    analysisTimedOut || retryAfterCapacity, mAnalysisTimeoutRetries);
+            if(!analysisTimedOut)
+                mReplayLastSnapshot = false;
             if(terminalFailureReason != null) {
                 stopLocked(terminalFailureReason);
             } else {
@@ -463,16 +554,29 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                                 + ": candidate workers remained occupied after bounded recovery");
                     } else {
                         capacityRetryDelayMillis = capacityRetryDelayMillis(mCapacityRetries);
+                        mReplayLastSnapshot = !hasNewCaptureData
+                                && mLastAnalysisBytes > 0;
                         scheduleAnalysisLocked(capacityRetryDelayMillis);
                     }
                 } else {
                     mLastAnalyzedCaptureGeneration = Math.max(
                             mLastAnalyzedCaptureGeneration, snapshotCaptureGeneration);
                     if(analysisTimedOut) {
-                        if(analysisTimeoutRetryAllowed(hasNewCaptureData,
+                        if(analysisTimeoutRetryAllowed(mLastAnalysisBytes > 0,
                                 mAnalysisTimeoutRetries)) {
                             mAnalysisTimeoutRetries++;
-                            scheduleAnalysisLocked(0);
+                            mReplayLastSnapshot = !hasNewCaptureData;
+                            scheduleAnalysisLocked(analysisTimeoutRetryDelayMillis(
+                                    hasNewCaptureData));
+                        } else if(mCandidateResult != null && candidateReady(
+                                elapsedMillis(mCandidateSinceNanos),
+                                mCandidateConfirmations)) {
+                            // A slow final window must not discard an export that was
+                            // already validated and stable.
+                            stableMillis = elapsedMillis(mCandidateSinceNanos);
+                            mCompleted = true;
+                            listener = mListener;
+                            completedResult = mCandidateResult;
                         } else {
                             stopLocked("automatic analysis candidates timed out");
                         }
@@ -484,7 +588,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                         String fingerprint = candidateFingerprint(
                                 selected.accountBindingSha256,
                                 selected.canonicalSha256,
-                                selected.j1Sha256,
+                                selected.c2Base64Sha256,
                                 selected.parserMode,
                                 selected.analysisSource);
                         if(!fingerprint.equals(mCandidateFingerprint)) {
@@ -560,14 +664,24 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             scheduleAnalysisLocked(0);
             return;
         }
-        if(hasNewCaptureData || mCandidateConfirmations < 2) {
-            scheduleAnalysisLocked(hasNewCaptureData
-                    ? ANALYSIS_COALESCE_MS : ANALYSIS_MAX_WAIT_MS);
+        if(hasNewCaptureData) {
+            scheduleAnalysisLocked(ANALYSIS_COALESCE_MS);
             return;
         }
+        scheduleRetainedCompletionCheckLocked();
+    }
+
+    /**
+     * After a window that did not validate, wait one full stability period of quiet
+     * before exporting the retained candidate, so the rest of a frame that was still
+     * in flight gets a chance to arrive and be analyzed first.
+     */
+    private void scheduleRetainedCompletionCheckLocked() {
+        if(mCandidateResult == null)
+            return;
         long remaining = COMPLETE_STABILITY_PERIOD_MS
                 - elapsedMillis(mCandidateSinceNanos);
-        scheduleCompletionCheckLocked(Math.max(1, remaining),
+        scheduleCompletionCheckLocked(Math.max(COMPLETE_STABILITY_PERIOD_MS, remaining),
                 mCandidateFingerprint, mCandidateCaptureGeneration);
     }
 
@@ -600,10 +714,12 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private void analysisReadFailed(IOException error) {
         synchronized(mLock) {
             mAnalysisRunning = false;
-            clearCandidateLocked();
+            // A window read error says nothing about an already validated candidate.
             Log.w(TAG, "Automatic analysis window read failed: " + safeMessage(error));
             if(mSpool.hasPendingData())
                 scheduleAnalysisLocked(ANALYSIS_COALESCE_MS);
+            else if(mCandidateResult != null)
+                scheduleRetainedCompletionCheckLocked();
             else
                 finishIfLimitReachedLocked();
         }
@@ -626,6 +742,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             return;
         mCompleted = true;
         mAnalysisRunning = false;
+        mReplayLastSnapshot = false;
         clearCandidateLocked();
         if(mPendingTask != null)
             mPendingTask.cancel(false);
@@ -695,13 +812,42 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     }
 
     static boolean candidateCanCompleteFromTimer(boolean candidatePresent,
-                                                 int confirmations,
-                                                 long lastAnalyzedCaptureGeneration,
-                                                 long currentCaptureGeneration,
-                                                 boolean pendingCaptureData,
-                                                 boolean analysisRunning) {
+                                                  int confirmations,
+                                                  long lastAnalyzedCaptureGeneration,
+                                                  long currentCaptureGeneration,
+                                                  boolean pendingCaptureData,
+                                                  boolean analysisRunning) {
         return candidatePresent && confirmations >= 2 && !pendingCaptureData
                 && !analysisRunning
+                && lastAnalyzedCaptureGeneration >= currentCaptureGeneration;
+    }
+
+    static boolean candidateCanConfirmFromTimer(boolean candidateSame,
+                                                int confirmations,
+                                                long candidateCaptureGeneration,
+                                                long expectedCaptureGeneration,
+                                                long lastAnalyzedCaptureGeneration,
+                                                long currentCaptureGeneration,
+                                                boolean pendingCaptureData,
+                                                boolean analysisRunning) {
+        return candidateSame && confirmations == 1
+                && candidateCaptureGeneration == expectedCaptureGeneration
+                && currentCaptureGeneration == expectedCaptureGeneration
+                && !pendingCaptureData && !analysisRunning
+                && lastAnalyzedCaptureGeneration >= currentCaptureGeneration;
+    }
+
+    /** Only capacity/timeout recovery replays the previous window. */
+    static boolean canAnalyzeWithoutSegment(boolean replayRequested,
+                                            int lastAnalysisBytes) {
+        return lastAnalysisBytes > 0 && replayRequested;
+    }
+
+    static boolean retainedCandidateSettled(long lastAnalyzedCaptureGeneration,
+                                            long currentCaptureGeneration,
+                                            boolean pendingCaptureData,
+                                            boolean analysisRunning) {
+        return !pendingCaptureData && !analysisRunning
                 && lastAnalyzedCaptureGeneration >= currentCaptureGeneration;
     }
 
@@ -733,10 +879,21 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         return retryNumber > 0 && retryNumber <= CAPACITY_RETRY_LIMIT;
     }
 
-    static boolean analysisTimeoutRetryAllowed(boolean hasNewCaptureData,
+    static boolean analysisTimeoutRetryAllowed(boolean hasReplayableSnapshot,
                                                int retryCount) {
-        return hasNewCaptureData && retryCount >= 0
+        return hasReplayableSnapshot && retryCount >= 0
                 && retryCount < ANALYSIS_TIMEOUT_RETRY_LIMIT;
+    }
+
+    static long analysisTimeoutRetryDelayMillis(boolean hasNewCaptureData) {
+        return hasNewCaptureData ? 0L : ANALYSIS_COALESCE_MS;
+    }
+
+    static int analysisTimeoutRetryStateAfterOutcome(boolean timedOut,
+                                                     int previousRetryCount) {
+        if(previousRetryCount < 0)
+            throw new IllegalArgumentException("analysis timeout retry count is negative");
+        return timedOut ? previousRetryCount : 0;
     }
 
     static int capacityRetryStateAfterOutcome(boolean capacityExhausted,
@@ -808,20 +965,21 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
     static String candidateFingerprint(String accountBindingSha256,
                                        String canonicalSha256,
-                                       String j1Sha256) {
-        return "YKA-CAPTURE-IMPORT-IDENTITY-V1\n"
+                                       String c2Base64Sha256) {
+        return "YKA-CAPTURE-IMPORT-IDENTITY-V2\n"
                 + accountBindingSha256 + "\n"
                 + canonicalSha256 + "\n"
-                + j1Sha256;
+                + c2Base64Sha256;
     }
 
     static String candidateFingerprint(String accountBindingSha256,
                                        String canonicalSha256,
-                                       String j1Sha256,
+                                       String c2Base64Sha256,
                                        String parserMode,
                                        String analysisSource) {
-        return "YKA-CAPTURE-CANDIDATE-V4\n"
-                + candidateFingerprint(accountBindingSha256, canonicalSha256, j1Sha256)
+        return "YKA-CAPTURE-CANDIDATE-V5\n"
+                + candidateFingerprint(accountBindingSha256, canonicalSha256,
+                c2Base64Sha256)
                 + "\n" + parserMode + "\n" + analysisSource;
     }
 
@@ -852,9 +1010,9 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                                               YkaAutoCaptureProcessor.Result second) {
         return first != null && second != null
                 && candidateFingerprint(first.accountBindingSha256,
-                        first.canonicalSha256, first.j1Sha256).equals(
+                        first.canonicalSha256, first.c2Base64Sha256).equals(
                         candidateFingerprint(second.accountBindingSha256,
-                                second.canonicalSha256, second.j1Sha256));
+                                second.canonicalSha256, second.c2Base64Sha256));
     }
 
     static long advanceSessionBytes(long currentBytes, int incomingBytes) {

@@ -31,6 +31,11 @@ public final class YkaConfigStore {
     private static final Pattern VALID_ETAG = Pattern.compile(
             "(?:W/)?\"[\\x21\\x23-\\x7e]*\"");
 
+    // APK assets never change while the process lives; open() runs for every
+    // snapshot, so read (and inflate) the 900 KB builtin document only once.
+    private static byte[] sBuiltinAsset;
+    private static byte[] sTrustAsset;
+
     private final File directory;
     private final byte[] builtinBytes;
     private final byte[] trustBytes;
@@ -52,12 +57,21 @@ public final class YkaConfigStore {
     public static YkaConfigStore open(Context context) {
         Context app = context.getApplicationContext();
         try {
+            byte[] builtin;
+            byte[] trust;
+            synchronized(YkaConfigStore.class) {
+                if(sBuiltinAsset == null)
+                    sBuiltinAsset = readBounded(app.getAssets().open(BUILTIN_ASSET),
+                            YkaConfigVerifier.MAX_BUNDLE_BYTES);
+                if(sTrustAsset == null)
+                    sTrustAsset = readBounded(app.getAssets().open(TRUST_ASSET),
+                            64 * 1024);
+                builtin = sBuiltinAsset;
+                trust = sTrustAsset;
+            }
             return new YkaConfigStore(new File(app.getFilesDir(), "yka-config"),
-                    readBounded(app.getAssets().open(BUILTIN_ASSET),
-                            YkaConfigVerifier.MAX_BUNDLE_BYTES),
-                    readBounded(app.getAssets().open(TRUST_ASSET), 64 * 1024),
-                    YkaConfigVerifier.SHELL_VERSION, installedGameVersion(app),
-                    System::currentTimeMillis);
+                    builtin, trust, YkaConfigVerifier.SHELL_VERSION,
+                    installedGameVersion(app), System::currentTimeMillis);
         } catch(IOException error) {
             throw new IllegalStateException("bundled YKA configuration is unavailable",
                     error);
@@ -207,9 +221,8 @@ public final class YkaConfigStore {
                                 YkaC1Dictionary dictionary) {
         if(candidate == null || dictionary == null)
             throw new IllegalArgumentException("configuration pair is unavailable");
-        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
-                candidate.compactCatalogJson(), candidate.compactRegistryJson());
-        YkaCompactCodec.Catalog expected = dictionary.catalog(catalog.catalogId());
+        YkaCompactCodec.Catalog catalog = candidate.compactCatalog();
+        YkaCompactCodec.Catalog expected = dictionary.catalog(catalog.catalogIdValue());
         if(!catalog.catalogId().equals(expected.catalogId())
                 || !catalog.contentSha256().equals(expected.contentSha256()))
             throw new IllegalArgumentException(
@@ -224,6 +237,40 @@ public final class YkaConfigStore {
             byte[] value = readFileBounded(file("etag.txt"), 512);
             return value == null ? null : normalizeEtag(
                     new String(value, StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * The stored ETag without requiring {@code current.json}. The updater sends it only
+     * while a pair manifest is committed; that manifest may name the built-in config,
+     * in which case there is no current.json and {@link #etag()} is always null, so
+     * every check used to download the full document again.
+     */
+    String storedEtag() {
+        synchronized(FILE_LOCK) {
+            byte[] value = readFileBounded(file("etag.txt"), 512);
+            return value == null ? null : normalizeEtag(
+                    new String(value, StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * Verify without FILE_LOCK so that a later check of the same bytes under the lock is
+     * a cache hit. The result is discarded; failures surface in the locked check.
+     */
+    void prewarm(byte[] candidateBytes) {
+        if(candidateBytes == null) return;
+        try {
+            verifyOrThrow(candidateBytes, clock.getAsLong(), true);
+        } catch(RuntimeException ignored) {
+            // Reported by the authoritative check under the lock.
+        }
+    }
+
+    /** Forget the ETag so the next check downloads and re-verifies the full document. */
+    void clearEtag() {
+        synchronized(FILE_LOCK) {
+            new AtomicFile(file("etag.txt")).delete();
         }
     }
 
@@ -326,9 +373,10 @@ public final class YkaConfigStore {
     }
 
     private static byte[] readFileBounded(File source, int maximum) {
-        if(!source.isFile() || source.length() <= 0 || source.length() > maximum)
-            return null;
-        try(FileInputStream input = new FileInputStream(source)) {
+        // Files here are written through AtomicFile. On Android 5-10 an interrupted
+        // write leaves a truncated base file plus a backup that only openRead()
+        // restores; a plain FileInputStream silently read the truncated bytes.
+        try(FileInputStream input = new AtomicFile(source).openRead()) {
             return readBounded(input, maximum);
         } catch(IOException error) {
             return null;

@@ -31,10 +31,8 @@ import com.google.gson.Strictness;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.StringReader;
-import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -42,49 +40,27 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
-import java.util.zip.CRC32;
-import java.util.zip.DataFormatException;
-import java.util.zip.Deflater;
-import java.util.zip.Inflater;
 
 /**
- * JVM implementation of the YKA J1/T1/T2 textual transports.
+ * JVM implementation of the YKA raw JSON and C2 Base64 transports.
  *
- * <p>The wire payload itself is opaque here. Compact C1 encoding belongs to the protocol layer;
- * this class only transports already-produced C1 bytes without changing them.</p>
+ * <p>The wire payload itself is opaque here. Compact C2 encoding belongs to the protocol layer;
+ * this class only transports already-produced C2 bytes without changing them.</p>
  */
 public final class YkaExportCodec {
     public static final int MAX_WIRE_BYTES = 16 * 1024 * 1024;
     public static final int MAX_JSON_BYTES = 16 * 1024 * 1024;
     public static final int MAX_BASE64_CHARACTERS = 4 * ((MAX_WIRE_BYTES + 2) / 3);
-    public static final int MAX_BASE4096_CHARACTERS =
-            (int) ((((long) MAX_WIRE_BYTES + 1) * 8 + 11) / 12);
-    public static final int MAX_J1_CHARACTERS = 2 * MAX_JSON_BYTES + 64;
-
-    public static final int BASE4096_START = 0x4E00;
-    public static final int BASE4096_END = 0x5DFF;
-    public static final String BASE45_ALPHABET =
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
     private static final String BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    private static final int MAX_DEFLATE_BYTES = MAX_JSON_BYTES + 64 * 1024;
-    private static final int[] BASE45_INDEX = new int[128];
-
-    static {
-        Arrays.fill(BASE45_INDEX, -1);
-        for (int index = 0; index < BASE45_ALPHABET.length(); index++) {
-            BASE45_INDEX[BASE45_ALPHABET.charAt(index)] = index;
-        }
-    }
 
     private YkaExportCodec() {
     }
 
-    /** Encode bytes as canonical padded RFC 4648 Base64 (T1). */
+    /** Encode bytes as canonical padded RFC 4648 Base64. */
     public static String encodeBase64(byte[] data) {
         byte[] raw = requireBytes(data);
         requireWireLength(raw.length);
@@ -108,10 +84,10 @@ public final class YkaExportCodec {
         return output.toString();
     }
 
-    /** Decode strict, padded, canonical RFC 4648 Base64 (T1). */
+    /** Decode strict, padded, canonical RFC 4648 Base64. */
     public static byte[] decodeBase64(String text) {
         if (text == null || text.length() > MAX_BASE64_CHARACTERS || (text.length() & 3) != 0) {
-            throw error("C1 Base64 format is invalid");
+            throw error("C2 Base64 format is invalid");
         }
 
         int padding = 0;
@@ -122,7 +98,7 @@ public final class YkaExportCodec {
             }
         }
         if (padding > 2 || (padding != 0 && text.length() < 4)) {
-            throw error("C1 Base64 format is invalid");
+            throw error("C2 Base64 format is invalid");
         }
 
         int bodyLength = text.length() - padding;
@@ -130,16 +106,16 @@ public final class YkaExportCodec {
             char character = text.charAt(index);
             if (index >= bodyLength) {
                 if (character != '=') {
-                    throw error("C1 Base64 format is invalid");
+                    throw error("C2 Base64 format is invalid");
                 }
             } else if (!isBase64Character(character)) {
-                throw error("C1 Base64 format is invalid");
+                throw error("C2 Base64 format is invalid");
             }
         }
 
         long decodedLength = ((long) text.length() / 4) * 3 - padding;
         if (decodedLength > MAX_WIRE_BYTES) {
-            throw error("C1 wire exceeds the safety limit");
+            throw error("C2 wire exceeds the safety limit");
         }
 
         byte[] decoded = new byte[(int) decodedLength];
@@ -162,159 +138,9 @@ public final class YkaExportCodec {
         }
         requireWireLength(decoded.length);
         if (!encodeBase64(decoded).equals(text)) {
-            throw error("C1 Base64 is not canonical");
+            throw error("C2 Base64 is not canonical");
         }
         return decoded;
-    }
-
-    /** Encode wire bytes with Base4096-Han-v1 and its 0x80 sentinel (T2). */
-    public static String encodeBase4096(byte[] data) {
-        byte[] source = requireBytes(data);
-        requireWireLength(source.length);
-
-        long characterCount = (((long) source.length + 1) * 8 + 11) / 12;
-        StringBuilder output = new StringBuilder((int) characterCount);
-        long bitBuffer = 0;
-        int bitCount = 0;
-
-        for (int index = 0; index <= source.length; index++) {
-            int value = index == source.length ? 0x80 : source[index] & 0xFF;
-            bitBuffer = (bitBuffer << 8) | value;
-            bitCount += 8;
-            while (bitCount >= 12) {
-                bitCount -= 12;
-                int symbol = (int) ((bitBuffer >>> bitCount) & 0xFFF);
-                output.append((char) (BASE4096_START + symbol));
-                bitBuffer = keepLowBits(bitBuffer, bitCount);
-            }
-        }
-        if (bitCount != 0) {
-            int symbol = (int) ((bitBuffer << (12 - bitCount)) & 0xFFF);
-            output.append((char) (BASE4096_START + symbol));
-        }
-        return output.toString();
-    }
-
-    /** Decode strict Base4096-Han-v1 and require unique sentinel-based length recovery. */
-    public static byte[] decodeBase4096(String text) {
-        if (text == null || text.isEmpty() || text.length() > MAX_BASE4096_CHARACTERS) {
-            throw error("C1 Base4096 format is invalid");
-        }
-
-        long totalBits = (long) text.length() * 12;
-        int fullByteCount = (int) (totalBits / 8);
-        byte[] packed = new byte[fullByteCount];
-        long bitBuffer = 0;
-        int bitCount = 0;
-        int outputOffset = 0;
-
-        for (int index = 0; index < text.length(); index++) {
-            int value = text.charAt(index) - BASE4096_START;
-            if (value < 0 || value >= 4096) {
-                throw error("C1 Base4096 contains a character outside its alphabet");
-            }
-            bitBuffer = (bitBuffer << 12) | value;
-            bitCount += 12;
-            while (bitCount >= 8 && outputOffset < packed.length) {
-                bitCount -= 8;
-                packed[outputOffset++] = (byte) ((bitBuffer >>> bitCount) & 0xFF);
-                bitBuffer = keepLowBits(bitBuffer, bitCount);
-            }
-        }
-
-        int minimumBytes = Math.max(1, (int) ((totalBits - 4) / 8));
-        int maximumBytes = fullByteCount;
-        byte[] candidate = null;
-        int candidates = 0;
-        for (int byteLength = minimumBytes; byteLength <= maximumBytes; byteLength++) {
-            int paddingBits = (int) (totalBits - (long) byteLength * 8);
-            if (paddingBits < 0 || paddingBits > 11 || byteLength > MAX_WIRE_BYTES + 1) {
-                continue;
-            }
-            if (!tailIsZero(packed, byteLength, bitBuffer, bitCount)) {
-                continue;
-            }
-            if ((packed[byteLength - 1] & 0xFF) != 0x80) {
-                continue;
-            }
-
-            byte[] wire = Arrays.copyOf(packed, byteLength - 1);
-            if (!encodeBase4096(wire).equals(text)) {
-                continue;
-            }
-            candidate = wire;
-            candidates++;
-        }
-        if (candidates != 1) {
-            throw error("C1 Base4096 sentinel or recovered length is not unique");
-        }
-        return candidate;
-    }
-
-    /** Encode bytes using the RFC 9285 Base45 alphabet used by J1. */
-    public static String base45Encode(byte[] data) {
-        byte[] raw = requireBytes(data);
-        long encodedLength = ((long) raw.length / 2) * 3 + ((raw.length & 1) == 0 ? 0 : 2);
-        if (encodedLength > MAX_J1_CHARACTERS) {
-            throw error("Base45 input exceeds the safety limit");
-        }
-
-        StringBuilder output = new StringBuilder((int) encodedLength);
-        for (int offset = 0; offset < raw.length; offset += 2) {
-            if (offset + 1 == raw.length) {
-                int value = raw[offset] & 0xFF;
-                output.append(BASE45_ALPHABET.charAt(value % 45));
-                output.append(BASE45_ALPHABET.charAt(value / 45));
-            } else {
-                int value = (raw[offset] & 0xFF) * 256 + (raw[offset + 1] & 0xFF);
-                output.append(BASE45_ALPHABET.charAt(value % 45));
-                output.append(BASE45_ALPHABET.charAt((value / 45) % 45));
-                output.append(BASE45_ALPHABET.charAt(value / (45 * 45)));
-            }
-        }
-        return output.toString();
-    }
-
-    /** Decode canonical RFC 9285 Base45 text. */
-    public static byte[] base45Decode(String text) {
-        if (text == null || text.isEmpty() || text.length() > MAX_J1_CHARACTERS
-                || text.length() % 3 == 1) {
-            throw error("Base45 format is invalid");
-        }
-
-        long decodedLength = ((long) text.length() / 3) * 2
-                + (text.length() % 3 == 2 ? 1 : 0);
-        if (decodedLength > MAX_DEFLATE_BYTES) {
-            throw error("Base45 body exceeds the safety limit");
-        }
-        byte[] output = new byte[(int) decodedLength];
-        int inputOffset = 0;
-        int outputOffset = 0;
-        while (inputOffset < text.length()) {
-            int remaining = text.length() - inputOffset;
-            int groupLength = remaining == 2 ? 2 : 3;
-            int first = base45Value(text.charAt(inputOffset));
-            int second = base45Value(text.charAt(inputOffset + 1));
-            int value = first + second * 45;
-            if (groupLength == 3) {
-                value += base45Value(text.charAt(inputOffset + 2)) * 45 * 45;
-                if (value > 0xFFFF) {
-                    throw error("Base45 three-character group is out of range");
-                }
-                output[outputOffset++] = (byte) (value >>> 8);
-                output[outputOffset++] = (byte) value;
-            } else {
-                if (value > 0xFF) {
-                    throw error("Base45 two-character group is out of range");
-                }
-                output[outputOffset++] = (byte) value;
-            }
-            inputOffset += groupLength;
-        }
-        if (!base45Encode(output).equals(text)) {
-            throw error("Base45 is not canonical");
-        }
-        return output;
     }
 
     /** Parse and serialize an import array with Python-compatible compact JSON formatting. */
@@ -338,27 +164,24 @@ public final class YkaExportCodec {
         }
     }
 
-    /** Auto-detect a raw JSON, J1, T1 Base64, or T2 Base4096 transport. */
+    /** Decode canonical raw JSON or strict Base64 carrying a C2 wire. */
     public static String decodeTransport(String input, YkaCompactCodec.Catalog catalog) {
         if(input == null)
             throw error("import input is empty");
         String text = input.trim();
         if(text.isEmpty())
             throw error("import input is empty");
-        if(text.startsWith("J1:"))
-            return decodeJ1(text);
         if(text.startsWith("["))
             return canonicalizeJsonText(text, false);
         if(catalog == null)
-            throw error("T1/T2 import requires the compact catalog");
-        byte[] wire = text.charAt(0) >= BASE4096_START
-                ? decodeBase4096(text) : decodeBase64(text);
+            throw error("C2 Base64 import requires the compact catalog");
+        byte[] wire = decodeBase64(text);
         return YkaCompactCodec.decode(wire, catalog);
     }
 
     /**
-     * Auto-detect a transport and resolve C1 with its standalone dictionary.
-     * Raw JSON and J1 remain available even when no dictionary is supplied.
+     * Decode a transport and resolve C2 with its standalone dictionary.
+     * Raw JSON remains available even when no dictionary is supplied.
      */
     public static String decodeTransportWithDictionary(
             String input, YkaC1Dictionary dictionary) {
@@ -367,14 +190,11 @@ public final class YkaExportCodec {
         String text = input.trim();
         if(text.isEmpty())
             throw error("import input is empty");
-        if(text.startsWith("J1:"))
-            return decodeJ1(text);
         if(text.charAt(0) == '[')
             return canonicalizeJsonText(text, false);
         if(dictionary == null)
-            throw error("T1/T2 import requires the standalone C1 dictionary");
-        byte[] wire = text.charAt(0) >= BASE4096_START
-                ? decodeBase4096(text) : decodeBase64(text);
+            throw error("C2 Base64 import requires the standalone dictionary");
+        byte[] wire = decodeBase64(text);
         return YkaCompactCodec.decode(wire, dictionary);
     }
 
@@ -384,7 +204,7 @@ public final class YkaExportCodec {
             throw error("Raw JSON must be text");
         }
         if (text.codePointCount(0, text.length()) > MAX_JSON_BYTES) {
-            throw error("Raw JSON exceeds the J1 safety limit");
+            throw error("Raw JSON exceeds the safety limit");
         }
         JsonElement value = parseStrictJson(text);
         String canonical = canonicalJson(value);
@@ -402,87 +222,6 @@ public final class YkaExportCodec {
         StringBuilder output = new StringBuilder();
         appendCanonicalJson(output, value);
         return output.toString();
-    }
-
-    /** Compress canonical import JSON into the textual J1 envelope. */
-    public static String encodeJ1(String text) {
-        String canonical = canonicalizeJsonText(text);
-        byte[] raw = canonical.getBytes(StandardCharsets.UTF_8);
-        if (raw.length > MAX_JSON_BYTES) {
-            throw error("Raw JSON exceeds the J1 safety limit");
-        }
-        byte[] compressed = deflateRaw(raw);
-        CRC32 checksum = new CRC32();
-        checksum.update(raw);
-        return "J1:" + raw.length + ":"
-                + String.format(Locale.ROOT, "%08X", checksum.getValue()) + ":"
-                + base45Encode(compressed);
-    }
-
-    /** Serialize a JSON import array and compress it into the textual J1 envelope. */
-    public static String encodeJ1(JsonElement value) {
-        return encodeJ1(canonicalJson(value));
-    }
-
-    /** Decode J1 and return the exact canonical UTF-8 JSON text. */
-    public static String decodeJ1(String code) {
-        if (code == null) {
-            throw error("J1 must be text");
-        }
-        if (code.length() > MAX_J1_CHARACTERS) {
-            throw error("J1 text exceeds the safety limit");
-        }
-
-        int firstColon = code.indexOf(':');
-        int secondColon = firstColon < 0 ? -1 : code.indexOf(':', firstColon + 1);
-        int thirdColon = secondColon < 0 ? -1 : code.indexOf(':', secondColon + 1);
-        if (firstColon != 2 || secondColon < 0 || thirdColon < 0
-                || !code.startsWith("J1:") || thirdColon + 1 >= code.length()) {
-            throw error("J1 format is invalid");
-        }
-
-        String lengthText = code.substring(firstColon + 1, secondColon);
-        String crcText = code.substring(secondColon + 1, thirdColon);
-        if (!isCanonicalDecimal(lengthText) || !isUpperHexCrc(crcText)) {
-            throw error("J1 format is invalid");
-        }
-
-        final int expectedLength;
-        try {
-            long parsed = Long.parseLong(lengthText);
-            if (parsed > MAX_JSON_BYTES) {
-                throw error("J1 declared length exceeds the safety limit");
-            }
-            expectedLength = (int) parsed;
-        } catch (NumberFormatException exception) {
-            throw error("J1 format is invalid", exception);
-        }
-
-        byte[] compressed = base45Decode(code.substring(thirdColon + 1));
-        byte[] raw = inflateRaw(compressed, expectedLength);
-
-        CRC32 checksum = new CRC32();
-        checksum.update(raw);
-        String actualCrc = String.format(Locale.ROOT, "%08X", checksum.getValue());
-        if (!actualCrc.equals(crcText)) {
-            throw error("J1 CRC32 validation failed");
-        }
-
-        final String text;
-        try {
-            text = StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(raw))
-                    .toString();
-        } catch (CharacterCodingException exception) {
-            throw error("J1 body is not UTF-8", exception);
-        }
-        canonicalizeJsonText(text);
-        if (!encodeJ1(text).equals(code)) {
-            throw error("J1 is not canonical");
-        }
-        return text;
     }
 
     private static JsonElement parseStrictJson(String text) {
@@ -574,7 +313,7 @@ public final class YkaExportCodec {
     private static String canonicalNumber(String lexical) {
         if (lexical.indexOf('.') < 0 && lexical.indexOf('e') < 0 && lexical.indexOf('E') < 0) {
             try {
-                return new BigInteger(lexical).toString();
+                return Long.toString(Long.parseLong(lexical));
             } catch (NumberFormatException exception) {
                 throw error("Raw JSON contains an invalid number", exception);
             }
@@ -671,120 +410,6 @@ public final class YkaExportCodec {
         }
     }
 
-    private static byte[] deflateRaw(byte[] raw) {
-        Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
-        try {
-            deflater.setInput(raw);
-            deflater.finish();
-            ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(raw.length, 8192));
-            byte[] buffer = new byte[8192];
-            while (!deflater.finished()) {
-                int count = deflater.deflate(buffer);
-                if (count == 0) {
-                    throw error("J1 DEFLATE encoder did not finish");
-                }
-                if ((long) output.size() + count > MAX_DEFLATE_BYTES) {
-                    throw error("J1 DEFLATE body exceeds the safety limit");
-                }
-                output.write(buffer, 0, count);
-            }
-            return output.toByteArray();
-        } finally {
-            deflater.end();
-        }
-    }
-
-    private static byte[] inflateRaw(byte[] compressed, int expectedLength) {
-        Inflater inflater = new Inflater(true);
-        try {
-            inflater.setInput(compressed);
-            ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(expectedLength, 8192));
-            byte[] buffer = new byte[8192];
-            while (!inflater.finished()) {
-                final int count;
-                try {
-                    count = inflater.inflate(buffer);
-                } catch (DataFormatException exception) {
-                    throw error("J1 DEFLATE body is invalid", exception);
-                }
-                if ((long) output.size() + count > expectedLength) {
-                    throw error("J1 inflated body exceeds its declared length");
-                }
-                if (count != 0) {
-                    output.write(buffer, 0, count);
-                    continue;
-                }
-                if (inflater.finished()) {
-                    break;
-                }
-                if (inflater.needsDictionary()) {
-                    throw error("J1 DEFLATE body requires an unsupported dictionary");
-                }
-                if (inflater.needsInput()) {
-                    throw error("J1 DEFLATE body is truncated");
-                }
-                throw error("J1 DEFLATE decoder made no progress");
-            }
-            if (inflater.getRemaining() != 0) {
-                throw error("J1 DEFLATE body contains trailing data");
-            }
-            byte[] raw = output.toByteArray();
-            if (raw.length != expectedLength) {
-                throw error("J1 raw length validation failed");
-            }
-            return raw;
-        } finally {
-            inflater.end();
-        }
-    }
-
-    private static boolean tailIsZero(
-            byte[] packed, int byteLength, long residualBits, int residualBitCount) {
-        for (int index = byteLength; index < packed.length; index++) {
-            if (packed[index] != 0) {
-                return false;
-            }
-        }
-        return residualBitCount == 0 || residualBits == 0;
-    }
-
-    private static long keepLowBits(long value, int bitCount) {
-        return bitCount == 0 ? 0 : value & ((1L << bitCount) - 1);
-    }
-
-    private static int base45Value(char character) {
-        if (character >= BASE45_INDEX.length || BASE45_INDEX[character] < 0) {
-            throw error("Base45 contains a character outside its alphabet");
-        }
-        return BASE45_INDEX[character];
-    }
-
-    private static boolean isCanonicalDecimal(String text) {
-        if (text.isEmpty() || (text.length() > 1 && text.charAt(0) == '0')) {
-            return false;
-        }
-        for (int index = 0; index < text.length(); index++) {
-            if (text.charAt(index) < '0' || text.charAt(index) > '9') {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean isUpperHexCrc(String text) {
-        if (text.length() != 8) {
-            return false;
-        }
-        for (int index = 0; index < text.length(); index++) {
-            char character = text.charAt(index);
-            if (!((character >= '0' && character <= '9')
-                    || (character >= 'A' && character <= 'F'))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static boolean isBase64Character(char character) {
         return (character >= 'A' && character <= 'Z')
                 || (character >= 'a' && character <= 'z')
@@ -809,7 +434,7 @@ public final class YkaExportCodec {
         if (character == '/') {
             return 63;
         }
-        throw error("C1 Base64 format is invalid");
+            throw error("C2 Base64 format is invalid");
     }
 
     private static byte[] requireBytes(byte[] data) {
@@ -821,7 +446,7 @@ public final class YkaExportCodec {
 
     private static void requireWireLength(int length) {
         if (length > MAX_WIRE_BYTES) {
-            throw error("C1 wire exceeds the safety limit");
+            throw error("C2 wire exceeds the safety limit");
         }
     }
 

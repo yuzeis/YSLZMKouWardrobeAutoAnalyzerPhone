@@ -40,7 +40,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -71,6 +73,17 @@ public final class YkaConfigVerifier {
     private static final Comparator<String> UNICODE_CODE_POINT_ORDER =
             YkaConfigVerifier::compareByCodePoint;
 
+    /**
+     * Verified bundles keyed by the SHA-256 of the exact document and trust bytes plus
+     * the inputs of the shell/game checks. One snapshot used to re-verify the same
+     * 900 KB document about ten times (75-350 ms and ~130 MB of garbage each on a
+     * desktop JVM). Only the clock-dependent validity window is re-checked on a hit, so
+     * a hit accepts exactly what a full verification would accept.
+     */
+    private static final int VERIFIED_CACHE_ENTRIES = 4;
+    private static final Map<String, YkaConfigBundle> VERIFIED =
+            new LinkedHashMap<>(8, 0.75f, true);
+
     private YkaConfigVerifier() {}
 
     public static YkaConfigBundle verify(byte[] documentBytes, byte[] trustBytes,
@@ -79,6 +92,41 @@ public final class YkaConfigVerifier {
                                          boolean allowExpired) {
         requireBounded(documentBytes, MAX_BUNDLE_BYTES, "configuration");
         requireBounded(trustBytes, 64 * 1024, "trust store");
+        String key = sha256(documentBytes) + ":" + sha256(trustBytes) + ":"
+                + shellVersion + ":" + installedGameVersion;
+        YkaConfigBundle verified;
+        synchronized(VERIFIED) {
+            verified = VERIFIED.get(key);
+        }
+        if(verified == null) {
+            verified = verifyIgnoringClock(documentBytes, trustBytes, shellVersion,
+                    installedGameVersion);
+            synchronized(VERIFIED) {
+                VERIFIED.put(key, verified);
+                while(VERIFIED.size() > VERIFIED_CACHE_ENTRIES)
+                    VERIFIED.remove(VERIFIED.keySet().iterator().next());
+            }
+        }
+        if(!allowExpired)
+            requireValidAt(verified.issuedAtMillis(), verified.expiresAtMillis(),
+                    nowMillis);
+        return verified.shallowCopy();
+    }
+
+    private static void requireValidAt(long issuedAt, long expiresAt, long nowMillis) {
+        long latestIssueTime = nowMillis > Long.MAX_VALUE
+                - FUTURE_CLOCK_TOLERANCE_MILLIS ? Long.MAX_VALUE
+                : nowMillis + FUTURE_CLOCK_TOLERANCE_MILLIS;
+        if(issuedAt > latestIssueTime)
+            throw failure("configuration is not valid yet");
+        if(nowMillis >= expiresAt)
+            throw failure("configuration has expired");
+    }
+
+    private static YkaConfigBundle verifyIgnoringClock(byte[] documentBytes,
+                                                       byte[] trustBytes,
+                                                       int shellVersion,
+                                                       long installedGameVersion) {
         JsonObject root = parseObject(strictUtf8(documentBytes), "configuration");
         JsonObject trust = parseObject(strictUtf8(trustBytes), "trust store");
         requireExactKeys(root, ROOT_KEYS, "configuration root");
@@ -95,15 +143,6 @@ public final class YkaConfigVerifier {
                 "expires_at");
         if(expiresAt <= issuedAt)
             throw failure("configuration validity interval is invalid");
-        if(!allowExpired) {
-            long latestIssueTime = nowMillis > Long.MAX_VALUE
-                    - FUTURE_CLOCK_TOLERANCE_MILLIS ? Long.MAX_VALUE
-                    : nowMillis + FUTURE_CLOCK_TOLERANCE_MILLIS;
-            if(issuedAt > latestIssueTime)
-                throw failure("configuration is not valid yet");
-            if(nowMillis >= expiresAt)
-                throw failure("configuration has expired");
-        }
 
         int minimumShell = requiredInt(root, "min_shell_version", 1,
                 Integer.MAX_VALUE);
@@ -161,14 +200,14 @@ public final class YkaConfigVerifier {
         validateActivePackage(profiles, profile.profileId, targetPackage);
         YkaCompactCodec.Catalog compactCatalog = YkaCompactCodec.loadCatalog(
                 compactJson, registryJson);
-        if(!profile.catalogBundleId.equals(compactCatalog.catalogId()))
+        if(profile.catalogBundleIdValue != compactCatalog.catalogIdValue())
             throw failure("profile and compact catalog bindings differ");
 
         YkaConfigBundle verified = new YkaConfigBundle(schemaVersion, configVersion,
                 configId, issuedAt, expiresAt, minimumShell, targetPackage,
                 minimumGame, maximumGame, profilesJson, compactJson, registryJson,
                 poolsJson, profilesHash, compactHash, registryHash, poolsHash,
-                sha256(canonicalPayload), profile);
+                sha256(canonicalPayload), profile, compactCatalog);
         YkaCatalogBundle.validateSignedConfig(verified);
         return verified;
     }

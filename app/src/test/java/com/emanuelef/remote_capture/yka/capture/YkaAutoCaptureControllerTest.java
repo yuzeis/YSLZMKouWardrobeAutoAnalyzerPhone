@@ -17,25 +17,25 @@ public class YkaAutoCaptureControllerTest {
 
     @Test public void candidateFingerprintTracksOnlyImportIdentityAndTransportContent() {
         String baseline = YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical-a", "j1-a");
+                "binding", "canonical-a", "c2-a");
 
         Assert.assertEquals(baseline, YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical-a", "j1-a"));
+                "binding", "canonical-a", "c2-a"));
         Assert.assertNotEquals(baseline, YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical-b", "j1-a"));
+                "binding", "canonical-b", "c2-a"));
         Assert.assertNotEquals(baseline, YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical-a", "j1-b"));
+                "binding", "canonical-a", "c2-b"));
     }
 
     @Test public void candidateStateFingerprintResetsWhenParserProvenanceChanges() {
         String fallback = YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical", "j1", "content_fallback", "built_in");
+                "binding", "canonical", "c2", "content_fallback", "built_in");
         String profile = YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical", "j1", "profile", "configuration");
+                "binding", "canonical", "c2", "profile", "configuration");
 
         Assert.assertNotEquals(fallback, profile);
         Assert.assertEquals(profile, YkaAutoCaptureController.candidateFingerprint(
-                "binding", "canonical", "j1", "profile", "configuration"));
+                "binding", "canonical", "c2", "profile", "configuration"));
     }
 
     @Test public void protocolCandidateHasPriorityBeforeAssetSource() {
@@ -154,11 +154,16 @@ public class YkaAutoCaptureControllerTest {
                 YkaAutoCaptureController.capacityRetryStateAfterOutcome(true, 8));
     }
 
-    @Test public void analysisTimeoutRetryNeedsNewDataAndUnusedSessionBudget() {
+    @Test public void analysisTimeoutRetryAllowsOneReplayOfExistingSnapshot() {
         Assert.assertEquals(1, YkaAutoCaptureController.ANALYSIS_TIMEOUT_RETRY_LIMIT);
         Assert.assertTrue(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 0));
         Assert.assertFalse(YkaAutoCaptureController.analysisTimeoutRetryAllowed(false, 0));
         Assert.assertFalse(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 1));
+        Assert.assertEquals(0L,
+                YkaAutoCaptureController.analysisTimeoutRetryDelayMillis(true));
+        Assert.assertTrue(YkaAutoCaptureController.analysisTimeoutRetryDelayMillis(false) > 0L);
+        Assert.assertEquals(75L,
+                YkaAutoCaptureController.analysisTimeoutRetryDelayMillis(false));
     }
 
     @Test public void capacityRetryDoesNotConsumeAnalysisTimeoutBudget() {
@@ -166,6 +171,68 @@ public class YkaAutoCaptureControllerTest {
         Assert.assertEquals(8,
                 YkaAutoCaptureController.capacityRetryStateAfterOutcome(true, 8));
         Assert.assertTrue(YkaAutoCaptureController.analysisTimeoutRetryAllowed(true, 0));
+    }
+
+    @Test public void nonTimeoutOutcomeResetsConsecutiveTimeoutBudget() {
+        Assert.assertEquals(3,
+                YkaAutoCaptureController.analysisTimeoutRetryStateAfterOutcome(true, 3));
+        Assert.assertEquals(0,
+                YkaAutoCaptureController.analysisTimeoutRetryStateAfterOutcome(false, 3));
+        // The controller passes "timed out OR capacity" so a capacity result caused by a
+        // still-unwinding timed-out worker keeps the budget (Erlosung B1-3).
+    }
+
+    @Test public void onlyRecoveryReplaysAnUnchangedWindow() {
+        Assert.assertTrue(YkaAutoCaptureController.canAnalyzeWithoutSegment(
+                true, 1024));
+        // A retained candidate alone must not replay the same window: the result
+        // cannot change, and replaying it forever was the Erlosung B1-1 hang.
+        Assert.assertFalse(YkaAutoCaptureController.canAnalyzeWithoutSegment(
+                false, 1024));
+        Assert.assertFalse(YkaAutoCaptureController.canAnalyzeWithoutSegment(
+                true, 0));
+    }
+
+    @Test public void retainedCandidateSettlesOnceNewerDataWasAnalyzed() {
+        Assert.assertTrue(YkaAutoCaptureController.retainedCandidateSettled(
+                13, 13, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.retainedCandidateSettled(
+                12, 13, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.retainedCandidateSettled(
+                13, 13, true, false));
+        Assert.assertFalse(YkaAutoCaptureController.retainedCandidateSettled(
+                13, 13, false, true));
+    }
+
+    @Test public void staleSpoolFilesFromAKilledSessionAreDeleted() throws Exception {
+        Path directory = Files.createTempDirectory("yka-spool-test");
+        Files.write(directory.resolve("yka-auto-123.pcapng"), new byte[]{1});
+        Files.write(directory.resolve("yka-auto-context-9.pcapng"), new byte[]{1});
+        Files.write(directory.resolve("keep.txt"), new byte[]{1});
+
+        Assert.assertEquals(2,
+                YkaAutoCaptureController.deleteStaleSpoolFiles(directory.toFile()));
+        Assert.assertTrue(Files.exists(directory.resolve("keep.txt")));
+        Assert.assertFalse(Files.exists(directory.resolve("yka-auto-123.pcapng")));
+    }
+
+    @Test public void completionTimerConfirmsOnlyAnUnchangedIdleCandidate() {
+        Assert.assertTrue(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 1, 7, 7, 7, 7, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                false, 1, 7, 7, 7, 7, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 2, 7, 7, 7, 7, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 1, 7, 7, 7, 8, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 1, 6, 7, 7, 7, false, false));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 1, 7, 7, 7, 7, true, false));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 1, 7, 7, 7, 7, false, true));
+        Assert.assertFalse(YkaAutoCaptureController.candidateCanConfirmFromTimer(
+                true, 1, 7, 7, 6, 7, false, false));
     }
 
     @Test(expected = IllegalArgumentException.class)

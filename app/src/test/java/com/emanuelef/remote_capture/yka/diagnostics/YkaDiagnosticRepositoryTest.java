@@ -3,7 +3,31 @@ package com.emanuelef.remote_capture.yka.diagnostics;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.File;
+import java.nio.file.Files;
+
 public class YkaDiagnosticRepositoryTest {
+    @Test public void persistenceNeverRunsOnTheCallingThread() throws Exception {
+        File file = new File(Files.createTempDirectory("yka-diag").toFile(),
+                "yka-diagnostics.json");
+        YkaDiagnosticRepository repository = new YkaDiagnosticRepository(5, file, 500L);
+        YkaDiagnosticSession session = new YkaDiagnosticSession("s-1", null);
+        session.put("traffic", "bytes_sent", 10);
+
+        long started = System.nanoTime();
+        repository.add(session);
+        repository.update(session);
+        long elapsedMillis = (System.nanoTime() - started) / 1_000_000L;
+        // The VPN packet thread calls this every 2 s; it must not wait for the write.
+        Assert.assertTrue("add/update blocked for " + elapsedMillis + " ms",
+                elapsedMillis < 250L);
+        Assert.assertFalse(file.exists());
+
+        repository.flush();
+        YkaDiagnosticRepository reloaded = new YkaDiagnosticRepository(5, file, 0L);
+        Assert.assertEquals("s-1", reloaded.latest().getSessionId());
+    }
+
     @Test public void retainsOnlyMostRecentFiveSessions() {
         YkaDiagnosticRepository repository = new YkaDiagnosticRepository();
         for (int i = 0; i < 7; i++) {

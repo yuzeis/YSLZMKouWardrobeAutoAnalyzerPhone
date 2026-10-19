@@ -6,6 +6,9 @@
 package com.emanuelef.remote_capture.yka.config;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.google.gson.JsonElement;
@@ -20,6 +23,7 @@ import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Best-effort Gitee updater. It never blocks app startup or capture start. */
 public final class YkaConfigUpdater {
@@ -31,11 +35,65 @@ public final class YkaConfigUpdater {
         return thread;
     });
 
+    /** Minimum spacing between foreground-triggered update checks. */
+    static final long MIN_CHECK_INTERVAL_MS = 10L * 60L * 1000L;
+    private static final AtomicLong LAST_CHECK = new AtomicLong(0L);
+    private static final AtomicLong FINISHED_CHECKS = new AtomicLong(0L);
+    private static volatile Listener sListener;
+
+    /** Notified on the main thread after every finished check, successful or not. */
+    public interface Listener {
+        void onConfigUpdateFinished();
+    }
+
     private YkaConfigUpdater() {}
 
+    public static void setListener(Listener listener) {
+        sListener = listener;
+    }
+
+    public static void clearListener(Listener listener) {
+        if(sListener == listener)
+            sListener = null;
+    }
+
+    /** Count of finished checks, so a resumed screen can tell whether it missed one. */
+    public static long finishedChecks() {
+        return FINISHED_CHECKS.get();
+    }
+
+    /** Unconditional check; used at process start. */
     public static void schedule(Context context) {
         Context app = context.getApplicationContext();
-        schedule(app, EXECUTOR, YkaConfigUpdater::updateOnce);
+        LAST_CHECK.set(SystemClock.elapsedRealtime());
+        schedule(app, EXECUTOR, target -> {
+            try {
+                updateOnce(target);
+            } finally {
+                FINISHED_CHECKS.incrementAndGet();
+                notifyListener();
+            }
+        });
+    }
+
+    /** Throttled check for foreground entry and capture start. */
+    public static void scheduleIfDue(Context context) {
+        long now = SystemClock.elapsedRealtime();
+        long last = LAST_CHECK.get();
+        if(last != 0L && now - last < MIN_CHECK_INTERVAL_MS)
+            return;
+        if(LAST_CHECK.compareAndSet(last, now))
+            schedule(context);
+    }
+
+    private static void notifyListener() {
+        Listener listener = sListener;
+        if(listener != null)
+            new Handler(Looper.getMainLooper()).post(() -> {
+                Listener current = sListener;
+                if(current != null)
+                    current.onConfigUpdateFinished();
+            });
     }
 
     static void schedule(Context context, Executor executor, UpdateAction action) {
@@ -59,7 +117,9 @@ public final class YkaConfigUpdater {
         YkaConfigStore store = YkaConfigStore.open(context);
         YkaConfigDictionaryPairStore pairStore =
                 YkaConfigDictionaryPairStore.open(context);
-        String etag = store.etag();
+        // Conditional requests are only safe when a committed pair manifest can answer
+        // a 304. That manifest may name the built-in config (no current.json).
+        String etag = pairStore.hasCommittedManifest() ? store.storedEtag() : null;
         for(int redirects = 0; redirects <= 5; redirects++) {
             HttpURLConnection connection = (HttpURLConnection)url.openConnection();
             connection.setInstanceFollowRedirects(false);
@@ -74,21 +134,30 @@ public final class YkaConfigUpdater {
             try {
                 int status = connection.getResponseCode();
                 if(status == HttpURLConnection.HTTP_NOT_MODIFIED) {
-                    validateNotModified(etag, connection.getHeaderField("ETag"));
-                    if(source.dictionaryUrl == null || source.dictionaryUrl.isEmpty())
-                        throw new IOException("C1 dictionary URL is unavailable");
-                    byte[] dictionary = download(source.dictionaryUrl, source);
-                    byte[] currentConfig;
                     try {
-                        currentConfig =
-                                pairStore.activeManifestConfigDocumentBytes();
-                    } catch(RuntimeException error) {
-                        throw new IOException(
-                                "active configuration/dictionary manifest is unavailable",
-                                error);
+                        validateNotModified(etag, connection.getHeaderField("ETag"));
+                        if(source.dictionaryUrl == null || source.dictionaryUrl.isEmpty())
+                            throw new IOException("C1 dictionary URL is unavailable");
+                        byte[] dictionary = download(source.dictionaryUrl, source);
+                        byte[] currentConfig;
+                        try {
+                            currentConfig =
+                                    pairStore.activeManifestConfigDocumentBytes();
+                        } catch(RuntimeException error) {
+                            throw new IOException(
+                                    "active configuration/dictionary manifest is unavailable",
+                                    error);
+                        }
+                        activateDownloadedPair(pairStore,
+                                HttpURLConnection.HTTP_NOT_MODIFIED, currentConfig,
+                                dictionary);
+                    } catch(IOException error) {
+                        // Without this, a 304 that cannot be resolved locally repeats on
+                        // every check until the server-side document changes. Dropping
+                        // the ETag makes the next check a full download.
+                        store.clearEtag();
+                        throw error;
                     }
-                    activateDownloadedPair(pairStore, HttpURLConnection.HTTP_NOT_MODIFIED,
-                            currentConfig, dictionary);
                     return;
                 }
                 if(isRedirect(status)) {
@@ -136,7 +205,9 @@ public final class YkaConfigUpdater {
                     && !pairStore.hasCommittedManifest())
                 throw new IOException(
                         "304 requires a committed configuration/dictionary manifest");
-            return pairStore.activateRemotePair(configBytes, dictionaryBytes);
+            boolean accepted = pairStore.activateRemotePair(configBytes, dictionaryBytes);
+            pairStore.recordSuccessfulUpdate();
+            return accepted;
         } catch(RuntimeException error) {
             throw new IOException("configuration/dictionary pair was rejected", error);
         }

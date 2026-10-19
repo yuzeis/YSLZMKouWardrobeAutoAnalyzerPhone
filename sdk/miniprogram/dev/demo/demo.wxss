@@ -1,0 +1,33 @@
+.page {
+  min-height: 100vh;
+  padding: 24rpx;
+  background: #f6f7f8;
+  box-sizing: border-box;
+}
+
+.input,
+.output {
+  width: 100%;
+  min-height: 260rpx;
+  padding: 20rpx;
+  border: 1rpx solid #c8ced6;
+  border-radius: 6rpx;
+  background: #ffffff;
+  box-sizing: border-box;
+  font-family: monospace;
+  font-size: 24rpx;
+}
+
+.decode {
+  margin: 20rpx 0;
+  border-radius: 6rpx;
+  background: #246bce;
+  color: #ffffff;
+}
+
+.error {
+  display: block;
+  margin: 12rpx 0;
+  color: #b42318;
+  font-size: 24rpx;
+}

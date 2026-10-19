@@ -13,6 +13,7 @@ public final class PcapNgReader {
     private static final int EPB = 6;
     private static final int DLT_RAW = 101;
     private static final int MAX = 64 * 1024 * 1024;
+    private static final int MAX_PACKETS = 200_000;
 
     private PcapNgReader() {
     }
@@ -36,6 +37,7 @@ public final class PcapNgReader {
         Map<Integer, Integer> links = new HashMap<>();
         List<PcapPacket> packets = new ArrayList<>();
         List<String> packetErrors = new ArrayList<>();
+        int packetErrorTotalCount = 0;
         int enhancedPacketIndex = 0;
         while(offset < captureLength) {
             checkInterrupted();
@@ -87,11 +89,13 @@ public final class PcapNgReader {
                     throw new PcapNgException("interface id exceeds the supported range");
                 Integer link = links.get((int)interfaceValue);
                 if(link == null) {
-                    packetErrors.add("packet " + packetIndex
+                    packetErrorTotalCount++;
+                    addPacketError(packetErrors, "packet " + packetIndex
                             + ": missing interface description for interface "
                             + interfaceValue);
                 } else if(link != DLT_RAW) {
-                    packetErrors.add("packet " + packetIndex
+                    packetErrorTotalCount++;
+                    addPacketError(packetErrors, "packet " + packetIndex
                             + ": unsupported link type " + link
                             + " for interface " + interfaceValue);
                 } else {
@@ -105,11 +109,15 @@ public final class PcapNgReader {
                     if(28L + paddedLength + 4L > length)
                         throw new PcapNgException("packet caplen extends beyond its block");
                     if(capturedLength == originalLength) {
+                        if(packets.size() >= MAX_PACKETS)
+                            throw new PcapNgException("capture contains more than "
+                                    + MAX_PACKETS + " packets");
                         byte[] packet = new byte[(int)capturedLength];
                         System.arraycopy(bytes, offset + 28, packet, 0, packet.length);
                         packets.add(new PcapPacket(link, timestamp, packet));
                     } else {
-                        packetErrors.add("packet " + packetIndex
+                        packetErrorTotalCount++;
+                        addPacketError(packetErrors, "packet " + packetIndex
                                 + ": snaplen-truncated packet skipped");
                     }
                 }
@@ -118,7 +126,12 @@ public final class PcapNgReader {
         }
         if(!haveSection)
             throw new PcapNgException("capture has no section header");
-        return new PcapCapture(packets, packetErrors);
+        return new PcapCapture(packets, packetErrors, packetErrorTotalCount);
+    }
+
+    private static void addPacketError(List<String> errors, String error) {
+        if(errors.size() < PcapCapture.MAX_RETAINED_PACKET_ERRORS)
+            errors.add(error);
     }
 
     private static void checkInterrupted() {

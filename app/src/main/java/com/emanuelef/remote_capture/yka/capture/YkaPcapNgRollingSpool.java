@@ -5,10 +5,12 @@
  */
 package com.emanuelef.remote_capture.yka.capture;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,6 +27,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
     // Half-window overlap preserves multi-megabyte protocol frames without raising heap usage.
     private static final int MAX_CONTEXT_BYTES = 4 * 1024 * 1024;
     private static final int COPY_BUFFER_BYTES = 16 * 1024;
+    private static final int WRITE_BUFFER_BYTES = 64 * 1024;
 
     static final class Segment {
         final File file;
@@ -38,7 +41,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
 
     interface FileRangeCopier {
         void copy(File source, int offset, int length,
-                  FileOutputStream destination) throws IOException;
+                  OutputStream destination) throws IOException;
     }
 
     private final File mDirectory;
@@ -47,14 +50,15 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
     private final FileRangeCopier mFileRangeCopier;
     private final ArrayDeque<Segment> mReady = new ArrayDeque<>();
     private final ArrayDeque<String> mWarnings = new ArrayDeque<>();
+    private final ArrayDeque<Integer> mContextBlockLengths = new ArrayDeque<>();
     private byte[] mHeader;
     private File mCurrentFile;
-    private FileOutputStream mCurrentOutput;
+    private OutputStream mCurrentOutput;
     private int mCurrentLength;
     private int mCurrentPayloadBytes;
     private int mMaxObservedWindowBytes;
     private File mContextFile;
-    private FileOutputStream mContextOutput;
+    private OutputStream mContextOutput;
     private int mContextLength;
 
     YkaPcapNgRollingSpool(File directory, byte[] header, int windowBytes)
@@ -182,9 +186,9 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         if(mCurrentFile != null)
             throw new IOException("closed PCAPNG analysis window cannot be replaced");
         File currentFile = File.createTempFile("yka-auto-", ".pcapng", mDirectory);
-        FileOutputStream currentOutput = null;
+        OutputStream currentOutput = null;
         try {
-            currentOutput = new FileOutputStream(currentFile);
+            currentOutput = bufferedFileOutput(currentFile, false);
             mCurrentFile = currentFile;
             mCurrentOutput = currentOutput;
             mCurrentLength = 0;
@@ -204,7 +208,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         }
     }
 
-    private void resetFailedCurrent(File currentFile, FileOutputStream currentOutput) {
+    private void resetFailedCurrent(File currentFile, OutputStream currentOutput) {
         closeQuietly(currentOutput);
         deleteQuietly(currentFile);
         mCurrentFile = null;
@@ -240,7 +244,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
             throw new IOException("buffered PCAPNG window cannot accept its header");
         File replacement = File.createTempFile("yka-auto-", ".pcapng", mDirectory);
         try {
-            try(FileOutputStream output = new FileOutputStream(replacement);
+            try(OutputStream output = bufferedFileOutput(replacement, false);
                 FileInputStream input = new FileInputStream(segment.file)) {
                 output.write(mHeader);
                 byte[] copyBuffer = new byte[COPY_BUFFER_BYTES];
@@ -255,9 +259,9 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
 
         int replacementLength = segment.length + mHeader.length;
         if(current) {
-            FileOutputStream replacementOutput;
+            OutputStream replacementOutput;
             try {
-                replacementOutput = new FileOutputStream(replacement, true);
+                replacementOutput = bufferedFileOutput(replacement, true);
             } catch(IOException | RuntimeException error) {
                 deleteQuietly(replacement);
                 throw error;
@@ -313,9 +317,9 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         if(mContextOutput == null) {
             File contextFile = File.createTempFile(
                     "yka-auto-context-", ".pcapng", mDirectory);
-            FileOutputStream contextOutput;
+            OutputStream contextOutput;
             try {
-                contextOutput = new FileOutputStream(contextFile);
+                contextOutput = bufferedFileOutput(contextFile, false);
             } catch(IOException error) {
                 deleteQuietly(contextFile);
                 throw error;
@@ -331,6 +335,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
             throw error;
         }
         mContextLength += length;
+        mContextBlockLengths.addLast(length);
         if(mContextLength > mContextBytes * 2)
             trimContext();
     }
@@ -355,17 +360,17 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         if(mContextFile == null || mContextOutput == null)
             throw new IOException("PCAPNG context output is unavailable");
         File oldFile = mContextFile;
-        FileOutputStream oldOutput = mContextOutput;
+        OutputStream oldOutput = mContextOutput;
         int oldLength = mContextLength;
         oldOutput.flush();
         int start = contextStartOffset();
         File replacement = File.createTempFile("yka-auto-context-", ".pcapng", mDirectory);
-        FileOutputStream replacementOutput = null;
+        OutputStream replacementOutput = null;
         try {
-            try(FileOutputStream output = new FileOutputStream(replacement)) {
+            try(OutputStream output = bufferedFileOutput(replacement, false)) {
                 mFileRangeCopier.copy(oldFile, start, oldLength - start, output);
             }
-            replacementOutput = new FileOutputStream(replacement, true);
+            replacementOutput = bufferedFileOutput(replacement, true);
         } catch(IOException error) {
             closeQuietly(replacementOutput);
             deleteQuietly(replacement);
@@ -385,6 +390,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         mContextFile = replacement;
         mContextLength = oldLength - start;
         mContextOutput = replacementOutput;
+        discardContextPrefix(start);
         deleteQuietly(oldFile);
     }
 
@@ -393,36 +399,30 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         deleteQuietly(mContextFile);
         mContextFile = null;
         mContextLength = 0;
+        mContextBlockLengths.clear();
         if(warning != null && !warning.isEmpty())
             mWarnings.addLast(warning);
     }
 
-    private int contextStartOffset() throws IOException {
+    private int contextStartOffset() {
         int target = Math.max(0, mContextLength - mContextBytes);
         int offset = 0;
-        try(FileInputStream input = new FileInputStream(mContextFile)) {
-            while(offset < target) {
-                int length = blockLength(input, mContextLength - offset);
-                skipFully(input, length - 8);
-                offset += length;
-            }
+        for(int length : mContextBlockLengths) {
+            if(offset >= target)
+                break;
+            offset += length;
         }
         return offset;
     }
 
-    private static int blockLength(FileInputStream input, int remaining) throws IOException {
-        if(remaining < 12)
-            throw new IOException("truncated PCAPNG context block");
-        byte[] header = new byte[8];
-        readFully(input, header, 0, header.length);
-        long value = littleU32(header, 4);
-        if(value < 12 || value > Integer.MAX_VALUE || (value & 3) != 0 || value > remaining)
-            throw new IOException("invalid PCAPNG context block length");
-        return (int)value;
+    private void discardContextPrefix(int byteCount) {
+        int discarded = 0;
+        while(discarded < byteCount)
+            discarded += mContextBlockLengths.removeFirst();
     }
 
     static void copyFileRange(File source, int offset, int length,
-                              FileOutputStream destination) throws IOException {
+                              OutputStream destination) throws IOException {
         try(FileInputStream input = new FileInputStream(source)) {
             skipFully(input, offset);
             byte[] buffer = new byte[COPY_BUFFER_BYTES];
@@ -434,18 +434,6 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
                 destination.write(buffer, 0, read);
                 remaining -= read;
             }
-        }
-    }
-
-    private static void readFully(FileInputStream input, byte[] target, int offset,
-                                  int length) throws IOException {
-        int remaining = length;
-        while(remaining > 0) {
-            int read = input.read(target, offset, remaining);
-            if(read < 0)
-                throw new IOException("automatic-capture context ended early");
-            offset += read;
-            remaining -= read;
         }
     }
 
@@ -482,7 +470,13 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         mContextOutput = null;
     }
 
-    private static void closeQuietly(FileOutputStream output) {
+    private static OutputStream bufferedFileOutput(File file, boolean append)
+            throws IOException {
+        return new BufferedOutputStream(new FileOutputStream(file, append),
+                WRITE_BUFFER_BYTES);
+    }
+
+    private static void closeQuietly(OutputStream output) {
         if(output == null)
             return;
         try {

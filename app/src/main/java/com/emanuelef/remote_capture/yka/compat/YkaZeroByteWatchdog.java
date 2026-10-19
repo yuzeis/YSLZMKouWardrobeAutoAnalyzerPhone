@@ -5,9 +5,18 @@ import java.util.Map;
 
 /** Bounded watchdog that distinguishes zero traffic from traffic that has no YKA frames. */
 public final class YkaZeroByteWatchdog {
-    public enum State { IDLE, WAITING_FOR_PACKET, CAPTURING, NO_FIRST_PACKET, NO_YKA_FRAME, SUCCESS }
+    public enum State {
+        IDLE,
+        WAITING_FOR_PACKET,
+        WAITING_FOR_PACKET_EXTENDED,
+        CAPTURING,
+        NO_FIRST_PACKET,
+        NO_YKA_FRAME,
+        SUCCESS
+    }
 
-    private final long timeoutMs;
+    private final long softTimeoutMs;
+    private final long hardTimeoutMs;
     private long startedAtMs = -1L;
     private boolean packetSeen;
     private boolean ykaFrameSeen;
@@ -17,9 +26,13 @@ public final class YkaZeroByteWatchdog {
     private boolean firstTargetPortChunkSeen;
     private State state = State.IDLE;
 
-    public YkaZeroByteWatchdog(long timeoutMs) {
-        if (timeoutMs <= 0L) throw new IllegalArgumentException("timeoutMs must be positive");
-        this.timeoutMs = timeoutMs;
+    public YkaZeroByteWatchdog(long softTimeoutMs, long hardTimeoutMs) {
+        if(softTimeoutMs <= 0L)
+            throw new IllegalArgumentException("softTimeoutMs must be positive");
+        if(hardTimeoutMs < softTimeoutMs)
+            throw new IllegalArgumentException("hardTimeoutMs must not precede softTimeoutMs");
+        this.softTimeoutMs = softTimeoutMs;
+        this.hardTimeoutMs = hardTimeoutMs;
     }
 
     public synchronized void start(long nowMs) {
@@ -42,12 +55,24 @@ public final class YkaZeroByteWatchdog {
     public synchronized void onFirstTargetPortChunk() {
         firstTargetPortChunkSeen = true;
     }
-    public synchronized void onPacket() { if (startedAtMs >= 0L && !isTerminal(state)) { packetSeen = true; state = State.CAPTURING; } }
+    public synchronized boolean onPacket() {
+        boolean resumedAfterSoftTimeout = state == State.WAITING_FOR_PACKET_EXTENDED;
+        if(startedAtMs >= 0L && !isTerminal(state)) {
+            packetSeen = true;
+            state = State.CAPTURING;
+        }
+        return resumedAfterSoftTimeout;
+    }
     public synchronized void onYkaFrame() { if (startedAtMs >= 0L && !isTerminal(state)) { packetSeen = true; ykaFrameSeen = true; state = State.SUCCESS; } }
 
     public synchronized State poll(long nowMs) {
         if (state == State.IDLE || state == State.SUCCESS) return state;
-        if (nowMs - startedAtMs < timeoutMs) return state;
+        long elapsedMs = nowMs - startedAtMs;
+        if(elapsedMs < softTimeoutMs) return state;
+        if(!packetSeen && elapsedMs < hardTimeoutMs) {
+            state = State.WAITING_FOR_PACKET_EXTENDED;
+            return state;
+        }
         state = packetSeen ? (ykaFrameSeen ? State.SUCCESS : State.NO_YKA_FRAME) : State.NO_FIRST_PACKET;
         return state;
     }

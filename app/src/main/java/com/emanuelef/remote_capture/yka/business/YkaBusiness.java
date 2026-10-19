@@ -139,7 +139,7 @@ public final class YkaBusiness {
         if(selected!=null) for(int ordinal=0;ordinal<frames.size();ordinal++){checkCancelled(); YkaProtocol.CompactFrame f=frames.get(ordinal); long id=f.getTypeId(); if(ordinal<=selected.endOrdinal||id!=ACTIVE_FASHION&&id!=FASHION_EXPIRE&&id!=FASHION_RENEW&&id!=FASHION_OBTAIN_SUIT) continue;
             inc++; YkaProtocol.ProtobufParseResult p=parse(f.getPayload()); JsonObject d=new JsonObject(); d.addProperty("command_id",id); d.addProperty("frame_offset",f.getOffset());
             if(id==FASHION_EXPIRE){Long idx=first(p,2); d.addProperty("operation","expire_candidate"); if(idx!=null){d.addProperty("fashion_index",idx);partialIds.add(idx);} statePartial=true; deltas.add(d); continue;}
-            long field=id==FASHION_OBTAIN_SUIT?4:2; List<byte[]> raw=YkaProtocol.protobufBytes(p,field); if(id==FASHION_OBTAIN_SUIT&&first(p,2)!=null&&first(p,2)!=0) raw=Collections.emptyList();
+            long field=id==FASHION_OBTAIN_SUIT?4:2; List<byte[]> raw=YkaProtocol.protobufBytes(p,field); Long resultCode=id==FASHION_OBTAIN_SUIT?first(p,2):null; if(resultCode!=null&&resultCode!=0) raw=Collections.emptyList();
             boolean bad=!p.isComplete()||raw.isEmpty(); for(byte[] b:raw){checkCancelled(); YkaProtocol.ProtobufParseResult q=parse(b); Long idx=first(q,1); if(idx==null||!q.isComplete()||first(q,5)==null){bad=true;continue;} fashions.put(idx,fashionDetail(q,idx,id));}
             d.addProperty("operation","upsert"); if(bad){statePartial=true;} else {completeInc++;} deltas.add(d);
         }
@@ -170,6 +170,8 @@ public final class YkaBusiness {
         boolean malformedEvidence = false;
         int errorResponses = 0;
         int drawCount = 0;
+        // Successful draws seen after the selected op=1 snapshot: its amounts are stale.
+        long drawsAfterSelectedSnapshot = 0;
 
         for(YkaProtocol.CompactFrame frame : frames) {
             checkCancelled();
@@ -222,6 +224,7 @@ public final class YkaBusiness {
                     selectedPools = candidatePools;
                     selectedSnapshotSources = new HashSet<>();
                     selectedSnapshotSources.add(evidenceSource(frame));
+                    drawsAfterSelectedSnapshot = 0;
                 } else {
                     malformedEvidence = true;
                 }
@@ -269,6 +272,8 @@ public final class YkaBusiness {
                 records.add(record);
                 drawObserved = true;
                 drawCount += requestedCount;
+                if(selectedPools != null)
+                    drawsAfterSelectedSnapshot += requestedCount;
             } else if(operation == null) {
                 malformedEvidence = true;
             }
@@ -314,6 +319,7 @@ public final class YkaBusiness {
         }
         drawCountEvidence.add("by_pool_id", byPoolId);
         drawCountEvidence.addProperty("snapshot_complete", snapshotComplete);
+        drawCountEvidence.addProperty("draws_after_snapshot", drawsAfterSelectedSnapshot);
         drawCountEvidence.addProperty("scope", snapshotComplete
                 ? "server_pool_snapshot" : "capture_only");
         if(drawObserved)

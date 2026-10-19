@@ -3,6 +3,6 @@
   "enabled": true,
   "url": "https://gitee.com/yuzeis/yka/raw/main/config/latest.json",
   "dictionary_url": "https://gitee.com/yuzeis/yka/raw/main/config/YKAC1Dictionary.json",
-  "connect_timeout_ms": 1500,
-  "read_timeout_ms": 2500
+  "connect_timeout_ms": 5000,
+  "read_timeout_ms": 15000
 }

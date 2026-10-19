@@ -162,6 +162,47 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(committed["case_code"].startswith("YKA-")); self.assertEqual(archive_hash, committed["archive_sha256"])
         self.assertTrue((self.settings.cases / committed["case_code"] / "bundle.zip").is_file())
 
+    def test_authenticated_upload_survives_source_ip_changes(self) -> None:
+        data, archive_hash, manifest_hash = self.bundle()
+        body = {
+            "idempotency_key": "mobile_ip_12345678",
+            "session_id": "session_12345678",
+            "archive_size_bytes": len(data),
+            "archive_sha256": archive_hash,
+            "manifest_sha256": manifest_hash,
+        }
+        headers = {
+            "Idempotency-Key": body["idempotency_key"],
+            "X-YKA-Install-Token": "t" * 32,
+        }
+        first_ip = "198.51.100.9"
+        init = self.store.initialize(body, headers, first_ip)
+        replay = self.store.initialize(body, headers, "203.0.113.7")
+        self.assertEqual(init["upload_id"], replay["upload_id"])
+
+        with self.assertRaisesRegex(collector.ApiError, "installation token"):
+            self.store.put_chunk(init["upload_id"], 0, 0, data,
+                                 hashlib.sha256(data).hexdigest(),
+                                 {"X-YKA-Install-Token": "x" * 32},
+                                 "203.0.113.7")
+
+        upload_headers = {"X-YKA-Install-Token": "t" * 32}
+        self.store.put_chunk(init["upload_id"], 0, 0, data,
+                             hashlib.sha256(data).hexdigest(), upload_headers,
+                             "203.0.113.7")
+        committed = self.store.finalize(init["upload_id"], {
+            "archive_sha256": archive_hash,
+            "manifest_sha256": manifest_hash,
+        }, upload_headers, "192.0.2.44")
+        self.assertTrue(committed["case_code"].startswith("YKA-"))
+
+        quota = collector.read_json(self.settings.state / "quota.json", {})
+        ip_entries = quota["days"][collector.utc_day()]["_ips"]
+        first_identity = hashlib.sha256(first_ip.encode()).hexdigest()
+        self.assertEqual(1, ip_entries[first_identity]["sessions"])
+        self.assertNotIn(hashlib.sha256(b"203.0.113.7").hexdigest(), ip_entries)
+        self.assertNotIn(hashlib.sha256(b"192.0.2.44").hexdigest(), ip_entries)
+
     def test_failed_analysis_bundle_is_accepted_without_export_files(self) -> None:
         data, archive_hash, manifest_hash = self.bundle(
             "failed", include_success_files=False, failure_reason="no stable candidate")

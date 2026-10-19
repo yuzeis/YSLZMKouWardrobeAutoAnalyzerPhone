@@ -33,7 +33,7 @@ public class YkaAutoCaptureProcessorRaceIntegrationTest {
 
         Assert.assertNotNull(result);
         Assert.assertEquals(
-                "375D7F1380EED595319B77660DEE8704A1BBA2041C2FE9733C3583D08530BCC4",
+                "0D5BA195F0D939D2E3C02625104C2AEEA75323F2CDFC17CBED9912B8C98EA3E7",
                 result.canonicalSha256);
         Assert.assertTrue(YkaAutoCaptureProcessor.SOURCE_CONFIGURATION.equals(
                 result.analysisSource)

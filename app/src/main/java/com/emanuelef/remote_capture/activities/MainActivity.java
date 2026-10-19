@@ -92,12 +92,15 @@ import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureController;
 import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
+import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
+import com.emanuelef.remote_capture.yka.config.YkaConfigUpdater;
 import com.emanuelef.remote_capture.yka.export.YkaClipboard;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
 import com.emanuelef.remote_capture.yka.help.YkaCompressionGuideActivity;
 import com.emanuelef.remote_capture.yka.pipeline.YkaAnalyzeActivity;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticsActivity;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticRepository;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
 import com.emanuelef.remote_capture.yka.upload.YkaCollectorEndpoint;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadConsent;
@@ -133,6 +136,12 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private AlertDialog mYkaAutoSuccessDialog;
     private AlertDialog mYkaUploadReceiptDialog;
     private boolean mYkaAutoClipboardConfirmed;
+    private TextView mYkaDictionaryStatus;
+    private final YkaConfigUpdater.Listener mYkaUpdateListener = this::refreshYkaDictionaryStatus;
+    // Verifying the config/dictionary pair takes hundreds of ms and shares a file lock
+    // with the background updater, so the drawer status is computed off the UI thread.
+    private final ExecutorService mYkaStatusExecutor = Executors.newSingleThreadExecutor();
+    private long mYkaSeenUpdateChecks = -1L;
     private boolean mYkaUploadReceiverRegistered;
     private View mYkaClipboardFocusView;
     private ViewTreeObserver.OnWindowFocusChangeListener
@@ -345,6 +354,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        YkaConfigUpdater.clearListener(mYkaUpdateListener);
+        mYkaStatusExecutor.shutdownNow();
 
         if(!CaptureService.isServiceActive()) {
             boolean ignored = getTmpPcapPath().delete();
@@ -383,6 +394,18 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         checkPaidDrawerEntries();
         showPendingYkaAutoCaptureSuccess();
         showPendingYkaUploadReceipt();
+        YkaConfigUpdater.setListener(mYkaUpdateListener);
+        // The listener is cleared while paused; catch up on a check that finished then.
+        if(mYkaDictionaryStatus != null
+                && YkaConfigUpdater.finishedChecks() != mYkaSeenUpdateChecks)
+            refreshYkaDictionaryStatus();
+        YkaConfigUpdater.scheduleIfDue(this);
+    }
+
+    @Override
+    protected void onPause() {
+        YkaConfigUpdater.clearListener(mYkaUpdateListener);
+        super.onPause();
     }
 
     private void setupNavigationDrawer() {
@@ -427,6 +450,49 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(sourceUrl));
             Utils.startActivity(this, browserIntent);
         });
+
+        mYkaDictionaryStatus = header.findViewById(R.id.yka_dictionary_status);
+        refreshYkaDictionaryStatus();
+    }
+
+    private void refreshYkaDictionaryStatus() {
+        TextView dictionaryStatus = mYkaDictionaryStatus;
+        if(dictionaryStatus == null)
+            return;
+        mYkaSeenUpdateChecks = YkaConfigUpdater.finishedChecks();
+        Context appContext = getApplicationContext();
+        try {
+            mYkaStatusExecutor.execute(() -> {
+                // Also loads the diagnostics history (up to ~1.6 MB of JSON) here rather
+                // than on the main thread when Start is tapped.
+                YkaDiagnosticRepository.shared(appContext);
+                String text = ykaDictionaryStatusText(appContext);
+                runOnUiThread(() -> {
+                    if(!isFinishing() && !isDestroyed()
+                            && mYkaDictionaryStatus == dictionaryStatus)
+                        dictionaryStatus.setText(text);
+                });
+            });
+        } catch(java.util.concurrent.RejectedExecutionException ignoredAfterDestroy) {
+            // The activity is gone; nothing to refresh.
+        }
+    }
+
+    private static String ykaDictionaryStatusText(Context context) {
+        try {
+            YkaConfigDictionaryPairStore pairStore =
+                    YkaConfigDictionaryPairStore.open(context);
+            long dictionaryVersion = pairStore.snapshot().dictionary().dictionaryVersion();
+            long updatedAt = pairStore.lastSuccessfulUpdateMillis();
+            String updated = updatedAt > 0L
+                    ? DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                    .format(updatedAt)
+                    : context.getString(R.string.yka_dictionary_bundled);
+            return context.getString(R.string.yka_dictionary_status,
+                    dictionaryVersion, updated);
+        } catch(RuntimeException error) {
+            return context.getString(R.string.yka_dictionary_unavailable);
+        }
     }
 
     private void showWhatsNew() {
@@ -976,6 +1042,30 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             YkaAutoCaptureStore.clearSessionFlags(this);
         if(input_pcap_path == null)
             settings.yka_diagnostic_session_id = YkaDiagnosticManager.start(this, settings);
+        if(input_pcap_path == null && !YkaConfigDictionaryPairStore.hasLatest(this)) {
+            // CaptureService needs a verified config pair in onStartCommand (main thread).
+            // If this process has not verified one yet, verify it on the worker while the
+            // UI shows "starting", instead of freezing the UI for seconds in the service.
+            Context appContext = getApplicationContext();
+            CaptureHelper helper = mCapHelper;
+            try {
+                mYkaStatusExecutor.execute(() -> {
+                    try {
+                        YkaConfigDictionaryPairStore.open(appContext).latestOrSnapshot();
+                    } catch(RuntimeException ignored) {
+                        // CaptureService reports the failure when it retries.
+                    }
+                    runOnUiThread(() -> {
+                        if(!isFinishing() && !isDestroyed() && helper != null
+                                && mCapHelper == helper)
+                            helper.startCapture(settings);
+                    });
+                });
+                return;
+            } catch(java.util.concurrent.RejectedExecutionException ignoredAfterDestroy) {
+                // Fall through and start directly.
+            }
+        }
         mCapHelper.startCapture(settings);
     }
 
@@ -1286,6 +1376,15 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         if(dialog == null || !dialog.isShowing() || dialog.getWindow() == null)
             return;
         View decor = dialog.getWindow().getDecorView();
+        if(showFailure && mYkaAutoClipboardConfirmed) {
+            // Explicit tap after confirmation: the user may have copied something else
+            // since. Re-check instead of silently ignoring the button.
+            if(YkaClipboard.isImportCodeCurrent(this, verified.canonicalJson)) {
+                showYkaClipboardSuccess(verified, true);
+                return;
+            }
+            mYkaAutoClipboardConfirmed = false;
+        }
         if(!shouldAttemptYkaClipboardCopy(true,
                 mYkaAutoClipboardConfirmed, decor.hasWindowFocus()))
             return;
