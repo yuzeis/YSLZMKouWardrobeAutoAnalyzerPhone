@@ -30,7 +30,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-REQUIRED_TLS_SERVER_NAME = "diag.yslzm.nyarot.com"
 EXPECTED_TLS_PORT = 23406
 REQUIRED_UPLOAD_ROUTES = ("/v1/uploads/init", "/v1/uploads/", "/finalize")
 
@@ -64,6 +63,7 @@ READ_BYTES = 64 * 1024
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 SAFE_HASH = re.compile(r"^[0-9a-f]{64}$")
 SAFE_METADATA_HASH = re.compile(r"^[0-9a-fA-F]{64}$")
+DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class ApiError(RuntimeError):
@@ -100,6 +100,14 @@ class Settings:
             if not valid_bind:
                 raise ApiError(500, "YKAPCAP_TRUST_LOOPBACK_PROXY requires a numeric loopback bind host")
         self.port = env_int("YKAPCAP_PORT", 23406, 1)
+        tls_server_name = os.environ.get("YKAPCAP_TLS_SERVER_NAME")
+        if not tls_server_name:
+            raise ApiError(500, "YKAPCAP_TLS_SERVER_NAME is required")
+        labels = tls_server_name.split(".")
+        if (len(tls_server_name) > 253 or len(labels) < 2 or labels[-1].isdigit()
+                or any(not DNS_LABEL.fullmatch(label) for label in labels)):
+            raise ApiError(500, "invalid YKAPCAP_TLS_SERVER_NAME: expected a fully qualified DNS hostname")
+        self.tls_server_name = tls_server_name.lower()
         self.cert = Path(os.environ.get("YKAPCAP_TLS_CERT", "/etc/ykaphone-pcap/tls/server.crt"))
         self.key = Path(os.environ.get("YKAPCAP_TLS_KEY", "/etc/ykaphone-pcap/tls/server.key"))
         self.max_archive_bytes = env_int(
@@ -816,7 +824,8 @@ class Store:
         mapping["completed_at"] = time.time()
         mappings[mapping_key] = mapping
 
-    def _initialize_response(self, mapping: dict[str, Any]) -> dict[str, Any]:
+    def _initialize_response(self, mapping: dict[str, Any], *,
+                             state: dict[str, Any] | None = None) -> dict[str, Any]:
         response: dict[str, Any] = {
             "upload_id": mapping["upload_id"],
             "chunk_size_bytes": self.s.chunk_bytes,
@@ -826,6 +835,11 @@ class Store:
         if mapping.get("status") == "completed" and ack is not None:
             response["completed"] = True
             response["commit_ack"] = ack
+        elif state is not None:
+            response["received_bytes"] = state["received"]
+            response["next_part"] = state["next_part"]
+        else:
+            raise ApiError(500, "upload progress is unavailable")
         return response
 
     def _identity(self, headers: http.client.HTTPMessage) -> str:
@@ -1014,12 +1028,22 @@ class Store:
                     state = None
                 resumable = (
                     self._valid_upload_state(state, existing["upload_id"])
+                    and state.get("status") in ("uploading", "finalizing")
                     and state["identity"] == identity
+                    and state["idempotency_hash"] == mapping_key
                     and state["request_hash"] == request_hash
+                    and state.get("session_id") == session_id
+                    and state["expected_size"] == archive_size
+                    and state["archive_sha256"] == archive_hash
+                    and state["manifest_sha256"] == manifest_hash
+                    and bool(state["next_part"]) == bool(state["received"])
+                    and state["next_part"] <= state["received"]
+                    and not (part / "retention.json").exists()
                     and not self._session_expired(state)
+                    and self._part_archive_size(part) >= state["received"]
                 )
                 if resumable and state.get("status") != "finalizing":
-                    return self._initialize_response(existing)
+                    return self._initialize_response(existing, state=state)
                 recovered = self._find_case_ack(existing["upload_id"])
                 if recovered is not None:
                     self._complete_mapping(mappings, mapping_key, existing, state if isinstance(state, dict) else {}, recovered)
@@ -1030,7 +1054,7 @@ class Store:
                     return self._initialize_response(existing)
                 if resumable:
                     # A finalizer that has not committed yet still owns the part.
-                    return self._initialize_response(existing)
+                    return self._initialize_response(existing, state=state)
 
                 # A stale mapping must not retain a daily reservation forever. Save
                 # the quota release before removing the mapping so a crash can only
@@ -1115,7 +1139,7 @@ class Store:
                 with contextlib.suppress(Exception): self._save_quota(quota)
                 shutil.rmtree(part, ignore_errors=True)
                 raise
-            return self._initialize_response(mapping)
+            return self._initialize_response(mapping, state=state)
 
     def _state(self, upload_id: str, identity: str | None = None) -> tuple[Path, dict[str, Any]]:
         upload_id = require_id(upload_id, "upload_id")
@@ -1757,8 +1781,8 @@ def prepare(settings: Settings) -> ssl.SSLContext:
     except (OSError, ssl.SSLError, ValueError) as error:
         raise ApiError(500, "TLS certificate cannot be decoded") from error
     san_names = {value.lower() for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"}
-    if REQUIRED_TLS_SERVER_NAME not in san_names:
-        raise ApiError(500, f"TLS certificate SAN must include {REQUIRED_TLS_SERVER_NAME}")
+    if settings.tls_server_name not in san_names:
+        raise ApiError(500, "TLS certificate SAN must include the DNS name in YKAPCAP_TLS_SERVER_NAME")
     route_constants = tuple(value for value in Handler._dispatch.__code__.co_consts if isinstance(value, str))
     if any(not any(route in value for value in route_constants) for route in REQUIRED_UPLOAD_ROUTES):
         raise ApiError(500, "collector HTTPS upload routes are incomplete")

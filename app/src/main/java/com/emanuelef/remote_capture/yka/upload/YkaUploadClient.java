@@ -27,6 +27,10 @@ public final class YkaUploadClient {
         default void onInitializeAttempt(YkaCollectorEndpoint endpoint) throws IOException { }
         void onInitializeCommitted(YkaCollectorEndpoint endpoint) throws IOException;
         default void onNoEndpointCommitted() throws IOException { }
+        /** Reports durable bytes at initialization and after each successful chunk. */
+        default void onUploadProgress(long confirmedBytes, long totalBytes) { }
+        /** Invoked immediately before requesting finalization of a verified archive. */
+        default void onFinalizing() { }
     }
 
     public YkaUploadClient(YkaUploadTransport transport, YkaCollectorEndpoint primary,
@@ -134,8 +138,6 @@ public final class YkaUploadClient {
                 state = State.FAILED;
                 throw mismatch;
             }
-            state = State.COMPLETE;
-            return Result.complete(selected, accepted.commitAck, accepted.remainingDailyUploads);
         }
 
         state = State.UPLOADING;
@@ -144,18 +146,26 @@ public final class YkaUploadClient {
             byte[] buffer = new byte[accepted.chunkSizeBytes];
             MessageDigest archiveDigest = sha256Digest();
             long expectedBytes = bundle.sizeBytes();
+            long confirmedBytes = accepted.completed ? expectedBytes : accepted.receivedBytes;
             long offset = 0;
-            int part = 0;
+            int part = accepted.nextPart;
+            initializationObserver.onUploadProgress(confirmedBytes, expectedBytes);
             while(offset < expectedBytes) {
                 checkInterrupted();
-                int read = (int) Math.min(buffer.length, expectedBytes - offset);
+                boolean confirmed = offset < confirmedBytes;
+                long boundary = confirmed ? confirmedBytes : expectedBytes;
+                int read = (int) Math.min(buffer.length, boundary - offset);
                 in.readFully(buffer, 0, read);
-                byte[] payload = Arrays.copyOf(buffer, read);
-                transport.uploadChunk(selected, new YkaUploadProtocol.ChunkRequest(accepted.uploadId, part, offset,
-                        payload, YkaUploadBundleBuilder.sha256(payload)));
-                archiveDigest.update(payload);
+                archiveDigest.update(buffer, 0, read);
+                if(!confirmed) {
+                    byte[] payload = Arrays.copyOf(buffer, read);
+                    transport.uploadChunk(selected, new YkaUploadProtocol.ChunkRequest(
+                            accepted.uploadId, part, offset, payload,
+                            YkaUploadBundleBuilder.sha256(payload)));
+                    part++;
+                    initializationObserver.onUploadProgress(offset + read, expectedBytes);
+                }
                 offset += read;
-                part++;
             }
             if(in.read() != -1)
                 throw new IOException("upload archive grew after it was validated");
@@ -169,9 +179,15 @@ public final class YkaUploadClient {
             throw failure;
         }
 
+        if(accepted.completed) {
+            state = State.COMPLETE;
+            return Result.complete(selected, accepted.commitAck, accepted.remainingDailyUploads);
+        }
+
         state = State.FINALIZING;
         try {
             checkInterrupted();
+            initializationObserver.onFinalizing();
             YkaUploadProtocol.FinalizeResponse result = transport.finalizeUpload(selected,
                     new YkaUploadProtocol.FinalizeRequest(accepted.uploadId, bundle));
             requireMatchingAck(bundle, result);
@@ -199,6 +215,7 @@ public final class YkaUploadClient {
             YkaUploadProtocol.InitializeResponse response = transport.initialize(endpoint, request);
             if (response == null) throw new IllegalArgumentException("missing initialize response");
             YkaUploadProtocol.requireChunkSizeBytes(response.chunkSizeBytes);
+            response.requireResumePositionForArchive(request.archiveSizeBytes);
             return response;
         } catch (IllegalArgumentException malformedResponse) {
             throw new MalformedInitializeResponseException(

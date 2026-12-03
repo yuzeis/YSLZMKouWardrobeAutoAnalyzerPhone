@@ -1,10 +1,11 @@
+# Replace the example hostname in both CN and DNS.1 before issuing a deployment certificate.
 [req]
 distinguished_name = dn
 prompt = no
 req_extensions = req_ext
 
 [dn]
-CN = diag.yslzm.nyarot.com
+CN = collector.example.invalid
 O = YKAPhone Collector
 
 [server_ext]
@@ -19,4 +20,4 @@ subjectAltName = @alt_names
 subjectAltName = @alt_names
 
 [alt_names]
-DNS.1 = diag.yslzm.nyarot.com
+DNS.1 = collector.example.invalid

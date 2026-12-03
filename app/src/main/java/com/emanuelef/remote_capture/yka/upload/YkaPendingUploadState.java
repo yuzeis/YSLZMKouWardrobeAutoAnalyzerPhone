@@ -329,9 +329,12 @@ public final class YkaPendingUploadState {
     }
 
     public synchronized boolean retryAllowed(long nowEpochMillis) throws IOException {
+        return isRetryable() && nowEpochMillis >= retryAtEpochMillis();
+    }
+
+    synchronized long retryAtEpochMillis() throws IOException {
         JsonElement retry = value.get("retry_after_epoch_ms");
-        return isRetryable() && (retry == null || retry.isJsonNull()
-                || nowEpochMillis >= requiredLong("retry_after_epoch_ms"));
+        return retry == null || retry.isJsonNull() ? 0 : requiredLong("retry_after_epoch_ms");
     }
 
     synchronized boolean isRetryable() {

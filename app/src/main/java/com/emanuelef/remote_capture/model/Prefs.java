@@ -24,6 +24,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.collection.ArraySet;
 import androidx.preference.PreferenceManager;
 
@@ -65,7 +66,7 @@ public class Prefs {
     public static final String PREF_YKA_REMOTE_COLLECTOR_ROUTE = "yka_remote_collector_route";
     public static final String YKA_REMOTE_COLLECTOR_ROUTE_MANUAL = "manual";
     public static final String YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL = "official";
-    public static final String YKA_REMOTE_COLLECTOR_HOST = "diag.yslzm.nyarot.com";
+    @Nullable public static final String YKA_REMOTE_COLLECTOR_HOST = BuildConfig.YKA_COLLECTOR_HOST;
     public static final int YKA_REMOTE_COLLECTOR_PORT = 443;
     public static final String PREF_SOCKS5_PROXY_IP_KEY = "socks5_proxy_ip_address";
     public static final String PREF_SOCKS5_PROXY_HOST_KEY = "socks5_proxy_host";
@@ -216,6 +217,11 @@ public class Prefs {
                 p, PREF_COLLECTOR_PORT_KEY, "1234"));
         return port == 0 ? 1234 : port;
     }
+    public static boolean isYkaOfficialCollectorConfigured() {
+        return YKA_REMOTE_COLLECTOR_HOST != null;
+    }
+
+    @Nullable
     public static String getYkaRemoteCollectorHost(String route) {
         return YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL.equals(route) ? YKA_REMOTE_COLLECTOR_HOST : null;
     }
@@ -238,7 +244,7 @@ public class Prefs {
 
         // Only an explicitly selected manual receiver can use the generic exporter endpoint.
         return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL,
-                YKA_REMOTE_COLLECTOR_HOST, YKA_REMOTE_COLLECTOR_PORT);
+                YKA_REMOTE_COLLECTOR_HOST, getYkaRemoteCollectorPort(YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL));
     }
 
     public static YkaRemoteCollectorSettings migrateYkaRemoteCollector(
@@ -278,10 +284,10 @@ public class Prefs {
 
     public static final class YkaRemoteCollectorSettings {
         public final String route;
-        public final String hostname;
+        @Nullable public final String hostname;
         public final int port;
 
-        private YkaRemoteCollectorSettings(String route, String hostname, int port) {
+        private YkaRemoteCollectorSettings(String route, @Nullable String hostname, int port) {
             this.route = route;
             this.hostname = hostname;
             this.port = port;

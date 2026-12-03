@@ -13,6 +13,8 @@ import java.net.UnknownHostException;
 import java.net.URL;
 import java.security.Principal;
 import java.security.cert.Certificate;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -23,7 +25,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void dnsFailureBeforeBodyIsExplicitlyFallbackEligible() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.preBodyFailure = new UnknownHostException("dns unavailable");
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 ignored -> connection, TOKEN);
@@ -38,7 +40,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void responseTimeoutAfterBodyIsAmbiguousAndCannotTriggerFallback() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.responseFailure = new SocketTimeoutException("ACK lost");
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 ignored -> connection, TOKEN);
@@ -57,7 +59,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void oversizedResponseIsRejectedAfterBodySubmission() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.responseBody = new byte[1024 * 1024 + 1];
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 ignored -> connection, TOKEN);
@@ -74,7 +76,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void oversizedErrorBodyIsAlsoRejected() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.responseCode = 500;
         connection.errorBody = new byte[1024 * 1024 + 1];
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
@@ -93,7 +95,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void rateLimitUsesServerDelayEvenWhenBodyIsUnavailable() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.responseCode = 429;
         connection.retryAfter = "120";
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(ignored -> connection, TOKEN);
@@ -155,9 +157,44 @@ public class HttpsYkaUploadTransportTest {
             assertInitializeResponseRejected(json);
     }
 
+    @Test public void initializeParsesPairedDurableResumePosition() throws Exception {
+        FakeConnection connection = connectionWithChunkSize(16384);
+        connection.responseBody = initializeWithResumeFields("\"received_bytes\":21,\"next_part\":5")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        YkaUploadProtocol.InitializeResponse initialized = new HttpsYkaUploadTransport(
+                ignored -> connection, TOKEN).initialize(endpoint(), request());
+        Assert.assertEquals(21L, initialized.receivedBytes);
+        Assert.assertEquals(5, initialized.nextPart);
+    }
+
+    @Test public void initializeRejectsMalformedOrInconsistentResumePositions() throws Exception {
+        String[] malformed = {
+                "\"received_bytes\":5",
+                "\"next_part\":1",
+                "\"received_bytes\":null,\"next_part\":1",
+                "\"received_bytes\":\"5\",\"next_part\":1",
+                "\"received_bytes\":5.5,\"next_part\":1",
+                "\"received_bytes\":5,\"next_part\":1.5",
+                "\"received_bytes\":5,\"next_part\":true",
+                "\"received_bytes\":5,\"next_part\":2147483648",
+                "\"received_bytes\":9223372036854775808,\"next_part\":1",
+                "\"received_bytes\":-1,\"next_part\":0",
+                "\"received_bytes\":0,\"next_part\":1",
+                "\"received_bytes\":5,\"next_part\":0",
+                "\"received_bytes\":5,\"next_part\":6",
+                "\"received_bytes\":1048576,\"next_part\":1",
+                "\"received_bytes\":5,\"next_part\":1,\"completed\":true"
+        };
+        for(String fields : malformed) assertInitializeResponseRejected(initializeWithResumeFields(fields));
+    }
+
+    private static String initializeWithResumeFields(String fields) {
+        return "{\"upload_id\":\"UP-1\",\"chunk_size_bytes\":16384," + fields + "}";
+    }
+
     private static void assertInitializeResponseRejected(String json) throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.responseBody = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
             new HttpsYkaUploadTransport(ignored -> connection, TOKEN)
@@ -174,7 +211,7 @@ public class HttpsYkaUploadTransportTest {
 
     private static FakeConnection connectionWithChunkSize(int chunkSize) throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
+                new URL("https://official-collector.example.test:443/v1/uploads/init"));
         connection.responseBody = ("{\"upload_id\":\"UP-1\","
                 + "\"chunk_size_bytes\":" + chunkSize
                 + ",\"remaining_daily_uploads\":2}")
@@ -183,7 +220,7 @@ public class HttpsYkaUploadTransportTest {
     }
 
     private static YkaCollectorEndpoint endpoint() {
-        return new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
+        return new YkaCollectorEndpoint("official-collector.example.test", 443, false);
     }
 
     private static YkaUploadProtocol.InitializeRequest request() throws Exception {
@@ -200,7 +237,31 @@ public class HttpsYkaUploadTransportTest {
         return new YkaUploadProtocol.InitializeRequest("idem_https_12345678", builder.build());
     }
 
-    private static final class FakeConnection extends HttpsURLConnection {
+    @Test public void stalledChunkWriteDisconnectsAndCanBeRetried() throws Exception {
+        CountDownLatch connectionClosed = new CountDownLatch(1);
+        FakeConnection connection = new FakeConnection(new URL("https://collector.example.test/")) {
+            @Override public OutputStream getOutputStream() {
+                return new OutputStream() {
+                    @Override public void write(int value) throws IOException {
+                        try {
+                            Assert.assertTrue(connectionClosed.await(3, TimeUnit.SECONDS));
+                        } catch(InterruptedException error) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(error);
+                        }
+                        throw new IOException("connection closed");
+                    }
+                };
+            }
+            @Override public void disconnect() {
+                connectionClosed.countDown();
+            }
+        };
+        Assert.assertThrows(SocketTimeoutException.class,
+                () -> HttpsYkaUploadTransport.writeChunkBody(connection, new byte[]{1}, 25));
+    }
+
+    private static class FakeConnection extends HttpsURLConnection {
         final ByteArrayOutputStream requestBody = new ByteArrayOutputStream();
         IOException preBodyFailure;
         IOException responseFailure;

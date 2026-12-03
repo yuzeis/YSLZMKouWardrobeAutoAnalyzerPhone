@@ -15,28 +15,28 @@ import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
 public class YkaUploadConsentTest {
-    private static final String PRIMARY_HOST = Prefs.YKA_REMOTE_COLLECTOR_HOST;
-    private static final int PORT = Prefs.YKA_REMOTE_COLLECTOR_PORT;
+    private static final String PRIMARY_HOST = "collector.example.test";
+    private static final int PORT = 443;
     private static final long ACCEPTED_AT = 123L;
 
     @Test public void uploadModeAloneDoesNotImplyConsent() {
         CaptureSettings settings = uploadSettings();
         Assert.assertFalse(YkaUploadConsent.isValid(settings));
-        bindOfficialRoute(settings, 0L);
+        bindReceiver(settings, 0L);
         Assert.assertFalse(settings.yka_upload_consented);
         Assert.assertFalse(YkaUploadConsent.isValid(settings));
     }
 
     @Test public void currentSessionAcceptanceEnablesOnlyUploadMode() {
         CaptureSettings settings = uploadSettings();
-        bindOfficialRoute(settings, ACCEPTED_AT);
+        bindReceiver(settings, ACCEPTED_AT);
         Assert.assertTrue(YkaUploadConsent.isValid(settings));
         Assert.assertEquals("", settings.yka_upload_consented_fallback_host);
         Assert.assertEquals(0, settings.yka_upload_consented_fallback_port);
 
         for(Prefs.DumpMode mode : new Prefs.DumpMode[]{Prefs.DumpMode.NONE, Prefs.DumpMode.PCAP_FILE}) {
             settings.dump_mode = mode;
-            bindOfficialRoute(settings, ACCEPTED_AT);
+            bindReceiver(settings, ACCEPTED_AT);
             Assert.assertFalse(settings.yka_upload_consented);
             Assert.assertFalse(YkaUploadConsent.isValid(settings));
         }
@@ -44,10 +44,10 @@ public class YkaUploadConsentTest {
 
     @Test public void sessionConsentInvalidatesWhenEndpointOrSchemaChanges() {
         CaptureSettings settings = uploadSettings();
-        bindOfficialRoute(settings, ACCEPTED_AT);
+        bindReceiver(settings, ACCEPTED_AT);
         Assert.assertTrue(YkaUploadConsent.isValid(settings));
 
-        settings.collector_address = "changed.ctymc.cn";
+        settings.collector_address = "different.example.test";
         Assert.assertFalse(YkaUploadConsent.isValid(settings));
         settings.collector_address = PRIMARY_HOST;
         settings.yka_upload_consented_fallback_port++;
@@ -72,7 +72,7 @@ public class YkaUploadConsentTest {
         Assert.assertFalse(YkaUploadConsent.isValid(settings));
     }
 
-    @Test public void retiredV4GrantCannotUploadToEitherTheOldOrOfficialReceiver() {
+    @Test public void retiredV4GrantCannotUploadToTheOldOrCurrentReceiver() {
         CaptureSettings settings = uploadSettings();
         settings.collector_address = "m5.ctymc.cn";
         settings.collector_port = 23406;
@@ -92,13 +92,13 @@ public class YkaUploadConsentTest {
         settings.collector_port = PORT;
         Assert.assertFalse(YkaUploadConsent.isValid(settings));
 
-        bindOfficialRoute(settings, ACCEPTED_AT + 1);
+        bindReceiver(settings, ACCEPTED_AT + 1);
         Assert.assertTrue(YkaUploadConsent.isValid(settings));
     }
 
     @Test public void explicitSingleCustomReceiverStillUsesItsOwnGrant() {
         CaptureSettings settings = uploadSettings();
-        settings.collector_address = "collector.example.test";
+        settings.collector_address = "custom-collector.example.test";
         settings.collector_port = 24443;
         YkaUploadConsent.bind(settings, ACCEPTED_AT,
                 settings.collector_address, settings.collector_port, "", 0,
@@ -120,7 +120,7 @@ public class YkaUploadConsentTest {
         return settings;
     }
 
-    private static void bindOfficialRoute(CaptureSettings settings, long acceptedAt) {
+    private static void bindReceiver(CaptureSettings settings, long acceptedAt) {
         YkaUploadConsent.bind(settings, acceptedAt, PRIMARY_HOST, PORT, "", 0,
                 YkaUploadConsent.DISCLOSURE_VERSION);
     }

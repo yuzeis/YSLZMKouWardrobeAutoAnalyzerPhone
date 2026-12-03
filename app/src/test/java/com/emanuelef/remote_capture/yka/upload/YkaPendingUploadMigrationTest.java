@@ -31,20 +31,21 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeTrue;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 35, application = Application.class, manifest = Config.NONE)
 public class YkaPendingUploadMigrationTest {
     private static final YkaCollectorEndpoint OLD = new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false);
     private static final YkaCollectorEndpoint FALLBACK = new YkaCollectorEndpoint("by.ctymc.cn", 23406, true);
-    private static final YkaCollectorEndpoint OFFICIAL = new YkaCollectorEndpoint(
-            Prefs.YKA_REMOTE_COLLECTOR_HOST, Prefs.YKA_REMOTE_COLLECTOR_PORT, false);
     private static final long RENEWED_AT = 1_800_000_000_000L;
     private static final String SESSION_ID = "retained-session";
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
     @Test public void renewsV4SnapshotAndResetsOldRetryAndCollectorBinding() throws Exception {
+        YkaCollectorEndpoint official = officialEndpoint();
         YkaPendingUploadState pending = prepare(OLD, FALLBACK, 4, null);
         pending.markUploading();
         pending.markEndpointCommitted(FALLBACK);
@@ -56,12 +57,12 @@ public class YkaPendingUploadMigrationTest {
         String oldIdempotency = pending.idempotencyKey();
         YkaPendingUploadState stale = YkaPendingUploadState.load(pending.directory());
         assertTrue(pending.needsCollectorMigration());
-        assertTrue(pending.renewCollectorConsent(OFFICIAL, RENEWED_AT));
+        assertTrue(pending.renewCollectorConsent(official, RENEWED_AT));
 
         YkaPendingUploadState renewed = YkaPendingUploadState.load(pending.directory());
         YkaUploadBundle newBundle = renewed.bundle();
         assertEquals(SESSION_ID, renewed.diagnosticSessionId());
-        assertEquals(OFFICIAL.hostname(), renewed.primary().hostname());
+        assertTrue(official.hostname().equals(renewed.primary().hostname()));
         assertEquals(443, renewed.primary().port());
         assertFalse(renewed.needsCollectorMigration());
         assertNull(renewed.fallback());
@@ -83,11 +84,12 @@ public class YkaPendingUploadMigrationTest {
         }
         JsonObject expectedConsent = json(originalFiles.get("consent.json"));
         expectedConsent.addProperty("accepted_at_epoch_ms", RENEWED_AT);
-        expectedConsent.addProperty("consented_primary_host", "diag.yslzm.nyarot.com");
+        expectedConsent.addProperty("consented_primary_host", official.hostname());
         expectedConsent.addProperty("consented_primary_port", 443);
         expectedConsent.addProperty("consented_fallback_host", "");
         expectedConsent.addProperty("consented_fallback_port", 0);
-        assertEquals(expectedConsent, json(newFiles.get("consent.json")));
+        assertTrue("renewed consent must record the exact official receiver and remain otherwise consistent",
+                expectedConsent.equals(json(newFiles.get("consent.json"))));
 
         assertEquals(newBundle.manifest().toJson(), new String(newFiles.get("manifest.json"),
                 StandardCharsets.UTF_8));
@@ -96,16 +98,17 @@ public class YkaPendingUploadMigrationTest {
             assertEquals(newFiles.get(entry.path).length, entry.sizeBytes);
             assertEquals(YkaUploadBundleBuilder.sha256(newFiles.get(entry.path)), entry.sha256);
         }
-        assertFalse(renewed.renewCollectorConsent(OFFICIAL, RENEWED_AT + 1L));
-        assertFalse(stale.renewCollectorConsent(OFFICIAL, RENEWED_AT + 1L));
+        assertFalse(renewed.renewCollectorConsent(official, RENEWED_AT + 1L));
+        assertFalse(stale.renewCollectorConsent(official, RENEWED_AT + 1L));
         assertEquals(renewed.idempotencyKey(), YkaPendingUploadState.load(pending.directory()).idempotencyKey());
         assertEquals(1, zipCount(pending.directory()));
     }
 
     @Test public void migratesRetiredFallbackAndPreservesFailedAnalysis() throws Exception {
-        YkaPendingUploadState pending = prepare(OFFICIAL, FALLBACK, 4, "no valid frames");
+        YkaCollectorEndpoint official = officialEndpoint();
+        YkaPendingUploadState pending = prepare(official, FALLBACK, 4, "no valid frames");
         assertTrue(pending.needsCollectorMigration());
-        assertTrue(pending.renewCollectorConsent(OFFICIAL, RENEWED_AT));
+        assertTrue(pending.renewCollectorConsent(official, RENEWED_AT));
         YkaUploadManifest manifest = YkaPendingUploadState.load(pending.directory()).bundle().manifest();
         assertEquals(YkaUploadManifest.ANALYSIS_STATUS_FAILED, manifest.analysisStatus);
         assertEquals("no valid frames", manifest.failureReason);
@@ -113,34 +116,57 @@ public class YkaPendingUploadMigrationTest {
     }
 
     @Test public void damagedArchiveAndUnapprovedTargetLeaveStateAndArchiveInPlace() throws Exception {
+        YkaCollectorEndpoint official = officialEndpoint();
         YkaPendingUploadState pending = prepare(OLD, null, 4, null);
         File archive = pending.bundle().archive();
         File state = new File(pending.directory(), YkaPendingUploadState.FILE_NAME);
         byte[] oldState = Files.readAllBytes(state.toPath());
         assertThrows(IOException.class, () -> pending.renewCollectorConsent(OLD, RENEWED_AT));
-        assertThrows(IOException.class, () -> pending.renewCollectorConsent(OFFICIAL, 0));
+        assertThrows(IOException.class, () -> pending.renewCollectorConsent(official, 0));
         try(RandomAccessFile edit = new RandomAccessFile(archive, "rw")) {
             int firstByte = edit.readUnsignedByte();
             edit.seek(0L);
             edit.write(firstByte ^ 1);
         }
         byte[] damaged = Files.readAllBytes(archive.toPath());
-        assertThrows(IOException.class, () -> pending.renewCollectorConsent(OFFICIAL, RENEWED_AT));
+        assertThrows(IOException.class, () -> pending.renewCollectorConsent(official, RENEWED_AT));
         assertArrayEquals(oldState, Files.readAllBytes(state.toPath()));
         assertArrayEquals(damaged, Files.readAllBytes(archive.toPath()));
         assertEquals(1, zipCount(pending.directory()));
     }
 
     @Test public void invalidEmbeddedDisclosureDiscardsReplacementAndKeepsOldBundle() throws Exception {
+        YkaCollectorEndpoint official = officialEndpoint();
         YkaPendingUploadState pending = prepare(OLD, null, 3, null);
         YkaUploadBundle original = pending.bundle();
         String oldIdempotency = pending.idempotencyKey();
-        assertThrows(IOException.class, () -> pending.renewCollectorConsent(OFFICIAL, RENEWED_AT));
+        assertThrows(IOException.class, () -> pending.renewCollectorConsent(official, RENEWED_AT));
         YkaPendingUploadState loaded = YkaPendingUploadState.load(pending.directory());
         assertEquals(oldIdempotency, loaded.idempotencyKey());
         assertEquals(original.archive(), loaded.bundle().archive());
         assertEquals(original.archiveSha256(), loaded.bundle().archiveSha256());
         assertEquals(1, zipCount(pending.directory()));
+    }
+
+    @Test public void unconfiguredOfficialReceiverKeepsRetiredBundleUnchanged() throws Exception {
+        assumeFalse(Prefs.isYkaOfficialCollectorConfigured());
+        YkaPendingUploadState pending = prepare(OLD, null, 4, null);
+        File state = new File(pending.directory(), YkaPendingUploadState.FILE_NAME);
+        byte[] originalState = Files.readAllBytes(state.toPath());
+        YkaUploadBundle original = pending.bundle();
+
+        assertTrue(pending.needsCollectorMigration());
+        YkaCollectorEndpoint other = new YkaCollectorEndpoint("collector.example.test", 443, false);
+        assertThrows(IOException.class, () -> pending.renewCollectorConsent(other, RENEWED_AT));
+        assertArrayEquals(originalState, Files.readAllBytes(state.toPath()));
+        assertEquals(original.archiveSha256(), pending.bundle().archiveSha256());
+        assertEquals(1, zipCount(pending.directory()));
+    }
+
+    private static YkaCollectorEndpoint officialEndpoint() {
+        assumeTrue("this test requires a configured official receiver", Prefs.isYkaOfficialCollectorConfigured());
+        return new YkaCollectorEndpoint(Prefs.YKA_REMOTE_COLLECTOR_HOST,
+                Prefs.YKA_REMOTE_COLLECTOR_PORT, false);
     }
 
     private YkaPendingUploadState prepare(YkaCollectorEndpoint primary, YkaCollectorEndpoint fallback,

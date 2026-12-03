@@ -26,6 +26,11 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
 import java.util.Objects;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
@@ -47,6 +52,13 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
     }
 
     private static final int TIMEOUT_MS = 30_000;
+    private static final int WRITE_BLOCK_BYTES = 16 * 1024;
+    private static final ScheduledThreadPoolExecutor WRITE_TIMER = new ScheduledThreadPoolExecutor(1, job -> {
+        Thread thread = new Thread(job, "YkaUploadWriteTimeout");
+        thread.setDaemon(true);
+        return thread;
+    });
+    static { WRITE_TIMER.setRemoveOnCancelPolicy(true); }
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private final ConnectionFactory connections;
     private final SSLSocketFactory socketFactory;
@@ -136,10 +148,20 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
                 "application/json", request.idempotencyKey, true);
         YkaUploadProtocol.FinalizeResponse commitAck = completedAck(response);
         try {
-            return new YkaUploadProtocol.InitializeResponse(required(response, "upload_id"),
-                    requiredInt(response, "chunk_size_bytes"),
-                    optionalLong(response, "remaining_daily_uploads", -1),
-                    commitAck != null, commitAck);
+            String uploadId = required(response, "upload_id");
+            int chunkSize = requiredInt(response, "chunk_size_bytes");
+            long remaining = optionalLong(response, "remaining_daily_uploads", -1);
+            boolean hasReceivedBytes = response.has("received_bytes");
+            if(hasReceivedBytes != response.has("next_part"))
+                throw new IOException("collector initialize response has an incomplete resume position");
+            YkaUploadProtocol.InitializeResponse initialized = hasReceivedBytes
+                    ? new YkaUploadProtocol.InitializeResponse(uploadId, chunkSize, remaining,
+                            commitAck != null, commitAck, optionalLong(response, "received_bytes", 0),
+                            requiredInt(response, "next_part"))
+                    : new YkaUploadProtocol.InitializeResponse(uploadId, chunkSize, remaining,
+                            commitAck != null, commitAck);
+            initialized.requireResumePositionForArchive(request.archiveSizeBytes);
+            return initialized;
         } catch(IllegalArgumentException malformed) {
             throw new IOException("collector initialize response is invalid", malformed);
         }
@@ -152,11 +174,44 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
         connection.setRequestProperty("X-YKA-Chunk-Offset", Long.toString(request.offsetBytes));
         connection.setFixedLengthStreamingMode(request.bytes.length);
         try {
-            try (OutputStream output = connection.getOutputStream()) { output.write(request.bytes); }
+            writeChunkBody(connection, request.bytes, TIMEOUT_MS);
             readSuccessful(connection);
         } finally {
             connection.disconnect();
         }
+    }
+
+    // HttpsURLConnection has connect and read timeouts, but no write timeout.
+    // Close this request if the body stops advancing while the network changes.
+    static void writeChunkBody(HttpsURLConnection connection, byte[] bytes, long idleMillis)
+            throws IOException {
+        long idleNanos = TimeUnit.MILLISECONDS.toNanos(idleMillis);
+        AtomicLong lastWrite = new AtomicLong(System.nanoTime());
+        AtomicBoolean active = new AtomicBoolean(true);
+        ScheduledFuture<?> timeout = WRITE_TIMER.scheduleWithFixedDelay(() -> {
+            if(System.nanoTime() - lastWrite.get() >= idleNanos && active.compareAndSet(true, false))
+                connection.disconnect();
+        }, idleMillis, idleMillis, TimeUnit.MILLISECONDS);
+        IOException failure = null;
+        boolean timedOut;
+        try(OutputStream output = connection.getOutputStream()) {
+            for(int offset = 0; offset < bytes.length; offset += WRITE_BLOCK_BYTES) {
+                int size = Math.min(WRITE_BLOCK_BYTES, bytes.length - offset);
+                output.write(bytes, offset, size);
+                lastWrite.set(System.nanoTime());
+            }
+        } catch(IOException error) {
+            failure = error;
+        } finally {
+            timedOut = !active.getAndSet(false);
+            timeout.cancel(false);
+        }
+        if(timedOut) {
+            SocketTimeoutException error = new SocketTimeoutException("Diagnostic upload write timed out");
+            if(failure != null) error.initCause(failure);
+            throw error;
+        }
+        if(failure != null) throw failure;
     }
 
     @Override public YkaUploadProtocol.FinalizeResponse finalizeUpload(YkaCollectorEndpoint endpoint,

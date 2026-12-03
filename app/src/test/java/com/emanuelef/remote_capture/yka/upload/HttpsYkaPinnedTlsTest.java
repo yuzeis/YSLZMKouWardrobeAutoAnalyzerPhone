@@ -74,7 +74,7 @@ public class HttpsYkaPinnedTlsTest {
 
     @Test public void contextTransportInstallsPinnedSocketFactory() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        YkaCollectorEndpoint official = new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
+        YkaCollectorEndpoint official = new YkaCollectorEndpoint("official-collector.example.test", 443, false);
         YkaCollectorEndpoint custom = new YkaCollectorEndpoint("collector.example.test", 24443, false);
         for(YkaCollectorEndpoint endpoint : new YkaCollectorEndpoint[]{official, custom}) {
             RecordingConnection connection = new RecordingConnection(endpoint.httpsUrl("/v1/uploads/init"));

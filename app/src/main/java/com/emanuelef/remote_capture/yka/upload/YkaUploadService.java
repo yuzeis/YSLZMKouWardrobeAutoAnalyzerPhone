@@ -29,8 +29,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.text.DateFormat;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -67,6 +69,7 @@ public final class YkaUploadService extends Service {
     private int latestStartId;
     private int pendingJobs;
     private volatile boolean stopping;
+    private boolean foregroundStarted;
 
     public static void enqueue(Context context, File directory, String primaryHost,
                                String fallbackHost, int port,
@@ -142,6 +145,7 @@ public final class YkaUploadService extends Service {
 
     @Nullable
     public static RetainedUpload nextRetiredUpload(Context context) {
+        if(!Prefs.isYkaOfficialCollectorConfigured()) return null;
         File root = new File(context.getNoBackupFilesDir(), SESSION_ROOT);
         File[] sessions = root.listFiles(File::isDirectory);
         if(sessions == null) return null;
@@ -161,6 +165,8 @@ public final class YkaUploadService extends Service {
     /** Called on the diagnostic viewer's worker only after the owner confirms the new recipient. */
     public static boolean authorizeRetiredUpload(Context context, RetainedUpload shown,
                                                  long acceptedAt) throws IOException {
+        if(!Prefs.isYkaOfficialCollectorConfigured())
+            throw new IOException("Official diagnostic receiver is not configured");
         File directory = requirePrivateSession(context, shown.directory);
         String path = normalizedSessionPath(directory);
         synchronized(RETENTION_LOCK) {
@@ -303,14 +309,17 @@ public final class YkaUploadService extends Service {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        NotificationCompat.Builder notification = notification(
-                getString(R.string.yka_upload_notification_running));
         try {
-            if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                startForeground(FOREGROUND_NOTIFICATION_ID, notification.build(),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            else
-                startForeground(FOREGROUND_NOTIFICATION_ID, notification.build());
+            if(!foregroundStarted) {
+                NotificationCompat.Builder notification = notification(
+                        getString(R.string.yka_upload_notification_running)).setProgress(0, 0, true);
+                if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    startForeground(FOREGROUND_NOTIFICATION_ID, notification.build(),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                else
+                    startForeground(FOREGROUND_NOTIFICATION_ID, notification.build());
+                foregroundStarted = true;
+            }
         } catch(RuntimeException error) {
             // The pending bundle is already durable. OEM/background FGS policy must
             // leave it queued for an explicit retry instead of crashing the process.
@@ -414,6 +423,7 @@ public final class YkaUploadService extends Service {
                         @Override public void onInitializeAttempt(
                                 YkaCollectorEndpoint endpoint) throws IOException {
                             durableState.markEndpointCommitted(endpoint);
+                            updateUploadNotification(getString(R.string.yka_upload_connecting), -1);
                         }
 
                         @Override public void onInitializeCommitted(
@@ -423,6 +433,17 @@ public final class YkaUploadService extends Service {
 
                         @Override public void onNoEndpointCommitted() throws IOException {
                             durableState.clearBoundEndpoint();
+                        }
+
+                        @Override public void onUploadProgress(long confirmedBytes, long totalBytes) {
+                            int percent = (int)(100L * confirmedBytes / totalBytes);
+                            updateUploadNotification(getString(R.string.yka_upload_confirmed_progress,
+                                    percent, Utils.formatBytes(confirmedBytes),
+                                    Utils.formatBytes(totalBytes)), percent);
+                        }
+
+                        @Override public void onFinalizing() {
+                            updateUploadNotification(getString(R.string.yka_upload_waiting_receipt), -1);
                         }
                     };
             YkaUploadClient.Result result = new YkaUploadClient(
@@ -438,9 +459,8 @@ public final class YkaUploadService extends Service {
                         result.dailyLimit.remainingDailyUploads);
                 persistRateLimit(pending, limit);
                 recordRateLimitedDiagnostics(pending, limit);
-                String detail = "daily upload limit reached; retry_after_seconds="
-                        + limit.retryAfterSeconds;
-                tryNotifyFinished(getString(R.string.yka_upload_notification_failed, detail),
+                tryNotifyFinished(getString(R.string.yka_upload_retry_later,
+                                limit.retryAfterSeconds),
                         false, pending.directory());
                 return;
             }
@@ -461,9 +481,11 @@ public final class YkaUploadService extends Service {
             if(stopping) return;
             Log.e(TAG, "Online diagnostic upload failed: " + error);
             boolean retryable = false;
+            long retryAt = 0;
             if(pending != null) {
                 try {
                     pending.markFailed(error);
+                    retryAt = pending.retryAtEpochMillis();
                     retryable = pending.isRetryable();
                 }
                 catch(IOException stateError) {
@@ -480,8 +502,11 @@ public final class YkaUploadService extends Service {
             String detail = error instanceof YkaUploadHttpException
                     ? "HTTP " + ((YkaUploadHttpException) error).status
                     : error.getClass().getSimpleName();
-            tryNotifyFinished(getString(R.string.yka_upload_notification_failed,
-                    detail), false, retryable ? pending.directory() : null);
+            String message = retryable
+                    ? getString(R.string.yka_upload_interrupted, detail,
+                            DateFormat.getTimeInstance(DateFormat.MEDIUM).format(new Date(retryAt)))
+                    : getString(R.string.yka_upload_notification_failed, detail);
+            tryNotifyFinished(message, false, retryable ? pending.directory() : null);
         }
     }
 
@@ -622,13 +647,20 @@ public final class YkaUploadService extends Service {
                 .setOngoing(true);
     }
 
+    private void updateUploadNotification(String text, int percent) {
+        if(stopping) return;
+        NotificationCompat.Builder builder = notification(text)
+                .setProgress(100, Math.max(0, percent), percent < 0);
+        Utils.postNotification(this, FOREGROUND_NOTIFICATION_ID, builder.build());
+    }
+
     private void notifyFinished(String text, boolean success, @Nullable File retryDirectory) {
         NotificationManager manager = (NotificationManager) getSystemService(
                 Context.NOTIFICATION_SERVICE);
         if(manager == null) return;
         NotificationCompat.Builder notification = notification(text)
                 .setOngoing(false)
-                .setAutoCancel(true)
+                .setAutoCancel(retryDirectory == null)
                 .setOnlyAlertOnce(false)
                 .setPriority(success ? NotificationCompat.PRIORITY_HIGH
                         : NotificationCompat.PRIORITY_DEFAULT);

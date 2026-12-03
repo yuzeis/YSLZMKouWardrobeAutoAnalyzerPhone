@@ -1711,14 +1711,17 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         }
 
         YkaCollectorEndpoint endpoint;
+        boolean official = false;
         try {
-            Prefs.YkaRemoteCollectorSettings collector =
-                    Prefs.migrateYkaRemoteCollector(mPrefs);
+            Prefs.YkaRemoteCollectorSettings collector = Prefs.migrateYkaRemoteCollector(mPrefs);
+            official = Prefs.YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL.equals(collector.route);
             endpoint = new YkaCollectorEndpoint(collector.hostname, collector.port, false);
         } catch(RuntimeException invalidCollector) {
             new AlertDialog.Builder(this)
                     .setTitle(R.string.yka_upload_invalid_collector_title)
-                    .setMessage(R.string.yka_upload_invalid_collector_message)
+                    .setMessage(official && !Prefs.isYkaOfficialCollectorConfigured()
+                            ? R.string.yka_upload_official_unconfigured
+                            : R.string.yka_upload_invalid_collector_message)
                     .setPositiveButton(R.string.title_activity_settings, (dialog, whichButton) ->
                             startActivity(new Intent(this, SettingsActivity.class)))
                     .setNegativeButton(R.string.cancel_action, null)
@@ -1727,7 +1730,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             return;
         }
 
-        YkaUploadDisclosureDialog.show(this, endpoint.hostname(), endpoint.port(), null,
+        YkaUploadDisclosureDialog.show(this, endpoint.hostname(), endpoint.port(), official, null,
                 () -> doStartCaptureService(null, System.currentTimeMillis(),
                         endpoint.hostname(), endpoint.port()),
                 () -> mStartPressed = false);

@@ -2,6 +2,7 @@ package com.emanuelef.remote_capture.yka.upload;
 
 import android.app.Activity;
 import android.view.View;
+import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.TextView;
 
@@ -14,13 +15,31 @@ import com.emanuelef.remote_capture.R;
 public final class YkaUploadDisclosureDialog {
     private YkaUploadDisclosureDialog() { }
 
-    public static void show(Activity activity, String host, int port, @Nullable String sessionLabel,
-                            Runnable onAccept, Runnable onCancel) {
+    public static void show(Activity activity, String host, int port, boolean officialReceiver,
+                            @Nullable String sessionLabel, Runnable onAccept, Runnable onCancel) {
         View content = activity.getLayoutInflater().inflate(R.layout.yka_upload_disclosure, null);
         TextView target = content.findViewById(R.id.yka_upload_disclosure_target);
-        String destination = activity.getString(R.string.yka_upload_disclosure_destination,
-                host, Integer.toString(port));
-        target.setText(sessionLabel == null ? destination : destination + "\n\n" + sessionLabel);
+        String receiver = officialReceiver
+                ? activity.getString(R.string.yka_upload_disclosure_receiver,
+                        activity.getString(R.string.yka_official_diagnostic_service))
+                : activity.getString(R.string.yka_upload_disclosure_manual_receiver,
+                        host, Integer.toString(port));
+        target.setText(sessionLabel == null ? receiver : receiver + "\n\n" + sessionLabel);
+
+        if (officialReceiver) {
+            Button detailsToggle = content.findViewById(R.id.yka_upload_disclosure_details_toggle);
+            TextView details = content.findViewById(R.id.yka_upload_disclosure_details);
+            detailsToggle.setVisibility(View.VISIBLE);
+            detailsToggle.setOnClickListener(button -> {
+                boolean expanded = details.getVisibility() == View.VISIBLE;
+                details.setText(expanded ? null
+                        : activity.getString(R.string.yka_upload_disclosure_destination,
+                                host, Integer.toString(port)));
+                details.setVisibility(expanded ? View.GONE : View.VISIBLE);
+                detailsToggle.setText(expanded ? R.string.yka_upload_disclosure_show_details
+                        : R.string.yka_upload_disclosure_hide_details);
+            });
+        }
 
         CheckBox consent = content.findViewById(R.id.yka_upload_disclosure_consent);
         AlertDialog dialog = new AlertDialog.Builder(activity)

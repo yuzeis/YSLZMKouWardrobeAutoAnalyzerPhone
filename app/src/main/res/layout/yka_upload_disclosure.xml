@@ -20,6 +20,22 @@
             android:layout_marginBottom="8dp"
             android:textAppearance="@style/TextAppearance.AppCompat.Body1" />
 
+        <Button
+            android:id="@+id/yka_upload_disclosure_details_toggle"
+            style="@style/Widget.AppCompat.Button.Borderless"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/yka_upload_disclosure_show_details"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/yka_upload_disclosure_details"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:textAppearance="@style/TextAppearance.AppCompat.Body1"
+            android:visibility="gone" />
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

@@ -6,6 +6,7 @@ import android.content.res.XmlResourceParser;
 
 import androidx.test.core.app.ApplicationProvider;
 
+import com.emanuelef.remote_capture.BuildConfig;
 import com.emanuelef.remote_capture.R;
 
 import org.junit.Assert;
@@ -79,11 +80,14 @@ public class YkaNetworkSecurityConfigTest {
             }
         }
 
-        Assert.assertEquals(Set.of("diag.yslzm.nyarot.com"), domains);
+        String host = BuildConfig.YKA_COLLECTOR_HOST;
+        Set<String> expectedDomains = host == null ? Set.of() : Set.of(host);
+        Assert.assertTrue("collector trust must apply to exactly the build-configured domain",
+                expectedDomains.equals(domains));
         Assert.assertEquals("non-collector domains must use only the system CA store",
                 1, baseAnchorCount);
         Assert.assertEquals("collector domains must trust only the bundled CA",
-                1, collectorAnchorCount);
+                host == null ? 0 : 1, collectorAnchorCount);
     }
 
     @Test public void bundledCollectorCaIsARealPublicCaWithoutPrivateKeyMaterial() throws Exception {

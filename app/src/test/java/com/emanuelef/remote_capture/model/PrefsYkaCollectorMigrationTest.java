@@ -6,12 +6,16 @@ import android.content.SharedPreferences;
 import androidx.preference.PreferenceManager;
 import androidx.test.core.app.ApplicationProvider;
 
+import com.emanuelef.remote_capture.BuildConfig;
+
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+
+import java.util.Objects;
 
 @RunWith(RobolectricTestRunner.class)
 public class PrefsYkaCollectorMigrationTest {
@@ -146,7 +150,8 @@ public class PrefsYkaCollectorMigrationTest {
 
     private static void assertOfficial(Prefs.YkaRemoteCollectorSettings settings) {
         Assert.assertEquals("official", settings.route);
-        Assert.assertEquals("diag.yslzm.nyarot.com", settings.hostname);
-        Assert.assertEquals(443, settings.port);
+        Assert.assertTrue("migration must use the build configuration for the official host",
+                Objects.equals(BuildConfig.YKA_COLLECTOR_HOST, settings.hostname));
+        Assert.assertEquals(BuildConfig.YKA_COLLECTOR_HOST == null ? 0 : 443, settings.port);
     }
 }

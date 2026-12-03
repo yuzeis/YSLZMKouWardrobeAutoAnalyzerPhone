@@ -9,6 +9,11 @@ and implements the Android transport exactly:
 
 `init` requires `Idempotency-Key` plus matching JSON `idempotency_key`,
 `session_id`, `archive_size_bytes`, `archive_sha256`, and `manifest_sha256`.
+An incomplete response includes both `received_bytes` and `next_part`. A new
+upload starts at zero for both fields. A retry with the same installation token,
+idempotency key, and bundle returns the committed byte offset and the next chunk
+index for that upload ID. Use both values to resume. When all bytes are present,
+proceed to `finalize`. A completed upload replays `commit_ack`.
 Each chunk requires `X-YKA-Chunk-SHA256` and `X-YKA-Chunk-Offset`. `finalize`
 returns `case_code`, acknowledged `archive_sha256`, `manifest_sha256`, and
 `expires_at_epoch_ms=0` (no automatic expiry) only
@@ -71,7 +76,11 @@ compliance handling. Final cases are atomically published.
 ## TLS and deployment
 
 Provision `/etc/ykaphone-pcap/tls/server.crt`, `server.key`, and public `ca.crt`
-out-of-band. The collector preflight requires the `diag.yslzm.nyarot.com` DNS SAN.
+out-of-band. Set `YKAPCAP_TLS_SERVER_NAME` in the private
+`/etc/ykaphone-pcap/collector.env` to the DNS hostname configured in the Android
+client's HTTPS endpoint. Use a fully qualified ASCII DNS hostname without a trailing
+dot. The preflight requires an exact DNS SAN match, ignoring case, and verifies
+that the certificate and key match. The collector requires TLS 1.2 or later.
 Private keys must never enter this repository. `install.sh` refuses to enable the
 service without both files and masks the prior unauthenticated raw TCP socket.
 During an in-place deployment the installer renames any old receiver unit to a
@@ -84,7 +93,9 @@ the collector TLS directory, the installer refuses deployment; the CA signing
 key belongs only in offline custody.
 
 When using the bundled OpenSSL templates, create the root with `root-ca.cnf` and
-sign the leaf CSR with the `server_ext` section from `server-cert.cnf`. Deploy the
+copy `server-cert.cnf` into private deployment configuration. Replace the
+`collector.example.invalid` values in `CN` and `DNS.1` with the configured
+hostname, then sign the leaf CSR with the `server_ext` section. Deploy the
 leaf certificate, leaf private key, and public root certificate. The root
 must carry critical `CA:TRUE` and `keyCertSign,cRLSign` extensions; a bare
 `openssl req -x509` certificate without those extensions is rejected by strict
@@ -92,19 +103,23 @@ OpenSSL/Android trust validation. Only the public `ca.crt` is embedded in the
 client. Keep `ca.key` offline; only the leaf `server.key` belongs on the
 collector host.
 
-The Android client uploads to `https://diag.yslzm.nyarot.com:443`. Import
-`Caddyfile.example` as a site in the main Caddyfile. Caddy presents the
-provisioned private-CA leaf for `diag.yslzm.nyarot.com` and proxies the three upload routes to the HTTPS
-collector at `127.0.0.1:23406`. The upstream TLS connection verifies the leaf
-against `ca.crt` and checks `diag.yslzm.nyarot.com`. Other requests receive HTTP
+The Android client uses HTTPS on port 443. Copy `Caddyfile.example` into the
+private Caddy configuration and replace the example hostname in both the site
+address and `tls_server_name` with the configured name before importing it in
+the main Caddyfile. Caddy presents the provisioned private-CA leaf and proxies
+the three upload routes to the HTTPS collector at `127.0.0.1:23406`.
+The upstream TLS connection verifies the leaf against `ca.crt` and checks the
+configured hostname. Other requests receive HTTP
 404. Grant the Caddy service identity execute (traverse) access to
 `/etc/ykaphone-pcap` and `/etc/ykaphone-pcap/tls` and read access to `server.crt`,
 `server.key`, and `ca.crt` using file ACLs. Check those ACLs again after rotation
 before reloading Caddy.
 
 Use the bind and proxy settings in `collector.env.example` for
-`/etc/ykaphone-pcap/collector.env`, including on upgrades where `install.sh`
-preserves the existing file. `YKAPCAP_TRUST_LOOPBACK_PROXY=1` requires a numeric
+`/etc/ykaphone-pcap/collector.env`. Provision the TLS hostname there before
+running `install.sh`. On upgrade the installer preserves the existing file,
+so add the setting to older installations before restarting the collector.
+`YKAPCAP_TRUST_LOOPBACK_PROXY=1` requires a numeric
 loopback bind address. The collector code defaults to direct mode
 (`YKAPCAP_TRUST_LOOPBACK_PROXY=0`).
 `X-YKA-Install-Token` is required on init, chunk, and finalize. It must be a

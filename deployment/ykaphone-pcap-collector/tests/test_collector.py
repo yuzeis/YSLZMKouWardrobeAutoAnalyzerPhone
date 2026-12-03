@@ -22,6 +22,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import collector  # noqa: E402
 
+TEST_TLS_SERVER_NAME = "collector.example.invalid"
+TEST_ENV = {"YKAPCAP_TLS_SERVER_NAME": TEST_TLS_SERVER_NAME}
+
 
 class LocalSettings:
     pass
@@ -68,7 +71,7 @@ class CollectorTests(unittest.TestCase):
                 "dump_mode": "TCP_EXPORTER", "capture_interface": "@inet",
                 "ip_mode": "BOTH", "pcapng": True, "full_payload": True,
                 "dump_extensions": False, "max_dump_size": 268435456,
-                "collector_host": "diag.yslzm.nyarot.com", "collector_port": 443,
+                "collector_host": TEST_TLS_SERVER_NAME, "collector_port": 443,
                 "selected_packages": ["com.zulong.yslzm"],
             }),
             "game.json": encode({"installed_targets": [{
@@ -94,7 +97,7 @@ class CollectorTests(unittest.TestCase):
             "consent.json": encode({
                 "consent_scope": "complete_unredacted_yka_diagnostic_upload_v4",
                 "accepted": True, "accepted_at_epoch_ms": 1, "disclosure_version": 4,
-                "consented_primary_host": "diag.yslzm.nyarot.com", "consented_primary_port": 443,
+                "consented_primary_host": TEST_TLS_SERVER_NAME, "consented_primary_port": 443,
                 "consented_fallback_host": "", "consented_fallback_port": 0,
                 "capture_scope": {"scope": "selected_android_uid",
                                   "selected_packages": ["com.zulong.yslzm"]},
@@ -153,9 +156,9 @@ class CollectorTests(unittest.TestCase):
         manifest = self.sample_manifest(files, analysis_status, failure_reason)
         return self.pack(files, manifest)
 
-    def initialize(self, data: bytes, archive_hash: str, manifest_hash: str) -> dict:
+    def initialize(self, data: bytes, archive_hash: str, manifest_hash: str, *, token: str = "t" * 32) -> dict:
         body = {"idempotency_key": "idem_12345678", "session_id": "session_12345678", "archive_size_bytes": len(data), "archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
-        return self.store.initialize(body, {"Idempotency-Key": body["idempotency_key"], "X-YKA-Install-Token": "t" * 32})
+        return self.store.initialize(body, {"Idempotency-Key": body["idempotency_key"], "X-YKA-Install-Token": token})
 
     def test_https_api_lifecycle_with_hashes_and_commit_ack(self) -> None:
         data, archive_hash, manifest_hash = self.bundle(); init = self.initialize(data, archive_hash, manifest_hash)
@@ -253,7 +256,9 @@ class CollectorTests(unittest.TestCase):
             init = {"idempotency_key": "idem_12345678", "session_id": "session_12345678", "archive_size_bytes": len(data), "archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
             headers = {"Content-Type": "application/json", "Idempotency-Key": init["idempotency_key"], "X-YKA-Install-Token": "t" * 32}
             connection.request("POST", "/v1/uploads/init", json.dumps(init).encode(), headers)
-            response = connection.getresponse(); self.assertEqual(201, response.status); upload_id = json.loads(response.read())["upload_id"]
+            response = connection.getresponse(); self.assertEqual(201, response.status)
+            started = json.loads(response.read()); upload_id = started["upload_id"]
+            self.assertEqual((0, 0), (started["received_bytes"], started["next_part"]))
             connection.request("PUT", f"/v1/uploads/{upload_id}/chunks/0", data, {"Content-Type": "application/octet-stream", "X-YKA-Chunk-SHA256": hashlib.sha256(data).hexdigest(), "X-YKA-Chunk-Offset": "0", "X-YKA-Install-Token": "t" * 32})
             response = connection.getresponse(); self.assertEqual(200, response.status); response.read()
             connection.request("POST", f"/v1/uploads/{upload_id}/finalize", json.dumps({"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}).encode(), {"Content-Type": "application/json", "X-YKA-Install-Token": "t" * 32})
@@ -300,7 +305,7 @@ class CollectorTests(unittest.TestCase):
                 worker.join(timeout=2)
 
     def test_loopback_proxy_setting_requires_numeric_loopback_bind(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, TEST_ENV, clear=True):
             self.assertFalse(collector.Settings().trust_loopback_proxy)
             os.environ["YKAPCAP_TRUST_LOOPBACK_PROXY"] = "1"
             for host in ("0.0.0.0", "::", "localhost", "192.0.2.10", "::1%zone"):
@@ -441,14 +446,13 @@ class CollectorTests(unittest.TestCase):
 
     def test_settings_reject_storage_smaller_than_archive(self) -> None:
         with mock.patch.dict(os.environ, {
-            "YKAPCAP_MAX_ARCHIVE_BYTES": "10",
-            "YKAPCAP_MAX_STORAGE_BYTES": "9",
-        }, clear=False):
-            with self.assertRaises(collector.ApiError):
+            **TEST_ENV, "YKAPCAP_MAX_STORAGE_BYTES": str(128 * 1024 * 1024 - 1),
+        }, clear=True):
+            with self.assertRaisesRegex(collector.ApiError, "max storage cannot be smaller"):
                 collector.Settings()
 
     def test_default_limits_bound_one_128_mib_diagnostic_bundle(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, TEST_ENV, clear=True):
             settings = collector.Settings()
         self.assertEqual(128 * 1024 * 1024, settings.max_archive_bytes)
         self.assertEqual(128 * 1024 * 1024, settings.max_uncompressed_bytes)
@@ -468,14 +472,14 @@ class CollectorTests(unittest.TestCase):
                 ("YKAPCAP_MAX_MANIFEST_BYTES", 1024 * 1024 + 1),
                 ("YKAPCAP_MAX_ARCHIVE_ENTRIES", 65)):
             with self.subTest(name=name), mock.patch.dict(
-                    os.environ, {name: str(value)}, clear=False):
+                    os.environ, {**TEST_ENV, name: str(value)}, clear=True):
                 with self.assertRaises(collector.ApiError):
                     collector.Settings()
 
     def test_settings_reject_non_decimal_integer_text(self) -> None:
         for value in ("", "not-a-number", "+1", "1.5"):
             with self.subTest(value=value), mock.patch.dict(
-                    os.environ, {"YKAPCAP_MAX_ARCHIVE_BYTES": value}, clear=False):
+                    os.environ, {**TEST_ENV, "YKAPCAP_MAX_ARCHIVE_BYTES": value}, clear=True):
                 with self.assertRaisesRegex(collector.ApiError,
                                             "YKAPCAP_MAX_ARCHIVE_BYTES"):
                     collector.Settings()
@@ -490,7 +494,7 @@ class CollectorTests(unittest.TestCase):
                     "pool_catalog"):
             config[key] = builtin[key]
         config_raw = json.dumps(config, ensure_ascii=False, indent=2).encode()
-        with mock.patch.dict(os.environ, {}, clear=True):
+        with mock.patch.dict(os.environ, TEST_ENV, clear=True):
             production = collector.Settings()
         self.assertGreater(len(config_raw), production.max_manifest_bytes)
         self.assertLess(len(config_raw), production.max_metadata_json_bytes)
@@ -804,6 +808,47 @@ class CollectorTests(unittest.TestCase):
     def test_idempotency_replay_returns_same_upload(self) -> None:
         data, archive_hash, manifest_hash = self.bundle(); first = self.initialize(data, archive_hash, manifest_hash); second = self.initialize(data, archive_hash, manifest_hash)
         self.assertEqual(first["upload_id"], second["upload_id"])
+        for response in (first, second):
+            self.assertEqual((0, 0), (response["received_bytes"], response["next_part"]))
+
+    def test_init_replays_committed_offsets_for_the_same_upload(self) -> None:
+        data, archive_hash, manifest_hash = self.bundle()
+        self.settings.chunk_bytes = len(data) // 6 + 4
+        first = self.initialize(data, archive_hash, manifest_hash)
+        upload_id = first["upload_id"]
+        headers = {"X-YKA-Install-Token": "t" * 32}
+        chunk_size = first["chunk_size_bytes"]
+        offset = 0
+        for index, size in enumerate((chunk_size - 1, chunk_size, chunk_size, chunk_size, chunk_size)):
+            chunk = data[offset:offset + size]
+            self.store.put_chunk(upload_id, index, offset, chunk, hashlib.sha256(chunk).hexdigest(), headers)
+            offset += size
+
+        archive = self.settings.parts / upload_id / "archive.zip.part"
+        with archive.open("ab") as output:
+            output.write(data[offset:offset + 1])
+        self.store = collector.Store(self.settings)
+
+        replay = self.initialize(data, archive_hash, manifest_hash)
+        self.assertEqual(upload_id, replay["upload_id"])
+        self.assertEqual((5 * chunk_size - 1, 5), (replay["received_bytes"], replay["next_part"]))
+        with self.assertRaisesRegex(collector.ApiError, "idempotency key was reused"):
+            self.initialize(data, "0" * 64, manifest_hash)
+        other = self.initialize(data, archive_hash, manifest_hash, token="u" * 32)
+        self.assertNotEqual(upload_id, other["upload_id"])
+        self.assertEqual((0, 0), (other["received_bytes"], other["next_part"]))
+
+        last_chunk = data[offset:]
+        self.assertGreater(len(last_chunk), 0)
+        self.assertLess(len(last_chunk), chunk_size)
+        self.store.put_chunk(upload_id, 5, offset, last_chunk, hashlib.sha256(last_chunk).hexdigest(), headers)
+        received = self.initialize(data, archive_hash, manifest_hash)
+        self.assertEqual(upload_id, received["upload_id"])
+        self.assertEqual((len(data), 6), (received["received_bytes"], received["next_part"]))
+        self.assertNotIn("commit_ack", received)
+        body = {"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
+        ack = self.store.finalize(upload_id, body, headers)
+        self.assertEqual(archive_hash, ack["archive_sha256"])
 
     def test_completed_idempotency_replay_returns_same_ack_without_new_quota(self) -> None:
         data, archive_hash, manifest_hash = self.bundle()
@@ -818,6 +863,8 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(first["upload_id"], replay["upload_id"])
         self.assertTrue(replay["completed"])
         self.assertEqual(ack, replay["commit_ack"])
+        self.assertNotIn("received_bytes", replay)
+        self.assertNotIn("next_part", replay)
         restarted.put_chunk(first["upload_id"], 0, 0, data, hashlib.sha256(data).hexdigest(), headers)
         self.assertEqual(ack, restarted.finalize(first["upload_id"], {"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}, headers))
 
@@ -934,12 +981,28 @@ class CollectorTests(unittest.TestCase):
 
         second = self.initialize(data, archive_hash, manifest_hash)
         self.assertNotEqual(first["upload_id"], second["upload_id"])
+        self.assertEqual((0, 0), (second["received_bytes"], second["next_part"]))
         quota = collector.read_json(self.settings.state / "quota.json", {})
         identity = hashlib.sha256(("t" * 32).encode()).hexdigest()
         entry = quota["days"][collector.utc_day()][identity]
         self.assertEqual(1, entry["sessions"])
         self.assertEqual(len(data), entry["bytes"])
         self.assertEqual({second["upload_id"]: len(data)}, entry["reservations"])
+
+    def test_init_does_not_resume_retention_marked_upload(self) -> None:
+        self.settings.daily_sessions = 2
+        data, archive_hash, manifest_hash = self.bundle()
+        upload_id = self.initialize(data, archive_hash, manifest_hash)["upload_id"]
+        headers = {"X-YKA-Install-Token": "t" * 32}
+        self.store.put_chunk(upload_id, 0, 0, data, hashlib.sha256(data).hexdigest(), headers)
+        part = self.settings.parts / upload_id
+        collector.atomic_json(part / "retention.json", {"reason": "interrupted_retention"})
+
+        replay = self.initialize(data, archive_hash, manifest_hash)
+        self.assertNotEqual(upload_id, replay["upload_id"])
+        self.assertEqual((0, 0), (replay["received_bytes"], replay["next_part"]))
+        self.assertFalse(part.exists())
+        self.assertEqual(data, (self.settings.retained / upload_id / "archive.zip.part").read_bytes())
 
     def test_cleanup_corrupt_state_does_not_abort_and_releases_quota(self) -> None:
         data, archive_hash, manifest_hash = self.bundle()
@@ -1110,25 +1173,53 @@ class CollectorTests(unittest.TestCase):
         settings = LocalSettings(); settings.root = self.root; settings.parts = self.root / "parts"; settings.cases = self.root / "cases"; settings.retained = self.root / "retained"; settings.state = self.root / "state"; settings.cert = self.root / "missing.crt"; settings.key = self.root / "missing.key"; settings.min_free_bytes = 0
         with self.assertRaises(collector.ApiError): collector.prepare(settings)
 
+    def test_tls_server_name_is_required(self) -> None:
+        for environment in ({}, {"YKAPCAP_TLS_SERVER_NAME": ""}):
+            with self.subTest(environment=environment), mock.patch.dict(os.environ, environment, clear=True):
+                with self.assertRaisesRegex(collector.ApiError, "YKAPCAP_TLS_SERVER_NAME is required"):
+                    collector.Settings()
+
+    def test_tls_server_name_validates_dns_hostname(self) -> None:
+        for name in (
+                "localhost", "127.0.0.1", "::1", "collector.123", "https://collector.example.invalid",
+                "collector.example.invalid:443", "collector.example.invalid/path", "*.example.invalid",
+                " collector.example.invalid", "collector.example.invalid\n", "collector.example.invalid.",
+                "collector..invalid", "-collector.example.invalid", "collector-.example.invalid",
+                "collector_node.example.invalid", "tést.example.invalid",
+                f"{'a' * 64}.invalid", ".".join(["a" * 63] * 4)):
+            with self.subTest(name=name), mock.patch.dict(
+                    os.environ, {"YKAPCAP_TLS_SERVER_NAME": name}, clear=True):
+                with self.assertRaisesRegex(collector.ApiError, "invalid YKAPCAP_TLS_SERVER_NAME"):
+                    collector.Settings()
+
+    def test_tls_server_name_normalizes_case(self) -> None:
+        with mock.patch.dict(os.environ, {"YKAPCAP_TLS_SERVER_NAME": "1-Collector.Example.INVALID"}, clear=True):
+            self.assertEqual("1-collector.example.invalid", collector.Settings().tls_server_name)
+
     def _tls_settings(self) -> LocalSettings:
         settings = LocalSettings(); settings.root = self.root; settings.parts = self.root / "tls-parts"; settings.cases = self.root / "tls-cases"; settings.retained = self.root / "tls-retained"; settings.state = self.root / "tls-state"
         settings.cert = self.root / "server.crt"; settings.key = self.root / "server.key"; settings.min_free_bytes = 0; settings.port = 23406
+        settings.tls_server_name = TEST_TLS_SERVER_NAME
         settings.cert.write_bytes(b"certificate"); settings.key.write_bytes(b"private-key")
         return settings
 
-    def test_tls_preflight_rejects_legacy_sans(self) -> None:
+    def test_tls_preflight_requires_exact_dns_san(self) -> None:
         settings = self._tls_settings()
-        certificate = {"subjectAltName": [("DNS", "m5.ctymc.cn"), ("DNS", "by.ctymc.cn")]}
+        certificate = {
+            "subject": ((("commonName", TEST_TLS_SERVER_NAME),),),
+            "subjectAltName": [("DNS", "old-collector.example.invalid"), ("DNS", "*.example.invalid")],
+        }
         with mock.patch.object(ssl.SSLContext, "load_cert_chain"), mock.patch.object(collector.ssl._ssl, "_test_decode_cert", return_value=certificate):
-            with self.assertRaisesRegex(collector.ApiError, r"SAN must include diag\.yslzm\.nyarot\.com"):
+            with self.assertRaisesRegex(collector.ApiError, "SAN must include the DNS name in YKAPCAP_TLS_SERVER_NAME"):
                 collector.prepare(settings)
 
-    def test_tls_preflight_accepts_matching_key_and_diag_san(self) -> None:
+    def test_tls_preflight_accepts_matching_key_and_dns_san(self) -> None:
         settings = self._tls_settings()
-        certificate = {"subjectAltName": [("DNS", "diag.yslzm.nyarot.com")]}
+        certificate = {"subjectAltName": [("DNS", TEST_TLS_SERVER_NAME.upper())]}
         with mock.patch.object(ssl.SSLContext, "load_cert_chain") as load_chain, mock.patch.object(collector.ssl._ssl, "_test_decode_cert", return_value=certificate):
             context = collector.prepare(settings)
         self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(ssl.TLSVersion.TLSv1_2, context.minimum_version)
         load_chain.assert_called_once_with(settings.cert, settings.key)
 
     def test_tls_preflight_rejects_nonstandard_https_port(self) -> None:

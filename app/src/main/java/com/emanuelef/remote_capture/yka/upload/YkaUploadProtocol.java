@@ -34,6 +34,9 @@ public final class YkaUploadProtocol {
         public final long remainingDailyUploads;
         public final boolean completed;
         public final FinalizeResponse commitAck;
+        public final long receivedBytes;
+        public final int nextPart;
+        private final boolean hasResumePosition;
 
         public InitializeResponse(String uploadId, int chunkSizeBytes, long remainingDailyUploads) {
             this(uploadId, chunkSizeBytes, remainingDailyUploads, false, null);
@@ -41,6 +44,24 @@ public final class YkaUploadProtocol {
 
         public InitializeResponse(String uploadId, int chunkSizeBytes, long remainingDailyUploads,
                                    boolean completed, FinalizeResponse commitAck) {
+            this(uploadId, chunkSizeBytes, remainingDailyUploads, completed, commitAck, 0, 0, false);
+        }
+
+        public InitializeResponse(String uploadId, int chunkSizeBytes, long remainingDailyUploads,
+                                  long receivedBytes, int nextPart) {
+            this(uploadId, chunkSizeBytes, remainingDailyUploads, false, null, receivedBytes, nextPart);
+        }
+
+        public InitializeResponse(String uploadId, int chunkSizeBytes, long remainingDailyUploads,
+                                  boolean completed, FinalizeResponse commitAck,
+                                  long receivedBytes, int nextPart) {
+            this(uploadId, chunkSizeBytes, remainingDailyUploads, completed, commitAck,
+                    receivedBytes, nextPart, true);
+        }
+
+        private InitializeResponse(String uploadId, int chunkSizeBytes, long remainingDailyUploads,
+                                   boolean completed, FinalizeResponse commitAck,
+                                   long receivedBytes, int nextPart, boolean hasResumePosition) {
             this.uploadId = nonEmpty(uploadId, "uploadId");
             this.chunkSizeBytes = requireChunkSizeBytes(chunkSizeBytes);
             this.remainingDailyUploads = remainingDailyUploads;
@@ -48,6 +69,19 @@ public final class YkaUploadProtocol {
                 throw new IllegalArgumentException("completed initialize response requires commit ACK");
             this.completed = completed;
             this.commitAck = commitAck;
+            if(receivedBytes < 0 || nextPart < 0 || (receivedBytes == 0) != (nextPart == 0)
+                    || nextPart > receivedBytes
+                    || receivedBytes > (long) nextPart * MAX_CHUNK_SIZE_BYTES)
+                throw new IllegalArgumentException("invalid initialize resume position");
+            this.receivedBytes = receivedBytes;
+            this.nextPart = nextPart;
+            this.hasResumePosition = hasResumePosition;
+        }
+
+        void requireResumePositionForArchive(long archiveSizeBytes) {
+            if(receivedBytes > archiveSizeBytes
+                    || (completed && hasResumePosition && receivedBytes != archiveSizeBytes))
+                throw new IllegalArgumentException("initialize resume position does not match archive bounds");
         }
     }
 

@@ -35,13 +35,13 @@ public class HttpsYkaUploadSecurityTest {
             return connection;
         }, TOKEN);
 
-        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
+        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("official-collector.example.test", 443, false);
         YkaUploadProtocol.InitializeResponse response = transport.initialize(endpoint,
                 initializeRequest("idem-1", "session-1"));
 
         FakeHttpsConnection connection = opened.get();
         Assert.assertEquals("UP-1", response.uploadId);
-        Assert.assertEquals("https://diag.yslzm.nyarot.com:443/v1/uploads/init", connection.getURL().toString());
+        Assert.assertEquals("https://official-collector.example.test:443/v1/uploads/init", connection.getURL().toString());
         Assert.assertEquals("POST", connection.getRequestMethod());
         Assert.assertFalse(connection.getInstanceFollowRedirects());
         Assert.assertEquals(TOKEN, connection.getRequestProperty("X-YKA-Install-Token"));
@@ -54,14 +54,14 @@ public class HttpsYkaUploadSecurityTest {
     }
 
     @Test public void rejectsFactoryThatChangesSchemeOrHostnameBeforeTls() throws Exception {
-        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
+        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("official-collector.example.test", 443, false);
         YkaUploadProtocol.InitializeRequest request = initializeRequest("idem-2", "session-2");
 
         assertIOException(() -> new HttpsYkaUploadTransport(
                 ignored -> new FakeHttpsConnection(new URL("https://evil.example/v1/uploads/init"), 200, "{}"),
                 TOKEN).initialize(endpoint, request), "host changed");
         assertIOException(() -> new HttpsYkaUploadTransport(
-                ignored -> new FakeHttpsConnection(new URL("http://diag.yslzm.nyarot.com/v1/uploads/init"), 200, "{}"),
+                ignored -> new FakeHttpsConnection(new URL("http://official-collector.example.test/v1/uploads/init"), 200, "{}"),
                 TOKEN).initialize(endpoint, request), "not HTTPS");
     }
 
@@ -86,13 +86,13 @@ public class HttpsYkaUploadSecurityTest {
     }
 
     @Test public void strictVerifierRejectsAnyHostnameOtherThanEndpoint() {
-        HostnameVerifier delegate = (hostname, session) -> "diag.yslzm.nyarot.com".equals(hostname);
+        HostnameVerifier delegate = (hostname, session) -> "official-collector.example.test".equals(hostname);
         HostnameVerifier verifier = new HttpsYkaUploadTransport.StrictHostnameVerifier(
-                "diag.yslzm.nyarot.com", delegate);
+                "official-collector.example.test", delegate);
 
-        Assert.assertTrue(verifier.verify("diag.yslzm.nyarot.com", null));
+        Assert.assertTrue(verifier.verify("official-collector.example.test", null));
         Assert.assertFalse(verifier.verify("by.ctymc.cn", null));
-        Assert.assertFalse(verifier.verify("child.diag.yslzm.nyarot.com", null));
+        Assert.assertFalse(verifier.verify("child.official-collector.example.test", null));
         Assert.assertFalse(verifier.verify("evil.example", null));
     }
 

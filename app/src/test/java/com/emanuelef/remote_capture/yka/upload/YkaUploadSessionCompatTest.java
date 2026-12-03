@@ -168,8 +168,8 @@ public class YkaUploadSessionCompatTest {
         CaptureSettings settings = new CaptureSettings(context,
                 PreferenceManager.getDefaultSharedPreferences(context));
         settings.dump_mode = Prefs.DumpMode.TCP_EXPORTER;
-        settings.collector_address = Prefs.YKA_REMOTE_COLLECTOR_HOST;
-        settings.collector_port = Prefs.YKA_REMOTE_COLLECTOR_PORT;
+        settings.collector_address = "collector.example.test";
+        settings.collector_port = 443;
         settings.app_filter = new HashSet<>(Collections.singleton(context.getPackageName()));
         YkaUploadConsent.bind(settings, System.currentTimeMillis(),
                 settings.collector_address, settings.collector_port, "", 0,

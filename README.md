@@ -21,7 +21,7 @@ https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer
 
 设置中的“YKA 兼容模式”默认开启：已捕获到真实衣柜证据时，冲突项采用最后一次成功解析的值，缺失项在导出层填 `0`；账号冲突、目录不兼容或协议不可读仍会拒绝导出。
 
-从 Ver1.7.0-beta5 起，官方诊断包接收地址为 `diag.yslzm.nyarot.com:443`。选择「上传到服务器」后，确认框会列出本次接收地址。升级前留有完整待传包的用户，可以打开侧栏「YKA 错误日志」，点击「确认向新服务器上传待传包」，逐份确认后取回案例编号。
+选择「上传到服务器」后，确认框会说明接收方和要发送的数据。官方诊断服务可展开查看地址，手动指定的地址直接显示。上传通知会显示服务器已接收的比例和大小。分片传完后还需等待校验，手机收到案例编号即表示上传完成。上传中断时，可以通过通知或重新打开应用重试同一个待传包。升级前留有旧线路待传包的用户，可以在侧栏「YKA 错误日志」中逐份确认接收方后重试。
 
 默认“无转储”只在本机边捕获边解析，成功后断开 VPN，不保留 PCAP。“PCAP 文件”会把所选 Android UID 的原始 PCAPNG 写入 Downloads。“上传到服务器”只在用户另行勾选当次风险告知后启用，会上传完整且不脱敏的 PCAPNG、设备/游戏/配置身份、协议帧、日志和异常；分析成功包还包含原始 canonical JSON 与 C2 Base64 导入码，分析失败包明确记录失败原因且不伪造这两项结果。上传完成后，应用会持久显示服务器分配的 `YKA-...` 名称、大小、时间、剩余次数和 SHA-256，并允许经校验后复制该名称。其中可能含有隐私信息，仅应在需要作者协助时使用。单个上传 ZIP 与未压缩内容均不超过 128 MiB，其中 PCAPNG 最多 112 MiB，其余文件（含清单）合计保留 16 MiB；超限会明确失败而不会静默裁剪诊断证据。客户端未完成会话不再按固定时长清理，但仍受应用私有存储容量上限约束；服务器已接收分片和完成诊断包不设置 24/72 小时自动到期，维护人员仍可按容量、合规或故障处理需要管理数据。用户不能通过 APP、单次码或接口删除服务器数据。
 
@@ -55,6 +55,8 @@ Windows 下可运行：
 .\gradlew.bat testStandardDebugUnitTest testStandardReleaseUnitTest
 .\gradlew.bat lintStandardRelease assembleStandardRelease
 ```
+
+自行构建时可在未纳入 Git 的 `local.properties` 中设置 `yka.collector.host`，或传入 Gradle 属性 `-PykaCollectorHost=collector.example.invalid` 并替换为自己的接收域名。接收方证书须与应用内的诊断 CA 匹配。省略此设置时，官方诊断线路不可用，本机抓包和导出仍可使用。
 
 公开测试使用仓库中的合成数据。发布验收时为单测命令加上 `"-Dyka.integration.requireEvidence=true"`，缺少所需私有历史样本会使测试失败。需要三端逐字节比对时，用 `python tools/make_cross_cases.py cases.json` 生成用例，将同一个文件交给 `node sdk/miniprogram/dev/run_cases.js cases.json`，并为 Gradle 单测加上 `"-Dyka.c2.cases=cases.json"`。
 

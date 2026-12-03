@@ -7,6 +7,21 @@ if (ykaAsciiBuildRoot != null) {
     layout.buildDirectory.set(file("${ykaAsciiBuildRoot}/app"))
 }
 
+def ykaCollectorHost = providers.gradleProperty('ykaCollectorHost').orElse(
+        providers.fileContents(rootProject.layout.projectDirectory.file('local.properties')).asText.map { contents ->
+            def properties = new Properties()
+            properties.load(new StringReader(contents))
+            properties.getProperty('yka.collector.host', '')
+        }).getOrElse('')
+def dnsLabel = /[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?/
+def topLevelLabel = /[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?/
+if (ykaCollectorHost && (ykaCollectorHost.length() > 253
+        || !(ykaCollectorHost ==~ /(?:${dnsLabel}\.)+${topLevelLabel}/))) {
+    throw new GradleException('The official diagnostic collector must be an ASCII fully qualified DNS hostname. '
+            + 'Set yka.collector.host in local.properties or pass -PykaCollectorHost.')
+}
+ykaCollectorHost = ykaCollectorHost.toLowerCase(Locale.ROOT)
+
 android {
     ndkVersion "28.2.13676358"
 
@@ -15,8 +30,9 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10705
-        versionName "Ver1.7.0-beta5-Gratwanderung"
+        versionCode 10706
+        versionName "Ver1.7.0-beta6-Gratwanderung"
+        buildConfigField 'String', 'YKA_COLLECTOR_HOST', ykaCollectorHost ? '"' + ykaCollectorHost + '"' : 'null'
 
         // only include full translations
         // NOTE: keep in sync with locales_config.xml
@@ -112,6 +128,39 @@ android {
         }
     }
     namespace 'com.emanuelef.remote_capture'
+}
+
+abstract class GenerateYkaNetworkSecurityConfig extends DefaultTask {
+    @Input abstract Property<String> getCollectorHost()
+
+    @InputFile @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getTemplateFile()
+
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void generate() {
+        def host = collectorHost.get()
+        def domainConfig = host ? """\
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">${host}</domain>
+        <trust-anchors>
+            <certificates src="@raw/yka_collector_ca" />
+        </trust-anchors>
+    </domain-config>""" : ''
+        def output = outputDirectory.file('xml/network_security_config.xml').get().asFile
+        output.parentFile.mkdirs()
+        output.setText(templateFile.get().asFile.getText('UTF-8')
+                .replace('    <!-- YKA_COLLECTOR_DOMAIN_CONFIG -->', domainConfig), 'UTF-8')
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def generatedConfig = tasks.register("generate${variant.name.capitalize()}YkaNetworkSecurityConfig",
+            GenerateYkaNetworkSecurityConfig) { task ->
+        task.collectorHost.set(ykaCollectorHost)
+        task.templateFile.set(layout.projectDirectory.file('src/main/network_security_config.xml'))
+    }
+    variant.sources.res.addGeneratedSourceDirectory(generatedConfig) { it.outputDirectory }
 }
 
 // Build zstd JNI for the host platform (needed by unit tests)
