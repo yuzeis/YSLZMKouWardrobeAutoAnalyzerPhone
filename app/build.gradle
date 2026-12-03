@@ -30,8 +30,8 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10706
-        versionName "Ver1.7.0-beta6-Gratwanderung"
+        versionCode 10707
+        versionName "Ver1.7.0-rc1-Gratwanderung"
         buildConfigField 'String', 'YKA_COLLECTOR_HOST', ykaCollectorHost ? '"' + ykaCollectorHost + '"' : 'null'
 
         // only include full translations

@@ -1,111 +1,102 @@
-<!doctype html>
-<!-- SPDX-License-Identifier: GPL-3.0-or-later. YKA 资产页布局参考 tulis123 的 PR #1 原型。 -->
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <title>YKA 资产页</title>
-  <link rel="stylesheet" href="/yka/style.css">
-  <script src="/yka/app.js" defer></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YKA 资产页</title>
+<link rel="stylesheet" href="/yka/style.css">
 </head>
 <body>
-  <header class="top">
-    <div class="wrap masthead">
-      <div>
-        <h1>YKA 资产页</h1>
-        <p id="metadata" class="metadata" hidden></p>
-      </div>
-      <button type="button" id="theme" aria-label="切换深色主题" aria-pressed="false">深色</button>
-    </div>
+<div class="wrap">
+  <header class="bar">
+    <div class="brand">YKA <span>资产页</span></div>
+    <div class="meta" id="meta"></div>
+    <button class="themebtn" id="themeBtn">深色</button>
   </header>
 
-  <main class="wrap content">
-    <section id="notice" class="notice" role="status" aria-live="polite">
-      <p id="notice-text">正在读取资产数据…</p>
-      <button type="button" id="retry" hidden>重试</button>
-    </section>
+  <p class="hint" id="notice" role="status">正在读取资产数据…</p>
+  <button class="chip" type="button" id="retryLoad" hidden>重试</button>
 
-    <div id="report" hidden>
-      <nav class="overview" aria-label="资产分类">
-        <button type="button" class="summary" data-view="wardrobe" aria-controls="entries" aria-pressed="true">
-          <span>时装</span><strong id="wardrobe-summary">—</strong><small id="wardrobe-detail"></small>
-        </button>
-        <button type="button" class="summary" data-view="suits" aria-controls="entries" aria-pressed="false">
-          <span>套装</span><strong id="suits-summary">—</strong><small id="suits-detail"></small>
-        </button>
-        <button type="button" class="summary" data-view="pools" aria-controls="entries" aria-pressed="false">
-          <span>卡池</span><strong id="pools-summary">—</strong><small id="pools-detail"></small>
-        </button>
-        <button type="button" class="summary" data-view="gifts" aria-controls="entries" aria-pressed="false">
-          <span>礼包</span><strong id="gifts-summary">—</strong><small id="gifts-detail"></small>
-        </button>
-        <button type="button" class="summary" data-view="scenes" aria-controls="entries" aria-pressed="false">
-          <span>场景</span><strong id="scenes-summary">—</strong><small id="scenes-detail"></small>
-        </button>
-        <button type="button" class="summary" data-view="photos" aria-controls="entries" aria-pressed="false">
-          <span>拍照</span><strong id="photos-summary">—</strong><small id="photos-detail"></small>
-        </button>
-      </nav>
+  <main id="report" hidden>
+  <nav class="tabs" id="tabs"></nav>
 
-      <section class="panel" id="entries" aria-labelledby="entries-title">
-        <div class="panel-heading">
-          <div>
-            <h2 id="entries-title">时装</h2>
-            <p id="coverage"></p>
-          </div>
-          <button type="button" id="export-toggle" aria-controls="export" aria-expanded="false">导出列表</button>
-        </div>
-        <div class="filters">
-          <label class="search">搜索
-            <input type="search" id="search" maxlength="80" placeholder="名称或 ID" autocomplete="off">
-          </label>
-          <label>分类
-            <select id="category"><option value="">全部</option></select>
-          </label>
-          <label>状态
-            <select id="state"><option value="">全部</option></select>
-          </label>
-        </div>
-        <div class="table-wrap">
-          <table aria-labelledby="entries-title">
-            <thead><tr><th scope="col">名称</th><th scope="col">分类</th><th scope="col">记录</th></tr></thead>
-            <tbody id="rows"></tbody>
-          </table>
-        </div>
-        <p id="no-rows" class="empty">没有匹配的记录</p>
-        <div class="paging" id="paging" hidden>
-          <button type="button" id="previous">上一页</button>
-          <p id="range" aria-live="polite"></p>
-          <button type="button" id="next">下一页</button>
-        </div>
-      </section>
-
-      <section class="panel export" id="export" aria-labelledby="export-title" hidden>
-        <div class="panel-heading">
-          <div><h2 id="export-title">导出当前列表</h2><p>导出包含筛选后的所有页。</p></div>
-          <div class="actions">
-            <button type="button" id="copy">复制文本</button>
-            <button type="button" id="save">保存 .txt</button>
-          </div>
-        </div>
-        <label class="visually-hidden" for="export-text">导出预览</label>
-        <textarea id="export-text" rows="6" readonly spellcheck="false"></textarea>
-        <p class="feedback" id="download-hint" hidden>微信内可复制文本。保存文件请用系统浏览器打开此页。</p>
-        <p class="feedback" id="export-feedback" role="status" aria-live="polite"></p>
-      </section>
-
-      <section class="panel code" id="code" aria-labelledby="code-title" hidden>
-        <div class="panel-heading">
-          <div><h2 id="code-title">C2 导入码</h2><p>分享者已允许复制导入码。</p></div>
-          <button type="button" id="copy-code">复制 C2</button>
-        </div>
-        <label class="visually-hidden" for="code-text">C2 导入码</label>
-        <textarea id="code-text" rows="3" readonly spellcheck="false"></textarea>
-        <p class="feedback" id="code-feedback" role="status" aria-live="polite"></p>
-      </section>
+  <section id="v-overview">
+    <div class="grid" id="cards"></div>
+    <div class="split">
+      <div class="panel"><h3>状态分布</h3><div id="stateBox"></div></div>
+      <div class="panel"><h3>拍照资源</h3><div id="photoTop"></div></div>
     </div>
+  </section>
+
+  <section id="v-pool" class="hide">
+    <div class="panel">
+      <h3>卡池 <em id="poolTotal"></em></h3>
+      <div class="chips" id="poolChips"></div>
+      <div class="chips" id="stateChips"></div>
+      <div class="chips" id="starChips"></div>
+      <table>
+        <thead><tr><th>名称</th><th>分类</th><th>套装（星级 · 状态）</th><th class="num">抽数</th><th>状态</th></tr></thead>
+        <tbody id="poolBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+
+  <section id="v-gift" class="hide">
+    <div class="panel">
+      <h3>礼包 <em id="giftTotal"></em></h3>
+      <div class="chips" id="giftKindChips"></div>
+      <div class="chips" id="giftOwnChips"></div>
+      <table>
+        <thead><tr><th>活动</th><th>单品</th><th>部位</th><th>星级</th><th>拥有</th></tr></thead>
+        <tbody id="giftBody"></tbody>
+      </table>
+    </div>
+  </section>
+  <section id="v-scene" class="hide">
+    <div class="panel">
+      <h3>场景 <em id="sceneTotal"></em></h3>
+      <div class="chips" id="sceneWayChips"></div>
+      <div class="chips" id="sceneStateChips"></div>
+      <table><thead><tr><th>场景</th><th>类别</th><th>获取途径</th></tr></thead><tbody id="sceneBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="v-photo" class="hide">
+    <div class="panel">
+      <h3>拍照资源</h3>
+      <table><thead><tr><th>类别</th><th class="num">总数</th><th class="num">已拥有</th><th class="num">未拥有</th><th class="num">收集率</th></tr></thead><tbody id="photoBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="v-export" class="hide">
+    <div class="panel">
+      <h3>导出纯文本</h3>
+      <div class="chips" id="tplRow"></div>
+      <div class="grp"><div class="chips" id="expSecs"></div></div>
+      <div class="grp"><div class="chips" id="expTypes"></div></div>
+      <div class="grp"><div class="chips" id="expStates"></div></div>
+      <div class="grp"><div class="chips" id="expStars"></div></div>
+      <div class="grp"><div class="chips" id="expWays"></div></div>
+      <div class="grp"><div class="chips" id="expOwns"></div></div>
+      <div class="grp"><div class="chips" id="expOpts"></div></div>
+      <button class="trash" id="btnClear" title="清除所有勾选">🗑</button>
+      <button class="btn solid" id="btnGen">生成</button>
+      <button class="btn" id="btnCopy">复制</button>
+      <button class="btn" id="btnSave">下载 .txt</button>
+      <textarea id="expOut" spellcheck="false" placeholder="生成后在这里预览"></textarea>
+    </div>
+    <div class="panel" id="sharedCode" hidden>
+      <h3><label for="codeText">C2 导入码</label></h3>
+      <textarea id="codeText" rows="3" readonly spellcheck="false"></textarea>
+      <button class="btn" type="button" id="copyCode">复制 C2</button>
+      <span class="hint" id="copyCodeStatus" role="status"></span>
+    </div>
+  </section>
   </main>
-  <footer class="wrap footer">页面原型由 tulis123 提供 · GPLv3 或更高版本 <a id="public-source" href="/yka/source.tar.gz" hidden>下载此版本服务源码</a></footer>
+  <footer class="hint">页面原型由 tulis123 提供 · GPLv3 或更高版本 <a href="/yka/source.tar.gz" id="publicSource" hidden>下载此版本服务源码</a></footer>
+</div>
+
+<script src="/yka/app.js"></script>
 </body>
 </html>
