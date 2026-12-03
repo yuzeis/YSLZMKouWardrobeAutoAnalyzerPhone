@@ -6,6 +6,10 @@
             android:title="@string/yka_analyze_title"
             android:icon="@drawable/ic_search" />
         <item
+            android:id="@+id/yka_assets"
+            android:title="@string/yka_assets_title"
+            android:icon="@drawable/ic_text_snippet" />
+        <item
             android:id="@+id/yka_export"
             android:title="@string/yka_export_title"
             android:icon="@drawable/ic_file_export" />
@@ -28,10 +32,6 @@
         <item
             android:id="@+id/yka_diagnostics"
             android:title="@string/yka_diagnostics_title"
-            android:icon="@drawable/ic_text_snippet" />
-        <item
-            android:id="@+id/yka_assets"
-            android:title="@string/yka_assets_title"
             android:icon="@drawable/ic_text_snippet" />
     </group>
     <group android:id="@+id/group_social">

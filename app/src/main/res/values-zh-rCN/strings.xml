@@ -717,4 +717,6 @@
     <string name="yka_diagnostics_clear">清空</string>
     <string name="yka_diagnostics_copied">诊断信息已复制</string>
     <string name="yka_diagnostics_truncated">（显示已截断，完整内容请用“分享”。）</string>
+    <string name="yka_assets_title">衣柜资产图鉴</string>
+    <string name="yka_assets_offline">资产页加载失败，请检查网络后重试。</string>
 </resources>
