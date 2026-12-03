@@ -495,6 +495,25 @@ public class YkaUploadModuleTest {
         Assert.assertNull(transport.finalizedArchiveSha256);
     }
 
+    @Test public void completedInitializeReplayWithDifferentArchiveHashIsRejected() throws Exception {
+        File root = Files.createTempDirectory("yka-upload-mismatched-replay").toFile();
+        YkaUploadBundle bundle = buildBundle(root, "session-mismatched-replay");
+        RecordingTransport transport = new RecordingTransport(
+                YkaUploadBundleBuilder.sha256("other archive".getBytes(StandardCharsets.UTF_8)));
+        transport.initializeCompleted = true;
+        YkaUploadClient client = new YkaUploadClient(transport,
+                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null,
+                "idem_mismatched_replay_12345678");
+        try {
+            client.upload(bundle);
+            Assert.fail("expected mismatched replay acknowledgement to fail");
+        } catch(IOException expected) {
+            Assert.assertEquals("collector ACK archive hash mismatch", expected.getMessage());
+        }
+        Assert.assertEquals(YkaUploadClient.State.FAILED, client.state());
+        Assert.assertTrue(transport.chunks.isEmpty());
+    }
+
     @Test public void ambiguousInitializeFailureNeverSwitchesCollector() throws Exception {
         File root = Files.createTempDirectory("yka-upload-ambiguous").toFile();
         YkaUploadBundle bundle = buildBundle(root, "session-ambiguous");
@@ -644,6 +663,39 @@ public class YkaUploadModuleTest {
         long now = System.currentTimeMillis();
         Assert.assertFalse(state.retryAllowed(now));
         Assert.assertTrue(state.retryAllowed(now + 2L * 60L * 60L * 1000L));
+    }
+
+    @Test public void permanentRejectionRetainsBundleAndStopsRetries() throws Exception {
+        File root = Files.createTempDirectory("yka-upload-permanent-rejection").toFile();
+        YkaUploadBundle bundle = buildBundle(root, "session-permanent-rejection");
+        YkaPendingUploadState state = YkaPendingUploadState.prepare(root, bundle,
+                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null,
+                "session-permanent-rejection");
+        state.markUploading();
+        state.markFailed(new YkaUploadHttpException(422, "archive rejected"));
+
+        YkaPendingUploadState restored = YkaPendingUploadState.load(root);
+        Assert.assertEquals(1, restored.attemptCount());
+        Assert.assertEquals(bundle.archiveSha256(), restored.bundle().archiveSha256());
+        Assert.assertFalse(restored.isRetryable());
+        Assert.assertFalse(restored.retryAllowed(Long.MAX_VALUE));
+    }
+
+    @Test public void transientFailuresBackOffAndStopAfterFiveAttempts() throws Exception {
+        File root = Files.createTempDirectory("yka-upload-transient-failures").toFile();
+        String id = "session-transient-failures";
+        YkaPendingUploadState state = YkaPendingUploadState.prepare(root, buildBundle(root, id),
+                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null, id);
+        int[] recoverableStatuses = {409, 503, 408, 404, 507};
+        for(int httpStatus : recoverableStatuses) {
+            Assert.assertTrue(state.retryAllowed(Long.MAX_VALUE));
+            state.markUploading();
+            state.markFailed(new YkaUploadHttpException(httpStatus, "temporarily unavailable"));
+            state = YkaPendingUploadState.load(root);
+            Assert.assertFalse(state.retryAllowed(System.currentTimeMillis()));
+        }
+        Assert.assertEquals(5, state.attemptCount());
+        Assert.assertFalse(state.retryAllowed(Long.MAX_VALUE));
     }
 
     @Test public void customCollectorWithoutFallbackNeverSwitchesServer() throws Exception {

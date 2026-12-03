@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.view.Menu;
 import android.view.MenuInflater;
 import android.view.MenuItem;
+import android.view.View;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -121,6 +122,12 @@ public class AppFilterActivity extends BaseActivity implements MenuProvider {
         }
 
         @Override
+        public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
+            super.onViewCreated(view, savedInstanceState);
+            mAdapter.setSingleSelectionMode(mYkaSingleTarget);
+        }
+
+        @Override
         protected Set<String> getCheckedApps() {
             return mSelectedApps;
         }
@@ -138,11 +145,8 @@ public class AppFilterActivity extends BaseActivity implements MenuProvider {
 
             if(checked && mYkaSingleTarget)
                 mSelectedApps.clear();
-            if(checked) {
+            if(checked)
                 mSelectedApps.add(packageName);
-                if(mYkaSingleTarget && mAdapter != null)
-                    mAdapter.setSingleSelection(packageName);
-            }
             else
                 mSelectedApps.remove(packageName);
 

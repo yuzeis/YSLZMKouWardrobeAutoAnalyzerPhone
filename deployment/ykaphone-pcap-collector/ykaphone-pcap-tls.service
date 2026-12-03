@@ -8,6 +8,7 @@ Type=exec
 ExecStart=/usr/local/lib/ykaphone-pcap/collector.py
 User=ykapcap
 Group=ykapcap
+SupplementaryGroups=ykapcap-cases
 WorkingDirectory=/var/lib/ykaphone-pcap
 EnvironmentFile=-/etc/ykaphone-pcap/collector.env
 ExecStartPre=/usr/local/lib/ykaphone-pcap/collector.py --check-config

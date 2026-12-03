@@ -54,6 +54,22 @@ class RangeEncoder:
             self.low = (self.low << 8) & M32
         return bytes(self.out)
 
+    def finish_trimmed(self) -> bytes:
+        """Format 2 flush: the fewest bytes whose zero-padded value is in range.
+
+        The decoder reads zero after the input ends, so the flush only has to
+        name one value V in [low, low + range).  V is the smallest multiple of
+        256**(4 - count) that is >= low, for the smallest count in 0..4 where
+        V <= low + range - 1; its first ``count`` big-endian bytes are written.
+        """
+
+        for count in range(5):
+            unit = 1 << (8 * (4 - count))
+            value = (self.low + unit - 1) // unit * unit
+            if value <= self.low + self.range - 1 and value <= M32:
+                return bytes(self.out) + value.to_bytes(4, "big")[:count]
+        raise RangeCoderError("range coder state is invalid")
+
 
 class RangeDecoder:
     """The matching FIFO RC-1 decoder."""

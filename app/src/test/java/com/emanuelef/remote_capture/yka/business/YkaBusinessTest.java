@@ -175,6 +175,24 @@ public class YkaBusinessTest {
         Assert.assertEquals(9, draw.getAsJsonObject("by_pool_id").get("7").getAsInt());
     }
 
+    @Test public void incompleteDrawAfterSnapshotKeepsValuesDiagnosticUntilRefresh() {
+        byte[] older = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 7), field(5, 3))));
+        byte[] incompleteDraw = proto(field(2, 2), field(3, 0), field(4, 7), field(5, 1));
+        byte[] refreshed = proto(field(2, 1), field(3, 0),
+                bytesField(7, proto(field(1, 7), field(5, 4))));
+        JsonObject partial = YkaBusiness.analyze(frames(frame(737, older),
+                frame(737, incompleteDraw))).getAsJsonObject("data_coverage")
+                .getAsJsonObject("draw_count");
+        Assert.assertEquals("partial", partial.get("status").getAsString());
+        Assert.assertFalse(partial.get("snapshot_complete").getAsBoolean());
+        JsonObject valid = YkaBusiness.analyze(frames(frame(737, older),
+                frame(737, incompleteDraw), frame(737, refreshed)))
+                .getAsJsonObject("data_coverage").getAsJsonObject("draw_count");
+        Assert.assertTrue(valid.get("snapshot_complete").getAsBoolean());
+        Assert.assertEquals(4, valid.getAsJsonObject("by_pool_id").get("7").getAsInt());
+    }
+
     @Test public void photoPartialFlagNeverClaimsComplete() {
         JsonObject photo = YkaBusiness.analyze(frames(frame(637, proto(
                 bytesField(2, proto(field(1, 123))), field(4, 1)))))

@@ -354,7 +354,8 @@ public class CaptureService extends VpnService implements Runnable {
     private boolean mDnsEncrypted;
     private boolean mStrictDnsNoticeShown;
     private boolean mQueueFull;
-    private boolean mStopping;
+    private volatile boolean mStopping;
+    private volatile byte[] mSessionPcapHeader;
     private Blacklists mBlacklists;
     private Blocklist mBlocklist;
     private MatchList mMalwareWhitelist;
@@ -481,7 +482,9 @@ public class CaptureService extends VpnService implements Runnable {
         }
     }
 
-    private boolean updateYkaForegroundServiceType(boolean mediaPlaybackActive) {
+    private synchronized boolean updateYkaForegroundServiceType(boolean mediaPlaybackActive) {
+        if(mStopping)
+            return false;
         if(Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
             return true;
         try {
@@ -516,7 +519,8 @@ public class CaptureService extends VpnService implements Runnable {
             Log.e(TAG, "Could not enter foreground capture state: " + error);
             YkaDiagnosticManager.fail(this, "FGS_START_FAILED",
                     "Capture foreground service could not start", error);
-            stopSelf();
+            serviceStatus.postValue(ServiceStatus.STOPPED);
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
@@ -530,6 +534,8 @@ public class CaptureService extends VpnService implements Runnable {
         }
 
         mStopping = false;
+        mSessionPcapHeader = null;
+        YkaSoundCuePlayer.beginSession();
         mYkaCaptureCompleted = false;
         mYkaFirstPacketSeen = false;
         mYkaFirstTargetPacketSeen = false;
@@ -771,7 +777,8 @@ public class CaptureService extends VpnService implements Runnable {
                         uploadPcapHeader);
             } catch(IOException error) {
                 Log.e(TAG, "Could not create private online-upload session: " + error);
-                return abortStart();
+                return abortStartWithYkaFailure("UPLOAD_SESSION_CREATE_FAILED",
+                        "Could not create the private upload session", error);
             }
         } else if(mSettings.dump_mode == Prefs.DumpMode.TCP_EXPORTER) {
             InetAddress addr;
@@ -1112,6 +1119,7 @@ public class CaptureService extends VpnService implements Runnable {
     @Override
     public void onDestroy() {
         Log.d(CaptureService.TAG, "onDestroy");
+        mStopping = true;
 
         // Do not nullify INSTANCE to allow its settings and the connections register to be accessible
         // after the capture is stopped
@@ -1445,7 +1453,9 @@ public class CaptureService extends VpnService implements Runnable {
         if(captureService == null)
             return;
 
-        captureService.mStopping = true;
+        synchronized(captureService) {
+            captureService.mStopping = true;
+        }
         stopPacketLoop();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
@@ -2108,7 +2118,16 @@ public class CaptureService extends VpnService implements Runnable {
 
     // called from native
     private void sendServiceStatus(String cur_status) {
-        updateServiceStatus(cur_status.equals("started") ? ServiceStatus.STARTED : ServiceStatus.STOPPED);
+        boolean started = "started".equals(cur_status);
+        if(started && pcapDumpEnabled() != 0) {
+            // Both capture loops announce STARTED before delivering the first packet.
+            // The header remains usable while queued data drains after native shutdown.
+            byte[] header = readNativePcapHeader();
+            mSessionPcapHeader = header;
+            if(mDumper instanceof FileDumper)
+                ((FileDumper)mDumper).setHeader(header);
+        }
+        updateServiceStatus(started ? ServiceStatus.STARTED : ServiceStatus.STOPPED);
     }
 
     private void updateServiceStatus(ServiceStatus cur_status) {
@@ -2132,7 +2151,6 @@ public class CaptureService extends VpnService implements Runnable {
             mYkaSoundSessionActive = false;
             mHandler.removeCallbacks(mYkaStartRunningSound);
             YkaSoundCuePlayer.stopRunning();
-            updateYkaForegroundServiceType(false);
         }
     }
 
@@ -2627,6 +2645,7 @@ public class CaptureService extends VpnService implements Runnable {
         Log.e(TAG, "Automatic YKA capture failed: " + reason);
         finishYkaAutoAnalysis(generation);
         int failureMessage = ykaCaptureFailureMessage(reason);
+        updateYkaForegroundServiceType(false);
         Utils.showToastLong(this, failureMessage);
         showYkaCaptureFailureNotification(failureMessage);
         mYkaStopAfterCompletion.run();
@@ -2710,13 +2729,13 @@ public class CaptureService extends VpnService implements Runnable {
         if(playCompletionSound && updateYkaForegroundServiceType(true)) {
             completionStarted = YkaSoundCuePlayer.playCompletion(this,
                     mYkaStopAfterCompletion);
-            if(!completionStarted)
-                updateYkaForegroundServiceType(false);
         }
         if(completionStarted)
             mHandler.postDelayed(mYkaStopAfterCompletion, YKA_AUTO_STOP_TIMEOUT_MS);
-        else
+        else {
+            updateYkaForegroundServiceType(false);
             mYkaStopAfterCompletion.run();
+        }
     }
 
     /**
@@ -2749,7 +2768,6 @@ public class CaptureService extends VpnService implements Runnable {
         mYkaSoundEnabledForSession = false;
         mHandler.removeCallbacks(mYkaStartRunningSound);
         YkaSoundCuePlayer.stopRunning();
-        updateYkaForegroundServiceType(false);
         YkaAutoCaptureController controller = mYkaAutoCapture;
         mYkaAutoCapture = null;
         mYkaConfigPair = null;
@@ -2943,10 +2961,10 @@ public class CaptureService extends VpnService implements Runnable {
         HAS_ERROR = true;
 
         mHandler.post(() -> {
-            String err = msg;
+            String err = msg == null || msg.isEmpty() ? getString(R.string.yka_capture_unspecified_error) : msg;
 
             // Try to get a translated string (see errors.h)
-            switch (msg) {
+            switch (err) {
                 case "Unsupported PCAP/Pcapng file":
                     err = getString(R.string.unsupported_pcap_file);
                     break;
@@ -3104,7 +3122,12 @@ public class CaptureService extends VpnService implements Runnable {
     private static native boolean reloadMalwareWhitelist(MatchList.ListDescriptor whitelist);
     private static native boolean reloadDecryptionList(MatchList.ListDescriptor whitelist);
     public static native void askStatsDump();
-    public static native byte[] getPcapHeader();
+    private static native byte[] readNativePcapHeader();
+    public static byte[] getPcapHeader() {
+        CaptureService service = INSTANCE;
+        byte[] header = service == null ? null : service.mSessionPcapHeader;
+        return header == null ? null : header.clone();
+    }
     public static native void nativeSetFirewallEnabled(boolean enabled);
     public static native int getNumCheckedMalwareConnections();
     public static native int getNumCheckedFirewallConnections();

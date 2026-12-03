@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="yka_capture_unspecified_error">捕获失败，详情请查看本次会话的诊断记录。</string>
     <string name="yka_notice_step">%1$d / %2$d</string>
     <string name="yka_intro_capture_title">启动警告与许可</string>
     <string name="yka_notice_risk_title">账号、封禁与法律风险提示</string>
@@ -717,4 +718,6 @@
     <string name="yka_diagnostics_clear">清空</string>
     <string name="yka_diagnostics_copied">诊断信息已复制</string>
     <string name="yka_diagnostics_truncated">（显示已截断，完整内容请用“分享”。）</string>
+    <string name="yka_diagnostics_write_failed">诊断记录未能写入本地存储。</string>
+    <string name="yka_copy_too_large">内容过大，无法复制。请使用分享或保存。</string>
 </resources>

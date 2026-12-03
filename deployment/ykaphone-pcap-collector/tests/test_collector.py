@@ -119,10 +119,11 @@ class CollectorTests(unittest.TestCase):
         return manifest
 
     def pack(self, files: dict[str, bytes], manifest: object,
-             *, include_manifest: bool = True) -> tuple[bytes, str, str]:
+             *, include_manifest: bool = True,
+             method: int = zipfile.ZIP_DEFLATED) -> tuple[bytes, str, str]:
         manifest_raw = json.dumps(manifest, separators=(",", ":")).encode()
         archive = self.root / "bundle.zip"
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+        with zipfile.ZipFile(archive, "w", method) as output:
             for key, value in files.items():
                 output.writestr(key, value)
             if include_manifest:
@@ -266,7 +267,9 @@ class CollectorTests(unittest.TestCase):
             try:
                 limit = collector.ApiError(429, "daily upload limit reached", 86400, 0)
                 with mock.patch.object(server.collector, "initialize", side_effect=limit):
-                    connection.request("POST", "/v1/uploads/init", b"{}")
+                    connection.request("POST", "/v1/uploads/init", b"{}", {
+                        "Idempotency-Key": "idem_12345678", "X-YKA-Install-Token": "t" * 32,
+                    })
                     response = connection.getresponse()
                     raw = response.read()
                 self.assertEqual(429, response.status)
@@ -297,9 +300,47 @@ class CollectorTests(unittest.TestCase):
         _, _, manifest_hash = self.pack(files, [])
         archive = self.root / "bundle.zip"
         with self.assertRaises(collector.ApiError) as raised:
-                    collector.validate_archive(archive, manifest_hash, self.settings, self.root)
+            collector.validate_archive(archive, manifest_hash, self.settings)
         self.assertEqual(422, raised.exception.status)
         self.assertIn("JSON object", str(raised.exception))
+
+    def test_archive_preflights_compression_method(self) -> None:
+        files = self.sample_files()
+        archive = self.root / "bundle.zip"
+        manifest = self.sample_manifest(files)
+        _, _, digest = self.pack(files, manifest, method=zipfile.ZIP_STORED)
+        collector.validate_archive(archive, digest, self.settings)
+
+        _, _, digest = self.pack(files, manifest, method=zipfile.ZIP_BZIP2)
+        with mock.patch.object(zipfile.ZipFile, "open", side_effect=AssertionError("entry opened")):
+            with self.assertRaisesRegex(collector.ApiError, "unsupported compression method") as raised:
+                collector.validate_archive(archive, digest, self.settings)
+        self.assertEqual(422, raised.exception.status)
+
+    def test_capture_minimum_section_header_length(self) -> None:
+        capture = self.sample_files()["capture.pcapng"][:28]
+        path = self.root / "one-section.pcapng"
+        path.write_bytes(capture)
+        self.assertEqual("pcapng", collector.validate_capture(path))
+
+        path.write_bytes(capture[:4] + (24).to_bytes(4, "little") + capture[8:])
+        with self.assertRaisesRegex(collector.ApiError, "invalid PCAPNG block length"):
+            collector.validate_capture(path)
+
+    def test_capture_validates_legacy_pcap_and_mixed_endian_sections(self) -> None:
+        path = self.root / "capture.bin"
+        pcap = bytes.fromhex(
+            "d4c3b2a1 02000400 00000000 00000000 ffff0000 65000000"
+            " 00000000 00000000 04000000 04000000 01020304")
+        path.write_bytes(pcap)
+        self.assertEqual("pcap", collector.validate_capture(path))
+
+        first = self.sample_files()["capture.pcapng"]
+        second = bytes.fromhex(
+            "0a0d0d0a 0000001c 1a2b3c4d 00010000 ffffffffffffffff 0000001c"
+            " 00000001 00000014 00650000 ffff0000 00000014")
+        path.write_bytes(first + second)
+        self.assertEqual("pcapng", collector.validate_capture(path))
 
     def test_pcapng_large_block_is_validated_incrementally(self) -> None:
         path = self.root / "large.pcapng"
@@ -380,13 +421,13 @@ class CollectorTests(unittest.TestCase):
         files["config/effective.json"] = config_raw
         _, _, manifest_hash = self.pack(files, self.sample_manifest(files))
         collector.validate_archive(
-            self.root / "bundle.zip", manifest_hash, production, self.root)
+            self.root / "bundle.zip", manifest_hash, production)
 
         production.max_metadata_json_bytes = len(config_raw) - 1
         with self.assertRaisesRegex(collector.ApiError,
                                     "config/effective.json exceeds its server limit"):
             collector.validate_archive(
-                self.root / "bundle.zip", manifest_hash, production, self.root)
+                self.root / "bundle.zip", manifest_hash, production)
 
     def test_manifest_keeps_its_separate_one_file_limit(self) -> None:
         files = self.sample_files()
@@ -399,7 +440,7 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaisesRegex(collector.ApiError,
                                     "manifest.json exceeds its server limit"):
             collector.validate_archive(
-                self.root / "bundle.zip", manifest_hash, self.settings, self.root)
+                self.root / "bundle.zip", manifest_hash, self.settings)
 
     def test_storage_admission_counts_one_global_reservation_per_upload(self) -> None:
         self.settings.max_archive_bytes = 6 * 1024 * 1024
@@ -458,6 +499,8 @@ class CollectorTests(unittest.TestCase):
         slow = socket.create_connection(("127.0.0.1", server.server_port), timeout=2)
         try:
             slow.sendall(b"POST /v1/uploads/init HTTP/1.1\r\nHost: localhost\r\n"
+                         b"X-YKA-Install-Token: tttttttttttttttttttttttttttttttt\r\n"
+                         b"Idempotency-Key: idem_12345678\r\n"
                          b"Content-Length: 100\r\nConnection: close\r\n\r\na")
             for _ in range(10):
                 time.sleep(0.08)
@@ -492,7 +535,7 @@ class CollectorTests(unittest.TestCase):
         manifest = self.sample_manifest(files, ["success"])
         _, _, manifest_hash = self.pack(files, manifest)
         with self.assertRaises(collector.ApiError) as raised:
-            collector.validate_archive(self.root / "bundle.zip", manifest_hash, self.settings, self.root)
+            collector.validate_archive(self.root / "bundle.zip", manifest_hash, self.settings)
         self.assertEqual(422, raised.exception.status)
         self.assertIn("analysis status", str(raised.exception))
 
@@ -512,7 +555,7 @@ class CollectorTests(unittest.TestCase):
                 _, _, manifest_hash = self.pack(files, self.sample_manifest(files))
                 with self.assertRaises(collector.ApiError) as raised:
                     collector.validate_archive(self.root / "bundle.zip", manifest_hash,
-                                               self.settings, self.root)
+                                               self.settings)
                 self.assertEqual(422, raised.exception.status)
 
     def test_malformed_manifest_entries_are_stable_422_errors(self) -> None:
@@ -536,7 +579,7 @@ class CollectorTests(unittest.TestCase):
                 manifest = dict(baseline); manifest["files"] = entries
                 _, _, manifest_hash = self.pack(files, manifest)
                 with self.assertRaises(collector.ApiError) as raised:
-                    collector.validate_archive(self.root / "bundle.zip", manifest_hash, self.settings, self.root)
+                    collector.validate_archive(self.root / "bundle.zip", manifest_hash, self.settings)
                 self.assertEqual(422, raised.exception.status)
 
     def test_chunk_hash_mismatch_is_rejected(self) -> None:
@@ -619,7 +662,11 @@ class CollectorTests(unittest.TestCase):
 
         committed_cases = list(self.settings.cases.iterdir())
         self.assertEqual(1, len(committed_cases))
+        replay = self.initialize(data, archive_hash, manifest_hash)
+        self.assertTrue(replay["completed"])
+        self.assertEqual(first["upload_id"], replay["upload_id"])
         recovered = collector.Store(self.settings).finalize(first["upload_id"], {"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}, headers)
+        self.assertEqual(replay["commit_ack"], recovered)
         self.assertEqual(committed_cases[0].name, recovered["case_code"])
         self.assertEqual(1, len(list(self.settings.cases.iterdir())))
         quota = collector.read_json(self.settings.state / "quota.json", {})
@@ -736,6 +783,10 @@ class CollectorTests(unittest.TestCase):
         temporary.mkdir(mode=0o700)
         (temporary / "bundle.zip").write_bytes(data)
 
+        replay = self.initialize(data, archive_hash, manifest_hash)
+        self.assertEqual(first["upload_id"], replay["upload_id"])
+        self.assertFalse(replay.get("completed", False))
+        self.assertEqual("finalizing", collector.read_json(state_path, {})["status"])
         self.store.cleanup(recover_interrupted=True)
 
         recovered = collector.read_json(state_path, {})
@@ -771,10 +822,34 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(0, quota["_global"]["sessions"])
         self.assertEqual(0, quota["_ips"][hashlib.sha256(b"127.0.0.1").hexdigest()]["sessions"])
 
+    def test_expired_session_keeps_retained_bytes_charged_once(self) -> None:
+        data, archive_hash, manifest_hash = self.bundle()
+        init = self.initialize(data, archive_hash, manifest_hash)
+        upload_id = init["upload_id"]
+        headers = {"X-YKA-Install-Token": "t" * 32}
+        chunk = data[:len(data) // 2]
+        self.store.put_chunk(upload_id, 0, 0, chunk, hashlib.sha256(chunk).hexdigest(), headers)
+        part = self.settings.parts / upload_id
+        state_path = part / "state.json"
+        state = collector.read_json(state_path, {})
+        state["updated_at"] = 0
+        collector.atomic_json(state_path, state)
+
+        self.store.cleanup()
+        self.store.cleanup()
+        self.assertFalse(part.exists())
+        archived = self.settings.retained / upload_id / "archive.zip.part"
+        self.assertEqual(chunk, archived.read_bytes())
+        quota = collector.read_json(self.settings.state / "quota.json", {})["days"][collector.utc_day()]
+        identity = hashlib.sha256(("t" * 32).encode()).hexdigest()
+        address = hashlib.sha256(b"127.0.0.1").hexdigest()
+        for counter in (quota[identity], quota["_global"], quota["_ips"][address]):
+            self.assertEqual({"sessions": 1, "bytes": len(chunk), "reservations": {}}, counter)
+
     def test_failed_bundle_cannot_smuggle_export_files(self) -> None:
         data, _, manifest_hash = self.bundle("failed", include_success_files=True, failure_reason="test")
         with self.assertRaisesRegex(collector.ApiError, "must not include exports"):
-            collector.validate_archive(self.root / "bundle.zip", manifest_hash, self.settings, self.root)
+            collector.validate_archive(self.root / "bundle.zip", manifest_hash, self.settings)
 
     def test_manifest_session_must_match_init_session(self) -> None:
         data, archive_hash, manifest_hash = self.bundle(); init = self.initialize(data, archive_hash, manifest_hash)
@@ -790,6 +865,31 @@ class CollectorTests(unittest.TestCase):
         body = {"idempotency_key": "idem_12345678", "session_id": "session_12345678", "archive_size_bytes": len(data), "archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
         with self.assertRaisesRegex(collector.ApiError, "Install-Token"):
             self.store.initialize(body, {"Idempotency-Key": body["idempotency_key"]})
+
+    def test_dispatch_checks_installation_before_reading_body(self) -> None:
+        data, archive_hash, manifest_hash = self.bundle()
+        upload_id = self.initialize(data, archive_hash, manifest_hash)["upload_id"]
+        routes = (
+            ("POST", "/v1/uploads/init", {"Idempotency-Key": "idem_12345678"}),
+            ("PUT", f"/v1/uploads/{upload_id}/chunks/0", {
+                "Content-Length": str(len(data)),
+                "X-YKA-Chunk-Offset": "0",
+                "X-YKA-Chunk-SHA256": archive_hash,
+                "X-YKA-Install-Token": "u" * 32,
+            }),
+            ("POST", f"/v1/uploads/{upload_id}/finalize", {"X-YKA-Install-Token": "u" * 32}),
+        )
+        for command, path, headers in routes:
+            with self.subTest(path=path):
+                handler = object.__new__(collector.Handler)
+                handler.server = mock.Mock(collector=self.store, settings=self.settings)
+                handler.client_address = ("127.0.0.1", 0)
+                handler.command, handler.path, handler.headers = command, path, headers
+                handler._body = mock.Mock(side_effect=AssertionError("body read"))
+                handler._json = mock.Mock()
+                handler._dispatch()
+                handler._body.assert_not_called()
+                self.assertEqual(401, handler._json.call_args.args[0])
 
     def test_missing_tls_refuses_startup(self) -> None:
         settings = LocalSettings(); settings.root = self.root; settings.parts = self.root / "parts"; settings.cases = self.root / "cases"; settings.retained = self.root / "retained"; settings.state = self.root / "state"; settings.cert = self.root / "missing.crt"; settings.key = self.root / "missing.key"; settings.min_free_bytes = 0

@@ -1,10 +1,8 @@
 package com.emanuelef.remote_capture.yka.pcap;
 
 import java.util.ArrayList;
-import java.util.concurrent.CancellationException;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.CancellationException;
 
 /** Strict, bounded PCAPNG reader for SHB, IDB and EPB blocks using DLT_RAW. */
 public final class PcapNgReader {
@@ -14,6 +12,7 @@ public final class PcapNgReader {
     private static final int DLT_RAW = 101;
     private static final int MAX = 64 * 1024 * 1024;
     private static final int MAX_PACKETS = 200_000;
+    static final int MAX_INTERFACES_PER_SECTION = 4096;
 
     private PcapNgReader() {
     }
@@ -34,7 +33,7 @@ public final class PcapNgReader {
         int offset = 0;
         boolean littleEndian = true;
         boolean haveSection = false;
-        Map<Integer, Integer> links = new HashMap<>();
+        List<Integer> links = new ArrayList<>();
         List<PcapPacket> packets = new ArrayList<>();
         List<String> packetErrors = new ArrayList<>();
         int packetErrorTotalCount = 0;
@@ -79,7 +78,10 @@ public final class PcapNgReader {
             } else if(typeValue == IDB) {
                 if(length < 20)
                     throw new PcapNgException("short interface description block");
-                links.put(links.size(), u16(bytes, offset + 8, littleEndian));
+                if(links.size() == MAX_INTERFACES_PER_SECTION)
+                    throw new PcapNgException("section contains more than "
+                            + MAX_INTERFACES_PER_SECTION + " interface descriptions");
+                links.add(u16(bytes, offset + 8, littleEndian));
             } else if(typeValue == EPB) {
                 int packetIndex = enhancedPacketIndex++;
                 if(length < 32)
@@ -87,7 +89,8 @@ public final class PcapNgReader {
                 long interfaceValue = u32(bytes, offset + 8, littleEndian);
                 if(interfaceValue > Integer.MAX_VALUE)
                     throw new PcapNgException("interface id exceeds the supported range");
-                Integer link = links.get((int)interfaceValue);
+                Integer link = interfaceValue < links.size()
+                        ? links.get((int)interfaceValue) : null;
                 if(link == null) {
                     packetErrorTotalCount++;
                     addPacketError(packetErrors, "packet " + packetIndex

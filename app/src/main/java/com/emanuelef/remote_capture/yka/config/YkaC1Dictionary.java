@@ -76,11 +76,14 @@ public final class YkaC1Dictionary {
     private final String signedPayloadSha256;
     private final int activeCatalogId;
     private final Map<Integer, YkaCompactCodec.Catalog> catalogs;
+    private final int exportFormatVersion;
 
     private YkaC1Dictionary(long dictionaryVersion, String dictionaryId,
                             long issuedAt, String payloadSha,
                             String signedPayloadSha256, int activeCatalogId,
-                            Map<Integer, YkaCompactCodec.Catalog> catalogs) {
+                            Map<Integer, YkaCompactCodec.Catalog> catalogs,
+                            int exportFormatVersion) {
+        this.exportFormatVersion = exportFormatVersion;
         this.dictionaryVersion = dictionaryVersion;
         this.dictionaryId = dictionaryId;
         this.issuedAt = issuedAt;
@@ -178,14 +181,16 @@ public final class YkaC1Dictionary {
 
         int activeCatalogId = requiredCatalogId(payload, "active_catalog_id");
         verifyWireContract(requiredObject(payload, "wire_contract"));
-        verifyFormatVersions(requiredArray(payload, "format_versions"));
+        int exportFormatVersion =
+                verifyFormatVersions(requiredArray(payload, "format_versions"));
         Map<Integer, YkaCompactCodec.Catalog> catalogs =
                 loadCatalogs(requiredArray(payload, "catalogs"));
         if(!catalogs.containsKey(activeCatalogId))
             throw failure("active C2 catalog is missing");
 
         return new YkaC1Dictionary(dictionaryVersion, dictionaryId, issuedAt,
-                payloadSha, sha256(canonicalUnsigned), activeCatalogId, catalogs);
+                payloadSha, sha256(canonicalUnsigned), activeCatalogId, catalogs,
+                exportFormatVersion);
     }
 
     public YkaCompactCodec.Catalog activeCatalog() {
@@ -202,11 +207,16 @@ public final class YkaC1Dictionary {
 
     /** Select the exact immutable catalog named by the C2 wire header. */
     public YkaCompactCodec.Catalog catalogForWire(byte[] wire) {
-        if(wire == null || wire.length < 7)
-            throw failure("C2 wire length is invalid");
-        if((wire[0] & 0xFF) != 1)
-            throw failure("unsupported C2 wire format_version");
-        return catalog(decodeCatalogId(wire));
+        return catalog(YkaCompactCodec.wireCatalogId(wire));
+    }
+
+    /**
+     * The newest wire format this dictionary declares: 1, or 2 once a signed
+     * dictionary lists format 2. Decoding accepts both formats either way;
+     * an exporter can use this to switch new exports to format 2.
+     */
+    public int exportFormatVersion() {
+        return exportFormatVersion;
     }
 
     public String dictionaryId() {
@@ -250,8 +260,10 @@ public final class YkaC1Dictionary {
             throw failure("C2 transport does not match compiled contract");
     }
 
-    private static void verifyFormatVersions(JsonArray versions) {
-        if(versions.size() != 1)
+    /** Accepts the format 1 entry alone, or followed by the format 2 entry. */
+    private static int verifyFormatVersions(JsonArray versions) {
+        String[] profiles = {"C1-D3-AC-v1", "C2-F2-AC-v1"};
+        if(versions.size() < 1 || versions.size() > profiles.length)
             throw failure("C2 format_versions do not match the compiled set");
         for(int index = 0; index < versions.size(); index++) {
             JsonElement element = versions.get(index);
@@ -259,11 +271,12 @@ public final class YkaC1Dictionary {
                 throw failure("C2 format_version must be an object");
             JsonObject version = element.getAsJsonObject();
             requireExactKeys(version, FORMAT_VERSION_KEYS, "C2 format_version");
-            if(requiredInt(version, "version", 1, 1) != 1
-                    || !"C1-D3-AC-v1".equals(
+            if(requiredInt(version, "version", 1, profiles.length) != index + 1
+                    || !profiles[index].equals(
                     requiredString(version, "profile", 1, 128)))
                 throw failure("C2 format_versions do not match the compiled set");
         }
+        return versions.size();
     }
 
     private static Map<Integer, YkaCompactCodec.Catalog> loadCatalogs(
@@ -291,10 +304,6 @@ public final class YkaC1Dictionary {
             previousId = catalogId;
         }
         return catalogs;
-    }
-
-    private static int decodeCatalogId(byte[] wire) {
-        return ((wire[1] & 0xFF) << 8) | (wire[2] & 0xFF);
     }
 
     private static void requireExactString(JsonObject source, String key,

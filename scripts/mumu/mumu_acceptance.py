@@ -372,6 +372,16 @@ def collect_device(adb: Adb, mumu_info: dict[str, Any], devices: list[dict[str, 
     }
 
 
+def require_private_capture_control_access(adb: Adb) -> None:
+    result = adb.run(["shell", "id", "-u"], "capture_control_shell_uid")
+    if result.stdout.strip() != "0":
+        raise HarnessError(
+            "YKAPhone CaptureCtrl is not exported. Capture modes require an isolated "
+            "MuMu VM whose ADB shell already runs as UID 0. "
+            "Use preflight or install-smoke to test an ordinary ADB shell."
+        )
+
+
 def first_match(pattern: str, text: str) -> str | None:
     match = re.search(pattern, text, re.MULTILINE)
     return match.group(1).strip() if match else None
@@ -1335,6 +1345,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         device = collect_device(adb, info, devices)
         write_json(evidence_dir / "mumu_device.json", device)
         result.update({"serial": serial, "vm_index": vm_index})
+
+        if args.mode in {"capture-smoke", "full"}:
+            require_private_capture_control_access(adb)
 
         if args.mode in {"install-smoke", "capture-smoke", "full"}:
             package = validate_package(args.package)

@@ -1,6 +1,7 @@
 package com.emanuelef.remote_capture.yka.upload;
 
 import android.app.Service;
+import android.content.pm.ServiceInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
@@ -18,6 +19,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.android.controller.ServiceController;
 import org.robolectric.annotation.Config;
 
@@ -28,6 +30,8 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
 @RunWith(RobolectricTestRunner.class)
@@ -305,18 +309,19 @@ public class YkaUploadServiceTest {
             }
 
             YkaUploadService.startPending(accepting, session, sessionId);
+            Assert.assertFalse(YkaUploadService.startPending(accepting, session, sessionId));
             YkaUploadService.cleanupRetainedSessions(base, null);
 
             Assert.assertTrue(session.isDirectory());
         } finally {
-            clearActiveSession(session);
+            clearStartingSession(session);
             deleteTree(session);
         }
     }
 
     @Test
     @Config(sdk = 35)
-    public void oemForegroundStartFailureLeavesDurableUploadForRetry() {
+    public void oemForegroundStartFailureLeavesDurableUploadForRetry() throws Exception {
         Context base = ApplicationProvider.getApplicationContext();
         Context hostile = new ContextWrapper(base) {
             @Override public ComponentName startForegroundService(Intent service) {
@@ -329,9 +334,85 @@ public class YkaUploadServiceTest {
             }
         };
 
-        YkaUploadService.startPending(hostile,
-                new File(base.getNoBackupFilesDir(), "durable-upload-test"),
-                "diagnostic-session-test");
+        File session = createPendingSession(base, "durable-upload-test");
+        YkaPendingUploadState original = YkaPendingUploadState.load(session);
+        try {
+            Assert.assertFalse(YkaUploadService.startPending(hostile, session, session.getName()));
+            YkaPendingUploadState retained = YkaPendingUploadState.load(session);
+            Assert.assertEquals(original.idempotencyKey(), retained.idempotencyKey());
+            Assert.assertEquals(original.bundle().archiveSha256(), retained.bundle().archiveSha256());
+            Assert.assertEquals(0, retained.attemptCount());
+            Assert.assertTrue(retained.retryAllowed(System.currentTimeMillis()));
+            Assert.assertTrue(YkaUploadService.startPending(
+                    acceptingForegroundStart(base), session, session.getName()));
+        } finally {
+            clearStartingSession(session);
+            deleteTree(session);
+        }
+    }
+
+    @Test
+    @Config(sdk = 35)
+    public void dataSyncTimeoutStopsForegroundAndReleasesQueuedSessionForLaterRetry()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File session = createPendingSession(context, "timeout-retention-test");
+        ServiceController<YkaUploadService> controller =
+                Robolectric.buildService(YkaUploadService.class).create();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            YkaUploadService service = controller.get();
+            uploadExecutor(service).execute(() -> {
+                entered.countDown();
+                try { release.await(); }
+                catch(InterruptedException stopped) { Thread.currentThread().interrupt(); }
+            });
+            Assert.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Assert.assertEquals(Service.START_REDELIVER_INTENT,
+                    service.onStartCommand(retainedIntent(context, session), 0, 1));
+            Context accepting = acceptingForegroundStart(context);
+            Assert.assertFalse(YkaUploadService.startPending(accepting,
+                    session, session.getName()));
+
+            service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+
+            Assert.assertTrue(Shadows.shadowOf(service).isForegroundStopped());
+            Assert.assertTrue(Shadows.shadowOf(service).isStoppedBySelf());
+            YkaPendingUploadState retained = YkaPendingUploadState.load(session);
+            Assert.assertEquals(0, retained.attemptCount());
+            Assert.assertTrue(retained.bundle().archive().isFile());
+            Assert.assertTrue(YkaUploadService.startPending(accepting, session, session.getName()));
+        } finally {
+            release.countDown();
+            controller.destroy();
+            clearStartingSession(session);
+            deleteTree(session);
+        }
+    }
+
+    @Test public void notificationRetryCannotBypassCollectorDelay() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File session = createPendingSession(context, "notification-rate-limit-test");
+        ServiceController<YkaUploadService> controller =
+                Robolectric.buildService(YkaUploadService.class).create();
+        try {
+            YkaPendingUploadState state = YkaPendingUploadState.load(session);
+            Assert.assertTrue(state.bundle().archive().delete());
+            long beforeWindow = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10);
+            state.markRateLimited(new YkaUploadProtocol.DailyLimit(3600, 0));
+
+            YkaUploadService service = controller.get();
+            service.onStartCommand(retainedIntent(context, session), 0, 1);
+            uploadExecutor(service).submit(() -> { }).get(5, TimeUnit.SECONDS);
+
+            YkaPendingUploadState retained = YkaPendingUploadState.load(session);
+            Assert.assertFalse(retained.retryAllowed(beforeWindow));
+            Assert.assertEquals(0, retained.attemptCount());
+        } finally {
+            controller.destroy();
+            deleteTree(session);
+        }
     }
 
     @Test public void api31ForegroundStartRestrictionIsRecognized() {
@@ -357,9 +438,39 @@ public class YkaUploadServiceTest {
         return builder.build();
     }
 
+    private static File createPendingSession(Context context, String prefix) throws Exception {
+        String sessionId = prefix + "-" + System.nanoTime();
+        File session = new File(new File(context.getNoBackupFilesDir(), "yka-upload-sessions"),
+                sessionId);
+        Assert.assertTrue(session.mkdirs());
+        YkaPendingUploadState.prepare(session, buildBundle(session, sessionId),
+                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null, sessionId);
+        return session;
+    }
+
+    private static Context acceptingForegroundStart(Context base) {
+        return new ContextWrapper(base) {
+            @Override public ComponentName startForegroundService(Intent service) {
+                return new ComponentName(base, YkaUploadService.class);
+            }
+        };
+    }
+
+    private static Intent retainedIntent(Context context, File session) {
+        return new Intent(context, YkaUploadService.class)
+                .putExtra("directory", session.getAbsolutePath())
+                .putExtra("diagnostic_session_id", session.getName());
+    }
+
+    private static ExecutorService uploadExecutor(YkaUploadService service) throws Exception {
+        Field field = YkaUploadService.class.getDeclaredField("executor");
+        field.setAccessible(true);
+        return (ExecutorService) field.get(service);
+    }
+
     @SuppressWarnings("unchecked")
-    private static void clearActiveSession(File session) throws Exception {
-        Field field = YkaUploadService.class.getDeclaredField("ACTIVE_SESSION_PATHS");
+    private static void clearStartingSession(File session) throws Exception {
+        Field field = YkaUploadService.class.getDeclaredField("STARTING_SESSION_PATHS");
         field.setAccessible(true);
         ((Set<String>) field.get(null)).remove(session.getCanonicalPath());
     }

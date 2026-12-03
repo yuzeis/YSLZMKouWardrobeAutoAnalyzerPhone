@@ -298,7 +298,10 @@ public final class YkaConfigStore {
 
     public void saveEtag(String etag) {
         String verified = normalizeEtag(etag);
-        if(verified == null) return;
+        if(verified == null) {
+            clearEtag();
+            return;
+        }
         synchronized(FILE_LOCK) {
             ensureDirectory();
             writeAtomic(file("etag.txt"), verified.getBytes(StandardCharsets.US_ASCII));

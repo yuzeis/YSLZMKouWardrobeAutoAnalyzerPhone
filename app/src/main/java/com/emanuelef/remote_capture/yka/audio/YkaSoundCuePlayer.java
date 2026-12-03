@@ -24,14 +24,19 @@ public final class YkaSoundCuePlayer {
 
     private YkaSoundCuePlayer() {}
 
-    public static void startRunning(Context context) {
+    public static void beginSession() {
         synchronized (LOCK) {
-            if (runningPlayer != null)
-                return;
             releaseLocked(completionPlayer);
             completionPlayer = null;
             completionFinished = null;
             completionConsumed = false;
+        }
+    }
+
+    public static void startRunning(Context context) {
+        synchronized (LOCK) {
+            if (runningPlayer != null)
+                return;
             runningPlayer = create(context, R.raw.yka_capture_running, true, null);
             if (runningPlayer != null)
                 Log.i(TAG, "Running cue started");

@@ -225,6 +225,7 @@ public final class YkaBusiness {
                     selectedSnapshotSources = new HashSet<>();
                     selectedSnapshotSources.add(evidenceSource(frame));
                     drawsAfterSelectedSnapshot = 0;
+                    malformedEvidence = false;
                 } else {
                     malformedEvidence = true;
                 }
@@ -232,27 +233,8 @@ public final class YkaBusiness {
             }
 
             if(operation != null && (operation == 2 || operation == 4)) {
-                RepeatedValues repeated = repeatedInt32(parsed, 6);
-                List<Long> values = repeated.values;
-                if(!repeated.complete) {
-                    malformedEvidence = true;
-                    continue;
-                }
-                if(values.isEmpty()) {
-                    for(byte[] bytes : YkaProtocol.protobufBytes(parsed, 6)) {
-                        checkCancelled();
-                        YkaProtocol.ProtobufParseResult row =
-                                parse(bytes);
-                        Long resultId = first(row, 1);
-                        Long amount = first(row, 5);
-                        if(resultId != null && amount != null) {
-                            values.add(resultId);
-                            values.add(amount);
-                        }
-                    }
-                }
-                if(requestedCount == null || requestedCount <= 0
-                        || values.size() != requestedCount * 2) {
+                List<Long> values = completedDrawResults(parsed);
+                if(values == null) {
                     malformedEvidence = true;
                     continue;
                 }
@@ -279,8 +261,8 @@ public final class YkaBusiness {
             }
         }
 
-        boolean snapshotComplete = selectedPools != null;
-        Map<Long, JsonObject> pools = snapshotComplete
+        boolean snapshotComplete = selectedPools != null && !malformedEvidence;
+        Map<Long, JsonObject> pools = selectedPools != null
                 ? selectedPools : diagnosticPools;
         Set<Long> duplicates = snapshotComplete
                 ? Collections.emptySet() : diagnosticDuplicates;
@@ -357,6 +339,21 @@ public final class YkaBusiness {
         poolPresence.addProperty("completeness", snapshotComplete);
         output.add("pool_presence", poolPresence);
         return output;
+    }
+
+    static List<Long> completedDrawResults(YkaProtocol.ProtobufParseResult parsed) {
+        Long count = first(parsed, 5);
+        if(count == null || count <= 0 || YkaProtocol.protobufVarints(parsed, 5).size() != 1)
+            return null;
+        for(YkaProtocol.ProtobufField field : parsed.getFields()) {
+            checkCancelled();
+            if(BigInteger.valueOf(6).equals(field.getNumber())
+                    && field.getWireType() != 0 && field.getWireType() != 2)
+                return null;
+        }
+        RepeatedValues results = repeatedInt32(parsed, 6);
+        return results.complete && results.values.size() == count * 2
+                ? results.values : null;
     }
 
     private static JsonObject photo(List<YkaProtocol.CompactFrame> frames) {

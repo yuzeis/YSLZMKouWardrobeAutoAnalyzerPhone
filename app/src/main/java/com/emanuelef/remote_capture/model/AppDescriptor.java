@@ -34,6 +34,7 @@ import com.emanuelef.remote_capture.interfaces.DrawableLoader;
 
 import java.io.Serializable;
 import java.lang.ref.WeakReference;
+import java.util.Locale;
 
 public class AppDescriptor implements Comparable<AppDescriptor>, Serializable {
     private final String mName;
@@ -152,10 +153,9 @@ public class AppDescriptor implements Comparable<AppDescriptor>, Serializable {
     }
 
     public boolean matches(String filter, boolean exactPackage) {
-        String package_name = getPackageName().toLowerCase();
-
-        return getName().toLowerCase().contains(filter) ||
-                (exactPackage && package_name.equals(filter)) ||
-                (!exactPackage && package_name.contains(filter));
+        String query = filter.toLowerCase(Locale.ROOT);
+        String packageName = getPackageName().toLowerCase(Locale.ROOT);
+        return getName().toLowerCase(Locale.ROOT).contains(query)
+                || (exactPackage ? packageName.equals(query) : packageName.contains(query));
     }
 }

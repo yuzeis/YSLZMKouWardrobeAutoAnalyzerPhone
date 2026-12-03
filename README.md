@@ -21,6 +21,12 @@ https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer
 
 YKAPhone 不读取联系人、短信或相册，也不安装系统 CA；内置 collector CA 只作为本应用 HTTPS 连接的私有信任锚。抓包范围由 Android 的应用 UID 决定，通常只包含明确选择的目标应用，但所选应用与其他包共用 UID 时可能同时包含该 UID 下其他包的流量，程序会在开始时明确提示。远程解析配置会经签名/哈希校验，读取失败不影响内置配置与内容分析。错误日志只保存在本地，只有用户主动点击复制或分享才会离开应用，可用于确定是否卡在 VPN、目标应用、协议帧或导出阶段。
 
+## C2 导入和导出
+
+App 和随仓库提供的小程序 SDK 可以读取格式 1 和格式 2 的 C2 码。App 按已验签字典声明的格式导出。内置字典 v10 使用目录 7，默认写格式 1，已有接收端可以继续使用。若日后签名字典声明格式 2，请先更新接收端。历史结果保留保存时的 C2 码。
+
+可用 Python 参考实现对照格式 2。运行 `python c2.py encode examples/catalog7.json catalog7.b64` 编码合成样例，运行 `python c2.py decode catalog7.b64 decoded.json` 解码。编码时加 `--format 1` 可生成旧格式。字典验签依赖 `cryptography`。[线格式规范](spec/C2-WIRE-SPEC.md) · [小程序接入说明](sdk/miniprogram/dev/README.md)
+
 ## 从源码构建
 
 本项目基于 PCAPdroid 1.9.1，固定上游提交见 `UPSTREAM.lock`。请使用 Git 递归克隆，或在克隆后执行：
@@ -43,6 +49,8 @@ Windows 下可运行：
 .\gradlew.bat testStandardDebugUnitTest testStandardReleaseUnitTest
 .\gradlew.bat lintStandardRelease assembleStandardRelease
 ```
+
+公开测试使用仓库中的合成数据。发布验收时为单测命令加上 `"-Dyka.integration.requireEvidence=true"`，缺少所需私有历史样本会使测试失败。需要三端逐字节比对时，用 `python tools/make_cross_cases.py cases.json` 生成用例，将同一个文件交给 `node sdk/miniprogram/dev/run_cases.js cases.json`，并为 Gradle 单测加上 `"-Dyka.c2.cases=cases.json"`。
 
 项目仅保留带 uShark 的 `standard` 变体，构建时需要 `PCAPdroid-ushark-bin` 子模块。
 

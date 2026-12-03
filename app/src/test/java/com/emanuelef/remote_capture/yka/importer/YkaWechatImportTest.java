@@ -12,6 +12,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonPrimitive;
 
 public class YkaWechatImportTest {
@@ -350,6 +351,18 @@ public class YkaWechatImportTest {
         addShotEvidence(report, 16234, 1, 1);
         YkaWechatImport.ImportResult result = generate(report);
         assertEquals(0, record(result, first.get("key").getAsString()).drawCount);
+    }
+
+    @Test public void nullBackgroundAvailabilityUsesTheObservedOwnership() throws Exception {
+        JsonObject root = catalogObject();
+        JsonObject pool = background(root, 0);
+        pool.add("unavailable_in_installed_version", JsonNull.INSTANCE);
+        JsonObject report = validReport("observed_absent");
+        addShotEvidence(report, pool.getAsJsonArray("shot_src_ids").get(0).getAsLong(), 1, 1);
+
+        YkaWechatImport.ImportResult result = YkaWechatImport.generateImportCodeFromReport(
+                report, root.toString(), 261, null, true);
+        assertEquals(1, record(result, pool.get("key").getAsString()).drawCount);
     }
 
     @Test public void unlockWayDomainCollisionCannotMarkBg42OrBg64() throws Exception {

@@ -1,7 +1,6 @@
 'use strict';
 
 const yka = require('../../yka-c2.js');
-const UPDATE_URL = '';
 
 Page({
   data: {
@@ -12,7 +11,7 @@ Page({
   },
 
   onLoad() {
-    return yka.ready({updateUrl: UPDATE_URL, autoUpdate: true});
+    return yka.ready();
   },
 
   onInput(event) {

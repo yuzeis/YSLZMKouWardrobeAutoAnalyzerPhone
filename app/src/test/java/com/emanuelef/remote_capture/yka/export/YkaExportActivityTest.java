@@ -28,6 +28,7 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.file.Files;
 import java.time.Duration;
@@ -84,6 +85,43 @@ public class YkaExportActivityTest {
         EditText input = controller.get().findViewById(R.id.yka_export_input);
         Assert.assertEquals(rawJson, input.getText().toString());
         controller.destroy();
+    }
+
+    @Test public void largeCaptureUriIsReadAndSurvivesRecreation() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        String original = "[[\"lx29\",0,0]]";
+        String paddedJson = original + " ".repeat(200_001);
+        byte[] content = paddedJson.getBytes(StandardCharsets.UTF_8);
+        Uri uri = Uri.parse("content://" + context.getPackageName()
+                + ".fileprovider/yka_reports/large-handoff.json");
+        Shadows.shadowOf(context.getContentResolver()).registerInputStreamSupplier(uri,
+                () -> new ByteArrayInputStream(content));
+        Intent intent = new Intent(context, YkaExportActivity.class).setData(uri);
+
+        ActivityController<YkaExportActivity> controller =
+                Robolectric.buildActivity(YkaExportActivity.class, intent).setup();
+        await(() -> original.equals(output(controller.get())));
+        controller.recreate();
+        await(() -> original.equals(output(controller.get())));
+        controller.pause().stop().destroy();
+    }
+
+    @Test public void exportFormatCanAdvanceWithoutReencodingRetainedFormatOne() throws Exception {
+        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
+                resource("YKACompactCatalog.json"), null);
+        String json = fullJson(catalog);
+        YkaExportActivity.CodeSet v1 = YkaExportActivity.buildCodes(json, catalog,
+                YkaCompactCodec.FORMAT_VERSION, null);
+        Assert.assertNull(v1.c2Error);
+        Assert.assertEquals(1, YkaExportCodec.decodeBase64(v1.c2Base64)[0] & 0xFF);
+        YkaExportActivity.CodeSet v2 = YkaExportActivity.buildCodes(json, catalog,
+                YkaCompactCodec.FORMAT_VERSION_2, null);
+        Assert.assertNull(v2.c2Error);
+        Assert.assertEquals(2, YkaExportCodec.decodeBase64(v2.c2Base64)[0] & 0xFF);
+        YkaExportActivity.CodeSet retained = YkaExportActivity.buildCodes(json, catalog,
+                YkaCompactCodec.FORMAT_VERSION_2, v1.c2Base64);
+        Assert.assertNull(retained.c2Error);
+        Assert.assertEquals(v1.c2Base64, retained.c2Base64);
     }
 
     @Test public void missingCatalogKeepsRawJsonAvailable()

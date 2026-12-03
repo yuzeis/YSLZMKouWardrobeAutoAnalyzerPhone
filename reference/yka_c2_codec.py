@@ -34,6 +34,7 @@ except ImportError:  # pragma: no cover
 
 HEADER_DOMAIN = b"YSLZM-WIRE-2"
 FORMAT_VERSION = 1
+MIN_WIRE_BYTES = 11
 MAX_SAFE_INTEGER = 9_007_199_254_740_991
 MIN_WIDTH = 120
 MAX_WIDTH = 1200
@@ -74,21 +75,16 @@ def _content_hash(catalog: dict[str, Any]) -> str:
     return hashlib.sha256(_ordered_bytes(value)).hexdigest()
 
 
-def _positive_vector(value: Any, length: int, name: str) -> list[int]:
-    if not isinstance(value, list) or len(value) != length or any(
+def _positive_vector(value: Any, length: int | None, name: str) -> None:
+    if not isinstance(value, list):
+        raise CodecError(f"{name} is invalid")
+    if (not value if length is None else len(value) != length) or any(
         isinstance(item, bool) or not isinstance(item, int) or item < 1
         for item in value
     ):
         raise CodecError(f"{name} is invalid")
-    return list(value)
-
-
-def _suffix_bounded(value: Sequence[int], name: str) -> None:
-    running = 0
-    for item in reversed(value):
-        running += item
-        if running > LIMIT:
-            raise CodecError(f"{name} exceeds RC-1 total")
+    if sum(value) > LIMIT:
+        raise CodecError(f"{name} exceeds RC-1 total")
 
 
 def _validate_priors(
@@ -133,8 +129,7 @@ def _validate_priors(
         if key not in keys:
             raise CodecError("slot_weight pool key is invalid")
         pool = next(pool for pool in ordinary if pool["key"] == key)
-        values = _positive_vector(vector, pool["n"], "slot_weight prior")
-        _suffix_bounded(values, "slot_weight prior")
+        _positive_vector(vector, pool["n"], "slot_weight prior")
     if "draw_zero" in priors and not isinstance(priors["draw_zero"], dict):
         raise CodecError("draw_zero priors are invalid")
     for key, vector in priors.get("draw_zero", {}).items():
@@ -152,17 +147,11 @@ def _validate_priors(
                 or not isinstance(entry, dict) or set(entry) != {"flag", "sym"}):
             raise CodecError("value prior entry is invalid")
         _positive_vector(entry["flag"], 2, "value flag prior")
-        if not isinstance(entry["sym"], list) or not entry["sym"] or any(
-            isinstance(item, bool) or not isinstance(item, int) or item < 1
-            for item in entry["sym"]
-        ):
-            raise CodecError("value symbol prior is invalid")
+        _positive_vector(entry["sym"], None, "value symbol prior")
     if "alphabet_weight" in priors:
-        values = _positive_vector(priors["alphabet_weight"], alphabet_bound - 1, "alphabet_weight prior")
-        _suffix_bounded(values, "alphabet_weight prior")
+        _positive_vector(priors["alphabet_weight"], alphabet_bound - 1, "alphabet_weight prior")
     if "bg_weight" in priors:
-        values = _positive_vector(priors["bg_weight"], background_count, "bg_weight prior")
-        _suffix_bounded(values, "bg_weight prior")
+        _positive_vector(priors["bg_weight"], background_count, "bg_weight prior")
     return priors
 
 
@@ -409,6 +398,8 @@ def _encode_subset(coder: RangeEncoder, n: int, selected: Sequence[int], weights
 
 
 def _decode_subset(coder: RangeDecoder, n: int, k: int, weights: Sequence[int] | None = None) -> list[int]:
+    if not 0 <= k <= n:
+        raise CodecError("subset size is out of range")
     rk = k
     result: list[int] = []
     for j in range(n):
@@ -510,7 +501,10 @@ class _ValueModel:
         else:
             frequencies = [sym_a[index] + 32 * counts[index] if self.seen[index] else 0 for index in range(t)]
             cumulative = sum(frequencies[:symbol])
-            coder.encode(cumulative, frequencies[symbol], sum(frequencies))
+            total = sum(frequencies)
+            if total > LIMIT:
+                raise CodecError("F11 value model exceeds the RC-1 total")
+            coder.encode(cumulative, frequencies[symbol], total)
         counts[symbol] += 1
         if sum(sym_a[index] for index, present in enumerate(self.seen) if present) + 32 * sum(counts) > LIMIT:
             self.symbol_counts[context] = [count >> 1 for count in counts]
@@ -535,6 +529,8 @@ class _ValueModel:
         else:
             frequencies = [sym_a[index] + 32 * counts[index] if self.seen[index] else 0 for index in range(t)]
             total = sum(frequencies)
+            if total > LIMIT:
+                raise CodecError("F11 value model exceeds the RC-1 total")
             value = coder.get_freq(total)
             cumulative = 0
             for symbol, frequency in enumerate(frequencies):
@@ -816,6 +812,8 @@ def _decode_payload(payload: bytes, view: _Catalog) -> tuple[int, list[int], lis
     elif background_state == 2:
         backgrounds = [1] * len(view.background)
     else:
+        if len(view.background) <= 1:
+            raise CodecError("mixed background is impossible")
         k = decode_uniform(coder, len(view.background) - 1) + 1
         weights = None if not view.priors else view.priors.get("bg_weight")
         selected = _decode_subset(coder, len(view.background), k, weights)
@@ -829,7 +827,7 @@ def decode(wire: bytes | bytearray | memoryview, catalog: dict[str, Any]) -> str
     if not isinstance(wire, (bytes, bytearray, memoryview)):
         raise TypeError("wire must be bytes")
     raw = bytes(wire)
-    if not 7 <= len(raw) <= MAX_WIRE_BYTES:
+    if not MIN_WIRE_BYTES <= len(raw) <= MAX_WIRE_BYTES:
         raise CodecError("wire length is invalid")
     if raw[0] != FORMAT_VERSION:
         raise CodecError("wire format version is unsupported")
@@ -840,7 +838,10 @@ def decode(wire: bytes | bytearray | memoryview, catalog: dict[str, Any]) -> str
     view = _catalog(catalog)
     if int.from_bytes(raw[1:3], "big") != view.catalog_id:
         raise CodecError("wire catalog does not match")
-    width, statuses, draws, subsets, backgrounds = _decode_payload(payload, view)
+    try:
+        width, statuses, draws, subsets, backgrounds = _decode_payload(payload, view)
+    except RangeCoderError as error:
+        raise CodecError("wire payload is invalid") from error
     rows: list[list[Any]] = []
     for index, pool in enumerate(view.ordinary):
         row: list[Any] = [pool["key"], draws[index], statuses[index]]

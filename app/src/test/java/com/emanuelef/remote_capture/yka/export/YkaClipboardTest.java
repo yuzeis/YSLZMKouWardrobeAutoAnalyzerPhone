@@ -63,6 +63,13 @@ public class YkaClipboardTest {
                 context, canonicalJson + " "));
     }
 
+    @Test public void oversizedTextLeavesExistingClipboardIntact() {
+        Context context = ApplicationProvider.getApplicationContext();
+        Assert.assertTrue(YkaClipboard.writeCode(context, "Current text", "original"));
+        Assert.assertFalse(YkaClipboard.writeCode(context, "Large text", "衣".repeat(200_001)));
+        Assert.assertTrue(YkaClipboard.isCodeCurrent(context, "original"));
+    }
+
     @Test public void genericCodeWriteCanBeVerifiedExactly() {
         Context context = ApplicationProvider.getApplicationContext();
         String caseCode = "YKA-0123456789ABCDEF01234567";

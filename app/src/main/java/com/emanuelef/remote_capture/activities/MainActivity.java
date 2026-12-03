@@ -36,6 +36,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission;
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.appcompat.app.ActionBarDrawerToggle;
 import androidx.appcompat.app.AlertDialog;
@@ -136,6 +137,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private AlertDialog mYkaAutoSuccessDialog;
     private AlertDialog mYkaUploadReceiptDialog;
     private boolean mYkaAutoClipboardConfirmed;
+    private boolean mYkaAutoClipboardCopyRequested;
     private boolean mYkaResultUiActive;
     private boolean mYkaPendingRead;
     private long mYkaResultRequest;
@@ -1113,8 +1115,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     return;
                 }
                 if(!pendingDialog) {
-                    startActivity(verified == null ? new Intent(this, YkaExportActivity.class)
-                            : intentForYkaExport(verified));
+                    if(verified == null)
+                        startActivity(new Intent(this, YkaExportActivity.class));
+                    else
+                        openYkaExport(verified, null);
                 } else if(YkaAutoCaptureStore.isPending(this)) {
                     // The prompt names the result it was recorded for. A different
                     // result on disk means that one was lost; never show it as new.
@@ -1130,11 +1134,28 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         });
     }
 
-    private Intent intentForYkaExport(YkaAutoCaptureStore.VerifiedArtifacts result) {
-        return YkaExportActivity.createIntent(this, result.canonicalJson,
-                getString(R.string.yka_auto_capture_source), result.warnings, result.accountId,
-                result.configId, result.configVersion, result.configPayloadSha256,
-                result.dictionaryId, result.dictionaryVersion, result.dictionaryPayloadSha256);
+    private void openYkaExport(YkaAutoCaptureStore.VerifiedArtifacts result,
+                               @Nullable Runnable afterLaunch) {
+        mYkaStatusExecutor.execute(() -> {
+            try {
+                Intent intent = YkaExportActivity.createIntent(this, result.canonicalJson,
+                        getString(R.string.yka_auto_capture_source), result.warnings,
+                        result.accountId, result.configId, result.configVersion,
+                        result.configPayloadSha256, result.dictionaryId, result.dictionaryVersion,
+                        result.dictionaryPayloadSha256, result.c2Base64);
+                runOnUiThread(() -> {
+                    if(isFinishing() || isDestroyed() || !mYkaResultUiActive) return;
+                    startActivity(intent);
+                    if(afterLaunch != null) afterLaunch.run();
+                });
+            } catch(RuntimeException error) {
+                Log.w(TAG, "Could not open verified YKA export: " + error);
+                runOnUiThread(() -> {
+                    if(!isFinishing() && !isDestroyed())
+                        Utils.showToastLong(this, R.string.error);
+                });
+            }
+        });
     }
 
     private void acknowledgeYkaResult(long completedAt) {
@@ -1145,6 +1166,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private void showVerifiedYkaAutoCapture(YkaAutoCaptureStore.VerifiedArtifacts verified,
                                             long completedAt) {
         mYkaAutoClipboardConfirmed = false;
+        mYkaAutoClipboardCopyRequested = false;
         String message = buildYkaAutoCaptureSuccessMessage(verified, false);
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(R.string.yka_auto_capture_success_title)
@@ -1166,13 +1188,12 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                         Log.w(TAG, "Keeping automatic capture pending after "
                                 + "an unconfirmed clipboard dialog was cancelled");
                 });
-        builder.setPositiveButton(R.string.yka_auto_capture_view_code, (dialog, whichButton) -> {
-            acknowledgeYkaResult(completedAt);
-            startActivity(intentForYkaExport(verified));
-        });
+        builder.setPositiveButton(R.string.yka_auto_capture_view_code, (dialog, whichButton) ->
+                openYkaExport(verified, () -> acknowledgeYkaResult(completedAt)));
         mYkaAutoSuccessDialog = builder.create();
         mYkaAutoSuccessDialog.setOnDismissListener(dialog -> {
             cancelYkaClipboardHandoff();
+            mYkaAutoClipboardCopyRequested = false;
             detachYkaClipboardFocusListener();
             mYkaAutoSuccessDialog = null;
             if(mYkaResultUiActive && completedAt != YkaAutoCaptureStore.completedAt(this))
@@ -1184,7 +1205,11 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         mYkaAutoSuccessDialog.getButton(AlertDialog.BUTTON_NEUTRAL)
                 .setOnClickListener(view ->
                         copyYkaImportCodeFromDialog(verified, true));
-        attachYkaClipboardFocusListener(mYkaAutoSuccessDialog, verified);
+        AlertDialog dialog = mYkaAutoSuccessDialog;
+        attachYkaClipboardFocusListener(dialog,
+                () -> dialog == mYkaAutoSuccessDialog && !mYkaAutoClipboardConfirmed
+                        && YkaClipboard.fitsInline(verified.canonicalJson),
+                () -> copyYkaImportCodeFromDialog(verified, mYkaAutoClipboardCopyRequested));
     }
 
     private void showPendingYkaUploadReceipt() {
@@ -1245,8 +1270,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             mYkaUploadReceiptDialog = null;
         });
         mYkaUploadReceiptDialog.show();
-        attachYkaUploadClipboardFocusListener(mYkaUploadReceiptDialog,
-                receipt);
+        AlertDialog dialog = mYkaUploadReceiptDialog;
+        attachYkaClipboardFocusListener(dialog,
+                () -> dialog == mYkaUploadReceiptDialog && mYkaUploadClipboardCopyRequested,
+                () -> copyYkaUploadCaseCode(receipt));
         mYkaUploadReceiptDialog.getButton(AlertDialog.BUTTON_NEUTRAL)
                 .setOnClickListener(view ->
                         copyYkaUploadCaseCode(receipt));
@@ -1346,41 +1373,18 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             Utils.showToast(this, R.string.copied);
     }
 
-    private void attachYkaUploadClipboardFocusListener(
-            AlertDialog dialog,
-            YkaUploadReceiptStore.Receipt receipt) {
-        detachYkaClipboardFocusListener();
-        if(dialog.getWindow() == null) {
-            Log.w(TAG, "Upload receipt dialog window is unavailable");
-            return;
-        }
-        View decor = dialog.getWindow().getDecorView();
-        ViewTreeObserver.OnWindowFocusChangeListener listener = hasFocus -> {
-            if(shouldAttemptYkaUploadCaseCodeCopy(
-                    mYkaUploadClipboardCopyRequested,
-                    dialog == mYkaUploadReceiptDialog && dialog.isShowing(),
-                    hasFocus) && !mYkaClipboardHandoffInProgress)
-                decor.post(() -> {
-                    if(shouldAttemptYkaUploadCaseCodeCopy(
-                            mYkaUploadClipboardCopyRequested,
-                            dialog == mYkaUploadReceiptDialog
-                                    && dialog.isShowing(),
-                            decor.hasWindowFocus())
-                            && !mYkaClipboardHandoffInProgress)
-                        copyYkaUploadCaseCode(receipt);
-                });
-        };
-        mYkaClipboardFocusView = decor;
-        mYkaClipboardFocusListener = listener;
-        decor.getViewTreeObserver().addOnWindowFocusChangeListener(listener);
-    }
-
     private void copyYkaImportCodeFromDialog(
             YkaAutoCaptureStore.VerifiedArtifacts verified,
             boolean showFailure) {
         AlertDialog dialog = mYkaAutoSuccessDialog;
         if(dialog == null || !dialog.isShowing() || dialog.getWindow() == null)
             return;
+        if(!YkaClipboard.fitsInline(verified.canonicalJson)) {
+            if(showFailure)
+                Utils.showToastLong(this, R.string.yka_copy_too_large);
+            return;
+        }
+        if(showFailure) mYkaAutoClipboardCopyRequested = true;
         View decor = dialog.getWindow().getDecorView();
         if(showFailure && mYkaAutoClipboardConfirmed) {
             // Explicit tap after confirmation: the user may have copied something else
@@ -1445,6 +1449,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 mYkaClipboardHandoffInProgress = false;
             Log.w(TAG, "Clipboard handoff could not be verified after "
                     + ykaClipboardMaxAttempts() + " foreground attempts");
+            mYkaAutoClipboardCopyRequested = false;
             if(showFailure)
                 Utils.showToastLong(this,
                         R.string.yka_auto_capture_copy_failure);
@@ -1477,39 +1482,29 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void attachYkaClipboardFocusListener(
-            AlertDialog dialog,
-            YkaAutoCaptureStore.VerifiedArtifacts verified) {
+            AlertDialog dialog, java.util.function.BooleanSupplier shouldResume,
+            Runnable resume) {
         detachYkaClipboardFocusListener();
         if(dialog.getWindow() == null) {
-            Log.w(TAG, "Automatic capture dialog window is unavailable");
+            Log.w(TAG, "YKA clipboard dialog window is unavailable");
             return;
         }
         View decor = dialog.getWindow().getDecorView();
+        Runnable whenFocused = () -> {
+            if(dialog.isShowing() && decor.hasWindowFocus()
+                    && !mYkaClipboardHandoffInProgress && shouldResume.getAsBoolean())
+                resume.run();
+        };
         ViewTreeObserver.OnWindowFocusChangeListener listener = hasFocus -> {
-            if(shouldAttemptYkaClipboardCopy(
-                    dialog == mYkaAutoSuccessDialog && dialog.isShowing(),
-                    mYkaAutoClipboardConfirmed, hasFocus)
-                    && !mYkaClipboardHandoffInProgress)
-                decor.post(() -> {
-                    if(shouldAttemptYkaClipboardCopy(
-                            dialog == mYkaAutoSuccessDialog
-                                    && dialog.isShowing(),
-                            mYkaAutoClipboardConfirmed,
-                            decor.hasWindowFocus())
-                            && !mYkaClipboardHandoffInProgress)
-                        copyYkaImportCodeFromDialog(verified, false);
-                });
+            if(hasFocus) decor.post(whenFocused);
+            else if(dialog.isShowing() && shouldResume.getAsBoolean()
+                    && mYkaClipboardHandoffInProgress)
+                cancelYkaClipboardHandoff();
         };
         mYkaClipboardFocusView = decor;
         mYkaClipboardFocusListener = listener;
         decor.getViewTreeObserver().addOnWindowFocusChangeListener(listener);
-        decor.post(() -> {
-            if(shouldAttemptYkaClipboardCopy(
-                    dialog == mYkaAutoSuccessDialog && dialog.isShowing(),
-                    mYkaAutoClipboardConfirmed, decor.hasWindowFocus())
-                    && !mYkaClipboardHandoffInProgress)
-                copyYkaImportCodeFromDialog(verified, false);
-        });
+        decor.post(whenFocused);
     }
 
     private void detachYkaClipboardFocusListener() {
@@ -1532,8 +1527,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         if(dialog == null || !dialog.isShowing())
             return;
         mYkaAutoClipboardConfirmed = true;
+        mYkaAutoClipboardCopyRequested = false;
         cancelYkaClipboardHandoff();
-        detachYkaClipboardFocusListener();
         dialog.setMessage(buildYkaAutoCaptureSuccessMessage(verified, true));
         if(shouldShowYkaClipboardSuccessToast(showToast,
                 Build.VERSION.SDK_INT))

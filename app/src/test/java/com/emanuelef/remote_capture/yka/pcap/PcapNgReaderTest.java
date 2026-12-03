@@ -135,6 +135,30 @@ public class PcapNgReaderTest {
     assertArrayEquals(new byte[]{'b'},flows.get(1).clientToServer);
   }
 
+  @Test public void reorderedFinKeepsLastDataInClosingConnection() throws Exception {
+    List<YkaTcpFlow> flows = YkaTcpReassembler.reassemble(PcapNgReader.read(cap(
+            client(100, 0x02, new byte[0]), server(500, 0x12, new byte[0]),
+            client(101, 0x18, new byte[]{'a'}), client(103, 0x11, new byte[0]),
+            client(102, 0x18, new byte[]{'b'}))));
+    assertEquals(1, flows.size());
+    assertArrayEquals(new byte[]{'a', 'b'}, flows.get(0).clientToServer);
+    assertTrue(flows.get(0).finOrResetSeen);
+  }
+
+  @Test public void lateControlPacketsStayWithCompletedGeneration() throws Exception {
+    List<YkaTcpFlow> flows = YkaTcpReassembler.reassemble(PcapNgReader.read(cap(
+            client(100, 0x02, new byte[0]), server(500, 0x12, new byte[0]),
+            client(101, 0x18, new byte[]{'a'}), client(102, 0x11, new byte[0]),
+            client(1000, 0x02, new byte[0]), server(500, 0x12, new byte[0]),
+            server(2000, 0x12, new byte[0]), client(102, 0x11, new byte[0]),
+            client(1001, 0x18, new byte[]{'b'}))));
+    assertEquals(2, flows.size());
+    assertArrayEquals(new byte[]{'a'}, flows.get(0).clientToServer);
+    assertArrayEquals(new byte[]{'b'}, flows.get(1).clientToServer);
+    assertTrue(flows.get(1).handshakeComplete());
+    assertFalse(flows.get(1).finOrResetSeen);
+  }
+
   @Test public void acceptedNewGenerationPayloadIsNotStolenByHistoricalFlow()
           throws Exception {
     List<YkaTcpFlow> flows=YkaTcpReassembler.reassemble(PcapNgReader.read(cap(

@@ -1,0 +1,2 @@
+*.sh text eol=lf
+/sdk/miniprogram/pako_inflate.umd.min.js text eol=lf

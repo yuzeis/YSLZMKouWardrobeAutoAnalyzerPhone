@@ -5,6 +5,7 @@
 *.iml
 *.ipr
 local.properties
+/.pi/
 .DS_Store
 
 # Build and release intermediates

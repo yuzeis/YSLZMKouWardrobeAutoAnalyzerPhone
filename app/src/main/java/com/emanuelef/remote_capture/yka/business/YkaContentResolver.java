@@ -123,24 +123,12 @@ public final class YkaContentResolver {
             List<YkaProtocol.CompactFrame> client = clientFlows.get(index);
             if(server == null || client == null)
                 throw new IllegalArgumentException("flow group is null");
-            resolvedServer.addAll(resolveList(server, profile, observed,
-                    false, false));
-            resolvedClient.addAll(resolveList(client, profile, observed,
-                    true, hasWardrobeEvidence(server)));
+            // Frame offsets are positions within one TCP direction.
+            resolvedServer.addAll(preferValidatedProfile(
+                    resolveList(server, profile, false, false)));
+            resolvedClient.addAll(preferValidatedProfile(
+                    resolveList(client, profile, true, hasWardrobeEvidence(server))));
         }
-        Set<Long> validatedProfileSemantics = new LinkedHashSet<>();
-        Set<Long> fallbackSemantics = new LinkedHashSet<>();
-        for(ResolvedFrame resolved : concatResolved(resolvedServer, resolvedClient))
-            if("profile".equals(resolved.mode) && profilePayloadValidated(resolved))
-                validatedProfileSemantics.add(resolved.frame.getTypeId());
-            else if("content_fallback".equals(resolved.mode))
-                fallbackSemantics.add(resolved.frame.getTypeId());
-        resolvedServer = preferFallbackOverUnvalidatedProfile(
-                resolvedServer, fallbackSemantics);
-        resolvedClient = preferFallbackOverUnvalidatedProfile(
-                resolvedClient, fallbackSemantics);
-        resolvedServer = preferValidatedProfile(resolvedServer, validatedProfileSemantics);
-        resolvedClient = preferValidatedProfile(resolvedClient, validatedProfileSemantics);
         List<ResolvedFrame> combined = concatResolved(resolvedServer, resolvedClient);
         Map<Long, Set<Long>> semanticByObservedOpcode = new LinkedHashMap<>();
         for(ResolvedFrame resolved : combined)
@@ -158,7 +146,6 @@ public final class YkaContentResolver {
             if(fallbackOpcodes.size() > 1) ambiguous.addAll(fallbackOpcodes);
         List<YkaProtocol.CompactFrame> s = withoutAmbiguous(resolvedServer, ambiguous);
         List<YkaProtocol.CompactFrame> c = withoutAmbiguous(resolvedClient, ambiguous);
-        observed.clear();
         for(ResolvedFrame frame : resolvedServer)
             if(!ambiguous.contains(frame.observedOpcode)) observed.add(frame.observedOpcode);
         for(ResolvedFrame frame : resolvedClient)
@@ -177,13 +164,11 @@ public final class YkaContentResolver {
 
     private static List<ResolvedFrame> resolveList(List<YkaProtocol.CompactFrame> input,
                                                     YkaCompatibilityProfile profile,
-                                                    Set<Long> observed,
                                                     boolean clientDirection,
                                                     boolean allowClientAckFallback) {
         List<ResolvedFrame> out = new ArrayList<>();
         for (YkaProtocol.CompactFrame frame : input) {
             checkCancelled();
-            observed.add(frame.getTypeId());
             boolean configuredWrapper =
                     profile.serverBusinessWrapperTypeIds.contains(frame.getTypeId());
             long configuredDirect = configuredSemantic(profile, frame.getTypeId());
@@ -192,7 +177,6 @@ public final class YkaContentResolver {
                 Candidate wrapped = unwrap(frame);
                 if (wrapped == null)
                     continue;
-                observed.add(wrapped.commandId);
                 long configured = configuredSemantic(profile, wrapped.commandId);
                 if(!allowedDirection(configured, clientDirection))
                     configured = 0;
@@ -208,7 +192,8 @@ public final class YkaContentResolver {
                 String semantic = semanticForPayload(wrapped.payload, clientDirection,
                         allowClientAckFallback);
                 long contentId = semanticId(semantic);
-                if (contentId != 0 && contentId != configured) {
+                if (contentId != 0 && contentId != configured
+                        && !profilePayloadValidated(configured, wrapped.payload)) {
                     out.add(normalized(frame, contentId, wrapped.payload,
                             "content_fallback", wrapped.commandId));
                 } else if (configured != 0) {
@@ -232,7 +217,8 @@ public final class YkaContentResolver {
                 }
                 long contentId = semanticId(semanticForPayload(directPayload,
                         clientDirection, allowClientAckFallback));
-                if (contentId != 0 && contentId != configuredDirect) {
+                if (contentId != 0 && contentId != configuredDirect
+                        && !profilePayloadValidated(configuredDirect, directPayload)) {
                     out.add(normalized(frame, contentId, directPayload,
                             "content_fallback", frame.getTypeId()));
                 } else {
@@ -251,11 +237,10 @@ public final class YkaContentResolver {
                         frame.getTypeId()));
             Candidate wrapped = unwrap(frame);
             if (wrapped != null) {
-                observed.add(wrapped.commandId);
                 long wrappedConfiguredId = configuredSemantic(profile, wrapped.commandId);
                 if(!allowedDirection(wrappedConfiguredId, clientDirection)
                         || (wrappedConfiguredId != 0
-                        && !profilePayloadAccepted(wrappedConfiguredId, wrapped.payload)))
+                        && !profilePayloadValidated(wrappedConfiguredId, wrapped.payload)))
                     wrappedConfiguredId = 0;
                 long wrappedContentId = semanticId(semanticForPayload(wrapped.payload,
                         clientDirection, allowClientAckFallback));
@@ -301,8 +286,8 @@ public final class YkaContentResolver {
             if(allowClientAckFallback && isAck(parsed))
                 matches.add("fashion_info_ack");
         } else {
-            if(isWardrobe(parsed)) matches.add("fashion_info");
-            if(isLottery(parsed)) matches.add("luckydraw_operate_re");
+            if(isWardrobe(parsed, false)) matches.add("fashion_info");
+            if(isLotterySnapshot(parsed, false)) matches.add("luckydraw_operate_re");
             if(isShot(parsed, 6)) matches.add("photo_operate_re");
         }
         return matches.size() == 1 ? matches.get(0) : null;
@@ -332,46 +317,85 @@ public final class YkaContentResolver {
     }
     private static boolean isWardrobe(byte[] d) {
         YkaProtocol.ProtobufParseResult p = parse(d);
-        return p != null && isWardrobe(p);
+        return p != null && isWardrobe(p, false);
     }
-    private static boolean isWardrobe(YkaProtocol.ProtobufParseResult p) {
-        if(first(p, 32) == null) return false;
-        List<byte[]> rows = YkaProtocol.protobufBytes(p, 2); if (rows.isEmpty()) rows = YkaProtocol.protobufBytes(p, 4);
-        if (rows.isEmpty()) return false;
-        for (byte[] row : rows) { YkaProtocol.ProtobufParseResult q = parse(row); if (q == null || first(q, 1) == null || first(q, 1) <= 0) return false; }
+    private static boolean isWardrobe(YkaProtocol.ProtobufParseResult p, boolean allowEmpty) {
+        List<BigInteger> cursors = YkaProtocol.protobufVarints(p, 32);
+        if(cursors.size() != 1 || hasWrongWireType(p, 32, 0)
+                || hasWrongWireType(p, 2, 2))
+            return false;
+        List<byte[]> rows = YkaProtocol.protobufBytes(p, 2);
+        if(rows.isEmpty())
+            rows = YkaProtocol.protobufBytes(p, 4);
+        if(rows.isEmpty())
+            return allowEmpty && cursors.get(0).signum() == 0;
+        for(byte[] row : rows) {
+            YkaProtocol.ProtobufParseResult detail = parse(row);
+            if(detail == null || first(detail, 1) == null || first(detail, 1) <= 0)
+                return false;
+        }
         return true;
     }
-    private static boolean isLottery(byte[] d) {
-        YkaProtocol.ProtobufParseResult p = parse(d);
-        return p != null && isLottery(p);
-    }
-    private static boolean isLottery(YkaProtocol.ProtobufParseResult p) {
-        if(first(p, 2) == null || first(p, 2) != 1) return false;
-        if (YkaProtocol.protobufVarints(p, 2).size() != 1
-                || YkaProtocol.protobufVarints(p, 3).size() > 1
-                || (first(p, 3) != null && first(p, 3) != 0)) return false;
-        List<byte[]> rows = YkaProtocol.protobufBytes(p, 7); if (rows.isEmpty()) return false;
-        for (byte[] row : rows) { YkaProtocol.ProtobufParseResult q = parse(row); if (q == null || first(q, 1) == null || first(q, 1) <= 0 || first(q, 5) == null || first(q, 5) < 0) return false; }
+
+    private static boolean isLotterySnapshot(YkaProtocol.ProtobufParseResult p,
+                                             boolean allowEmpty) {
+        if(!isSuccessfulSnapshot(p) || hasWrongWireType(p, 7, 2))
+            return false;
+        List<byte[]> rows = YkaProtocol.protobufBytes(p, 7);
+        if(rows.isEmpty())
+            return allowEmpty && !hasField(p, 6);
+        Set<Long> ids = new LinkedHashSet<>();
+        for(byte[] row : rows) {
+            YkaProtocol.ProtobufParseResult detail = parse(row);
+            if(detail == null)
+                return false;
+            Long id = first(detail, 1);
+            Long amount = first(detail, 5);
+            if(id == null || id <= 0 || !ids.add(id) || amount == null || amount < 0)
+                return false;
+        }
         return true;
     }
-    private static boolean isShot(byte[] d) {
-        return isShot(d, 6);
+
+    private static boolean isSuccessfulSnapshot(YkaProtocol.ProtobufParseResult p) {
+        List<BigInteger> operations = YkaProtocol.protobufVarints(p, 2);
+        List<BigInteger> status = YkaProtocol.protobufVarints(p, 3);
+        return operations.size() == 1 && BigInteger.ONE.equals(operations.get(0))
+                && (status.isEmpty() || (status.size() == 1 && status.get(0).signum() == 0))
+                && !hasWrongWireType(p, 2, 0) && !hasWrongWireType(p, 3, 0);
     }
-    private static boolean isConfiguredShot(byte[] d) {
-        return isShot(d, 3);
+
+    private static boolean hasField(YkaProtocol.ProtobufParseResult p, int number) {
+        BigInteger fieldNumber = BigInteger.valueOf(number);
+        for(YkaProtocol.ProtobufField field : p.getFields())
+            if(fieldNumber.equals(field.getNumber()))
+                return true;
+        return false;
     }
-    private static boolean isShot(byte[] d, int minimumValueCount) {
-        YkaProtocol.ProtobufParseResult p = parse(d);
-        return p != null && isShot(p, minimumValueCount);
+
+    private static boolean hasWrongWireType(YkaProtocol.ProtobufParseResult p,
+                                            int number, int wireType) {
+        BigInteger fieldNumber = BigInteger.valueOf(number);
+        for(YkaProtocol.ProtobufField field : p.getFields())
+            if(fieldNumber.equals(field.getNumber()) && field.getWireType() != wireType)
+                return true;
+        return false;
     }
+
     private static boolean isShot(YkaProtocol.ProtobufParseResult p,
                                   int minimumValueCount) {
-        if(first(p, 2) == null || first(p, 2) != 1) return false;
-        if (YkaProtocol.protobufVarints(p, 2).size() != 1
-                || YkaProtocol.protobufVarints(p, 3).size() > 1
-                || (first(p, 3) != null && first(p, 3) != 0)) return false;
-        List<BigInteger> values = new ArrayList<>(YkaProtocol.protobufVarints(p, 6));
-        for(byte[] packed : YkaProtocol.protobufBytes(p, 6)) {
+        if(!isSuccessfulSnapshot(p))
+            return false;
+        List<BigInteger> numbers = YkaProtocol.protobufVarints(p, 6);
+        List<byte[]> packedValues = YkaProtocol.protobufBytes(p, 6);
+        for(YkaProtocol.ProtobufField field : p.getFields()) {
+            checkCancelled();
+            if(BigInteger.valueOf(6).equals(field.getNumber())
+                    && field.getWireType() != 0 && field.getWireType() != 2)
+                return false;
+        }
+        List<BigInteger> values = new ArrayList<>(numbers);
+        for(byte[] packed : packedValues) {
             checkCancelled();
             int position = 0;
             while(position < packed.length) {
@@ -381,6 +405,8 @@ public final class YkaContentResolver {
                             packed, position);
                     values.add(value.getValue());
                     position = value.getNextOffset();
+                } catch(CancellationException cancelled) {
+                    throw cancelled;
                 } catch(RuntimeException error) {
                     return false;
                 }
@@ -425,48 +451,36 @@ public final class YkaContentResolver {
                                                        List<ResolvedFrame> b) {
         List<ResolvedFrame> result = new ArrayList<>(a); result.addAll(b); return result;
     }
-    private static List<ResolvedFrame> preferValidatedProfile(
-            List<ResolvedFrame> frames, Set<Long> profileSemantics) {
+    private static List<ResolvedFrame> preferValidatedProfile(List<ResolvedFrame> frames) {
         Map<Long, Integer> latestValidatedOffset = new LinkedHashMap<>();
+        Map<Long, Integer> latestFallbackOffset = new LinkedHashMap<>();
         for(ResolvedFrame frame : frames) {
-            if(!"profile".equals(frame.mode) || !profilePayloadValidated(frame))
-                continue;
             long semantic = frame.frame.getTypeId();
-            Integer latest = latestValidatedOffset.get(semantic);
-            if(latest == null || frame.frame.getOffset() > latest)
-                latestValidatedOffset.put(semantic, frame.frame.getOffset());
+            if("profile".equals(frame.mode) && hasStrongSemanticValidator(semantic))
+                latestValidatedOffset.merge(semantic, frame.frame.getOffset(), Math::max);
+            else if("content_fallback".equals(frame.mode))
+                latestFallbackOffset.merge(semantic, frame.frame.getOffset(), Math::max);
         }
         List<ResolvedFrame> result = new ArrayList<>();
         for(ResolvedFrame frame : frames) {
             long semantic = frame.frame.getTypeId();
-            if("content_fallback".equals(frame.mode)
-                    && profileSemantics.contains(semantic))
+            Integer latest = latestValidatedOffset.get(semantic);
+            if("content_fallback".equals(frame.mode) && latest != null)
                 continue;
-            Integer laterValidated = latestValidatedOffset.get(semantic);
-            if("profile_unvalidated".equals(frame.mode) && laterValidated != null
-                    && (frame.frame.getOffset() < laterValidated
-                    || isNonSnapshotOperation(semantic, frame.frame.getPayload()))) {
-                // A draw (737 op 2/4) or photo action (740 op != 1) after the validated
-                // snapshot is a different operation of an already validated opcode, not
-                // evidence of a wrong mapping. Staleness of the draw snapshot is reported
-                // separately by the business layer (draws_after_snapshot).
-                result.add(recoveredProfile(frame));
-                continue;
+            if("profile_unvalidated".equals(frame.mode)) {
+                Integer fallback = latestFallbackOffset.get(semantic);
+                if(latest == null && fallback != null && frame.frame.getOffset() < fallback)
+                    continue;
+                if(latest != null && frame.frame.getOffset() < latest) {
+                    result.add(recoveredProfile(frame));
+                    continue;
+                }
             }
             result.add(frame);
         }
         return result;
     }
-    private static boolean isNonSnapshotOperation(long semantic, byte[] payload) {
-        if(semantic != 737L && semantic != 740L)
-            return false;
-        YkaProtocol.ProtobufParseResult parsed = parse(payload);
-        if(parsed == null)
-            return false;
-        List<BigInteger> operations = YkaProtocol.protobufVarints(parsed, 2);
-        return operations.size() == 1 && operations.get(0).signum() > 0
-                && operations.get(0).longValue() != 1L;
-    }
+
     private static ResolvedFrame recoveredProfile(ResolvedFrame frame) {
         String transport = frame.frame.getTransport().replace(
                 "profile_unvalidated:", "profile_recovered:");
@@ -474,35 +488,50 @@ public final class YkaContentResolver {
                 frame.frame.getTypeId(), frame.frame.getPayload(), transport),
                 frame.observedOpcode, frame.outerOpcode, "profile_recovered");
     }
-    private static List<ResolvedFrame> preferFallbackOverUnvalidatedProfile(
-            List<ResolvedFrame> frames, Set<Long> fallbackSemantics) {
-        List<ResolvedFrame> result = new ArrayList<>();
-        for(ResolvedFrame frame : frames)
-            if(!"profile_unvalidated".equals(frame.mode)
-                    || !fallbackSemantics.contains(frame.frame.getTypeId()))
-                result.add(frame);
-        return result;
-    }
-    private static boolean profilePayloadValidated(ResolvedFrame resolved) {
-        return profilePayloadValidated(resolved.frame.getTypeId(), resolved.frame.getPayload());
-    }
     private static boolean profilePayloadValidated(long semantic, byte[] payload) {
-        if(semantic == 143L) return isAck(payload);
-        if(semantic == 576L) return isWardrobe(payload);
-        if(semantic == 737L) return isLottery(payload);
-        if(semantic == 740L) return isConfiguredShot(payload);
-        return false;
+        if(!hasStrongSemanticValidator(semantic))
+            return false;
+        YkaProtocol.ProtobufParseResult parsed = parse(payload);
+        if(parsed == null)
+            return false;
+        if(semantic == 143L)
+            return parsed.getFields().size() == 1 && first(parsed, 2) != null;
+        if(semantic == 576L)
+            return isWardrobe(parsed, true);
+        if(semantic == 737L)
+            return isLotterySnapshot(parsed, true);
+        return !hasField(parsed, 7) && isShot(parsed, 0);
     }
+
     private static boolean profilePayloadAccepted(long semantic, byte[] payload) {
         return complete(payload);
     }
     private static String profileMode(long semantic, byte[] payload) {
         if(isExplicitErrorResponse(semantic, payload))
             return "profile_ignored_error";
+        if(semantic == 737L || semantic == 740L) {
+            YkaProtocol.ProtobufParseResult parsed = parse(payload);
+            if(parsed != null && isProfileOperation(semantic, parsed))
+                return "profile_operation";
+        }
         return hasStrongSemanticValidator(semantic)
                 && !profilePayloadValidated(semantic, payload)
                 ? "profile_unvalidated" : "profile";
     }
+    private static boolean isProfileOperation(long semantic,
+                                              YkaProtocol.ProtobufParseResult parsed) {
+        List<BigInteger> operations = YkaProtocol.protobufVarints(parsed, 2);
+        List<BigInteger> status = YkaProtocol.protobufVarints(parsed, 3);
+        if(operations.size() != 1 || operations.get(0).signum() <= 0
+                || operations.get(0).bitLength() > 31 || BigInteger.ONE.equals(operations.get(0))
+                || status.size() > 1 || hasWrongWireType(parsed, 2, 0)
+                || hasWrongWireType(parsed, 3, 0))
+            return false;
+        if(!status.isEmpty() && status.get(0).signum() != 0)
+            return false;
+        return semantic == 740L || YkaBusiness.completedDrawResults(parsed) != null;
+    }
+
     private static boolean isExplicitErrorResponse(long semantic, byte[] payload) {
         if(semantic != 737L && semantic != 740L)
             return false;
@@ -511,8 +540,10 @@ public final class YkaContentResolver {
             return false;
         List<BigInteger> opTypes = YkaProtocol.protobufVarints(parsed, 2);
         List<BigInteger> errorCodes = YkaProtocol.protobufVarints(parsed, 3);
-        return opTypes.size() == 1 && opTypes.get(0).longValue() == 1L
-                && errorCodes.size() == 1 && errorCodes.get(0).signum() != 0;
+        return opTypes.size() == 1 && opTypes.get(0).signum() > 0
+                && opTypes.get(0).bitLength() <= 31
+                && errorCodes.size() == 1 && errorCodes.get(0).signum() != 0
+                && !hasWrongWireType(parsed, 2, 0) && !hasWrongWireType(parsed, 3, 0);
     }
     private static boolean hasStrongSemanticValidator(long semantic) {
         return semantic == 143L || semantic == 576L

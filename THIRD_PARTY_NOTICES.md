@@ -21,3 +21,7 @@ Android and JVM dependencies are declared with versions in `build.gradle` and
 authoritative. Icon and font attributions are retained under `ICONS_LICENSE/`
 and in the app's open-source licenses screen. Audio terms are documented in
 `AUDIO_LICENSES.md`.
+
+The mini-program SDK bundles the inflate-only UMD build of pako 3.0.1
+at `sdk/miniprogram/pako_inflate.umd.min.js`. Its upstream MIT notice is
+in `LICENSES/pako-3.0.1-LICENSE.txt`.

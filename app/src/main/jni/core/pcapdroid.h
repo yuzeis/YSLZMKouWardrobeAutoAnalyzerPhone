@@ -282,6 +282,7 @@ typedef struct pcapdroid {
         int max_pkts_per_flow;
         int max_dump_size;
         int tcp_port;
+        bool closing;
         pcap_dumper_t *dumper;
     } pcap_dump;
 

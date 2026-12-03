@@ -55,6 +55,22 @@ import java.util.concurrent.locks.ReentrantLock;
 
 public class YkaProtocolTest {
     @Test
+    public void protobufFieldLimitPreservesTheParsedPrefix() {
+        ProtobufParseResult atLimit = YkaProtocol.parseProtobuf(
+                new byte[]{8, 1, 16, 2}, 2);
+        assertTrue(atLimit.isComplete());
+        assertEquals(2, atLimit.getFields().size());
+
+        byte[] threeFields = {8, 1, 16, 2, 24, 3};
+        ProtobufParseResult overLimit = YkaProtocol.parseProtobuf(threeFields, 2);
+        assertFalse(overLimit.isComplete());
+        assertEquals(2, overLimit.getFields().size());
+        assertEquals(4, overLimit.getConsumed());
+        assertEquals("protobuf field count exceeds limit: 2", overLimit.getError());
+        assertTrue(YkaProtocol.parseProtobuf(threeFields).isComplete());
+    }
+
+    @Test
     public void protobufParseCacheSharesExactContentAndStaysBounded() throws Exception {
         YkaProtocol.ProtobufParseCache cache = new YkaProtocol.ProtobufParseCache(2, 4, 4096);
         byte[] first = new byte[]{8, 1};

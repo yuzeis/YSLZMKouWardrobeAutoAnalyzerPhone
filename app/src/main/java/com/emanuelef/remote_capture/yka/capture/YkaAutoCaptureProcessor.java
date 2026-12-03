@@ -91,7 +91,7 @@ public final class YkaAutoCaptureProcessor {
                 bundle.configVersion(), bundle.signedPayloadSha256(),
                 dictionary.dictionaryId(), dictionary.dictionaryVersion(),
                 dictionary.payloadSha(), SOURCE_CONFIGURATION,
-                SOURCE_CONFIGURATION, pair.catalog());
+                SOURCE_CONFIGURATION, pair.catalog(), dictionary.exportFormatVersion(), true);
     }
 
     private static Result finish(JsonObject report, String poolCatalogJson,
@@ -102,7 +102,8 @@ public final class YkaAutoCaptureProcessor {
                                  YkaCompactCodec.Catalog catalog) {
         return finish(report, poolCatalogJson, configId, configVersion,
                 configPayloadSha, dictionaryId, dictionaryVersion,
-                dictionaryPayloadSha, assetProvenance, analysisSource, catalog, true);
+                dictionaryPayloadSha, assetProvenance, analysisSource, catalog,
+                YkaCompactCodec.FORMAT_VERSION, true);
     }
 
     private static Result finish(JsonObject report, String poolCatalogJson,
@@ -111,7 +112,7 @@ public final class YkaAutoCaptureProcessor {
                                  long dictionaryVersion, String dictionaryPayloadSha,
                                  String assetProvenance, String analysisSource,
                                  YkaCompactCodec.Catalog catalog,
-                                 boolean compatibilityMode) {
+                                 int formatVersion, boolean compatibilityMode) {
         checkCancelled();
         if(compatibilityMode)
             report = YkaCompatibilityMode.apply(report, true);
@@ -134,18 +135,22 @@ public final class YkaAutoCaptureProcessor {
         JsonArray rows = YkaWechatImport.parseImportRows(canonical);
         checkCancelled();
         String c2Base64 = "";
+        int c2FormatVersion = 0;
         if(catalog != null) {
             try {
                 // Projection belongs inside the fallback: a catalog that cannot represent
                 // this JSON must leave the JSON result intact (C2 is optional).
                 YkaCompactCodec.Projection projected = YkaCompactCodec.projectRows(rows, catalog);
-                byte[] wire = projected.encode();
+                byte[] wire = projected.encode(formatVersion);
                 checkCancelled();
                 if(!projected.canonicalJson().equals(YkaCompactCodec.decode(wire, catalog)))
                     throw new IllegalStateException("automatic C2 self-check failed");
                 c2Base64 = YkaExportCodec.encodeBase64(wire);
                 if(!Arrays.equals(wire, YkaExportCodec.decodeBase64(c2Base64)))
                     throw new IllegalStateException("automatic C2 Base64 self-check failed");
+                c2FormatVersion = wire[0] & 0xff;
+            } catch(CancellationException cancelled) {
+                throw cancelled;
             } catch(RuntimeException compactFailure) {
                 imported.warnings.add("C2 导入码生成失败；已保留可用的原始 JSON："
                         + safeMessage(compactFailure));
@@ -188,6 +193,7 @@ public final class YkaAutoCaptureProcessor {
         report.addProperty("parser_mode", parserMode);
         report.addProperty("asset_provenance", assetProvenance);
         report.addProperty("analysis_source", analysisSource);
+        report.addProperty("c2_format_version", c2FormatVersion);
         String bindingMode = framedIdentity ? BINDING_FRAMED_ACCOUNT : BINDING_WARDROBE_ONLY;
         String binding = framedIdentity
                 ? accountBindingSha256(accountFingerprint, canonicalSha256,
@@ -201,7 +207,7 @@ public final class YkaAutoCaptureProcessor {
                 binding,
                 parserMode, assetProvenance, analysisSource,
                 configId, configVersion, configPayloadSha, dictionaryId,
-                dictionaryVersion, dictionaryPayloadSha,
+                dictionaryVersion, dictionaryPayloadSha, c2FormatVersion,
                 catalog == null ? 0 : catalog.catalogIdValue(),
                 catalog == null ? "" : catalog.contentSha256());
     }
@@ -239,12 +245,13 @@ public final class YkaAutoCaptureProcessor {
         }
         if(!hasIdentityBlocker)
             return null;
-        // Only surface a dedicated identity state when all other evidence is complete.
+        // A conflict vetoes export even when another part of the capture is incomplete.
+        if(conflict)
+            return new AccountIdentityFailure(false);
+        // Missing identity remains a dedicated state only for otherwise complete evidence.
         int blockerCount = verdict.getAsJsonArray("blockers").size();
         if(blockerCount != 1)
             return null;
-        if(conflict)
-            return new AccountIdentityFailure(false);
         return missing ? new AccountIdentityFailure(true) : null;
     }
 
@@ -258,7 +265,7 @@ public final class YkaAutoCaptureProcessor {
                 && !((AccountIdentityFailure)failure).missing;
     }
 
-    private static final class AccountIdentityFailure extends IllegalStateException {
+    static final class AccountIdentityFailure extends IllegalStateException {
         final boolean missing;
 
         AccountIdentityFailure(boolean missing) {
@@ -278,9 +285,10 @@ public final class YkaAutoCaptureProcessor {
         String captureSha256 = YkaCaptureAnalyzer.captureSha256(pcapng);
         Set<Integer> servicePorts = new LinkedHashSet<>(
                 YkaCompatibilityProfile.builtIn().servicePorts);
+        YkaCompatibilityProfile parsedProfile = null;
         try {
-            servicePorts.addAll(YkaCompatibilityProfile.load(
-                    compatibilityProfileJson).servicePorts);
+            parsedProfile = YkaCompatibilityProfile.load(compatibilityProfileJson);
+            servicePorts.addAll(parsedProfile.servicePorts);
         } catch(RuntimeException ignoredInvalidPreferredProfile) {
             // The configured candidate remains fail-closed while the built-in candidate runs.
         }
@@ -303,7 +311,7 @@ public final class YkaAutoCaptureProcessor {
                                 compactCatalogJson, null),
                         poolCatalogJson, "", 0,
                         "", "", 0, "", SOURCE_CONFIGURATION,
-                        SOURCE_BUILT_IN, catalog));
+                        SOURCE_BUILT_IN, catalog), requiresConfiguredIdentity(parsedProfile));
     }
 
     public static Result processFastest(byte[] pcapng, YkaConfigBundle bundle,
@@ -334,7 +342,8 @@ public final class YkaAutoCaptureProcessor {
                         bundle.poolCatalogJson(),
                         bundle.configId(), bundle.configVersion(), bundle.signedPayloadSha256(),
                         "", 0, "", SOURCE_CONFIGURATION,
-                        SOURCE_BUILT_IN, catalog));
+                        SOURCE_BUILT_IN, catalog),
+                requiresConfiguredIdentity(bundle.compatibilityProfile()));
     }
 
     public static Result processFastest(byte[] pcapng,
@@ -420,14 +429,26 @@ public final class YkaAutoCaptureProcessor {
                         pair.dictionary().dictionaryId(),
                         pair.dictionary().dictionaryVersion(),
                         pair.dictionary().payloadSha(), SOURCE_CONFIGURATION,
-                        SOURCE_CONFIGURATION, pair.catalog(), compatibilityMode),
+                        SOURCE_CONFIGURATION, pair.catalog(),
+                        pair.dictionary().exportFormatVersion(), compatibilityMode),
                 () -> finish(YkaCaptureAnalyzer.analyzeWithBuiltInProfile(prepared,
                                 pair.config()),
                         pair.config().poolCatalogJson(), pair.config().configId(),
                         pair.config().configVersion(), pair.config().signedPayloadSha256(),
                         pair.dictionary().dictionaryId(), pair.dictionary().dictionaryVersion(),
                         pair.dictionary().payloadSha(), SOURCE_CONFIGURATION,
-                        SOURCE_BUILT_IN, pair.catalog(), compatibilityMode));
+                        SOURCE_BUILT_IN, pair.catalog(),
+                        pair.dictionary().exportFormatVersion(), compatibilityMode),
+                requiresConfiguredIdentity(pair.config().compatibilityProfile()));
+    }
+
+    private static boolean requiresConfiguredIdentity(YkaCompatibilityProfile profile) {
+        if(profile == null)
+            return false;
+        YkaCompatibilityProfile builtIn = YkaCompatibilityProfile.builtIn();
+        return !profile.servicePorts.equals(builtIn.servicePorts)
+                || !profile.clientAuthenticationTypeIds.equals(builtIn.clientAuthenticationTypeIds)
+                || !profile.serverHandshakeTypeIds.equals(builtIn.serverHandshakeTypeIds);
     }
 
     public static String accountBindingSha256(String accountFingerprintSha256,
@@ -502,6 +523,7 @@ public final class YkaAutoCaptureProcessor {
         public final String dictionaryId;
         public final long dictionaryVersion;
         public final String dictionaryPayloadSha256;
+        public final int c2FormatVersion;
         public final int catalogId;
         public final String catalogContentSha256;
 
@@ -513,7 +535,7 @@ public final class YkaAutoCaptureProcessor {
                        String analysisSource, String configId,
                        long configVersion, String configPayloadSha256,
                        String dictionaryId, long dictionaryVersion,
-                       String dictionaryPayloadSha256, int catalogId,
+                       String dictionaryPayloadSha256, int c2FormatVersion, int catalogId,
                        String catalogContentSha256) {
             this.report = report;
             this.canonicalJson = canonicalJson;
@@ -535,6 +557,7 @@ public final class YkaAutoCaptureProcessor {
             this.dictionaryId = dictionaryId == null ? "" : dictionaryId;
             this.dictionaryVersion = dictionaryVersion;
             this.dictionaryPayloadSha256 = dictionaryPayloadSha256 == null ? "" : dictionaryPayloadSha256;
+            this.c2FormatVersion = c2FormatVersion;
             this.catalogId = catalogId;
             this.catalogContentSha256 = catalogContentSha256 == null
                     ? "" : catalogContentSha256;

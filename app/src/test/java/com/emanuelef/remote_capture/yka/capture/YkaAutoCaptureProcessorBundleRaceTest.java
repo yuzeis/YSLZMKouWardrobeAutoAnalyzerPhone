@@ -8,7 +8,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonParser;
 
 import org.junit.Assert;
-import org.junit.Assume;
+import com.emanuelef.remote_capture.yka.HistoricalCaptureGolden;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -219,15 +219,7 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
         String override = System.getProperty(property);
         Path path = override == null || override.isBlank()
                 ? fallback : Path.of(override).toAbsolutePath().normalize();
-        boolean available = Files.isRegularFile(path);
-        if(Boolean.getBoolean("yka.integration.requireEvidence"))
-            Assert.assertTrue("required integration evidence is missing: " + path,
-                    available);
-        else
-            Assume.assumeTrue(
-                    "private integration evidence is not in the source repository",
-                    available);
-        return path;
+        return HistoricalCaptureGolden.requireAvailable(path);
     }
 
     private static Path asset(String name) {

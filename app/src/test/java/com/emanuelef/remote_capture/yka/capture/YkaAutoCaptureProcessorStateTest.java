@@ -26,11 +26,12 @@ public class YkaAutoCaptureProcessorStateTest {
     }
 
     @Test
-    public void identityFailureRequiresIdentityToBeTheOnlyBlocker() throws Exception {
+    public void incompleteContentCannotClearAConfirmedIdentityConflict() throws Exception {
         Assert.assertNull(identityFailure(report("observed_absent",
                 "account_identity_missing", "content_incomplete")));
-        Assert.assertNull(identityFailure(report("conflict",
-                "account_identity_conflicted", "content_incomplete")));
+        Throwable conflict = identityFailure(report("conflict",
+                "account_identity_conflicted", "content_incomplete"));
+        Assert.assertTrue(YkaAutoCaptureProcessor.isAccountIdentityConflicted(conflict));
     }
 
     @Test

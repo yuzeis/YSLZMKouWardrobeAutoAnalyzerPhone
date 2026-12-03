@@ -54,6 +54,7 @@ public final class YkaExportCodec {
     public static final int MAX_JSON_BYTES = 16 * 1024 * 1024;
     public static final int MAX_BASE64_CHARACTERS = 4 * ((MAX_WIRE_BYTES + 2) / 3);
     static final String RAW_JSON_SIZE_ERROR = "Raw JSON exceeds the 16 MiB UTF-8 limit";
+    private static final int MAX_JSON_DEPTH = 128;
 
     private static final String BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -253,13 +254,14 @@ public final class YkaExportCodec {
             throw error("Raw JSON root must be an array");
         }
         StringBuilder output = new StringBuilder();
-        appendCanonicalJson(output, value);
+        appendCanonicalJson(output, value, 0);
         return output.toString();
     }
 
     private static JsonElement parseStrictJson(String text) {
         try (JsonReader reader = new JsonReader(new StringReader(text))) {
             reader.setStrictness(Strictness.STRICT);
+            reader.setNestingLimit(MAX_JSON_DEPTH);
             JsonElement value = JsonParser.parseReader(reader);
             if (reader.peek() != JsonToken.END_DOCUMENT) {
                 throw error("Raw JSON format is invalid");
@@ -270,7 +272,12 @@ public final class YkaExportCodec {
         }
     }
 
-    private static void appendCanonicalJson(StringBuilder output, JsonElement value) {
+    private static void appendCanonicalJson(StringBuilder output, JsonElement value,
+                                            int depth) {
+        if (depth == MAX_JSON_DEPTH && value != null
+                && (value.isJsonArray() || value.isJsonObject())) {
+            throw error("Raw JSON nesting exceeds the supported limit");
+        }
         if (value == null || value instanceof JsonNull || value.isJsonNull()) {
             output.append("null");
         } else if (value.isJsonArray()) {
@@ -280,7 +287,7 @@ public final class YkaExportCodec {
                 if (index != 0) {
                     output.append(',');
                 }
-                appendCanonicalJson(output, array.get(index));
+                appendCanonicalJson(output, array.get(index), depth + 1);
             }
             output.append(']');
         } else if (value.isJsonObject()) {
@@ -294,7 +301,7 @@ public final class YkaExportCodec {
                 first = false;
                 appendJsonString(output, entry.getKey());
                 output.append(':');
-                appendCanonicalJson(output, entry.getValue());
+                appendCanonicalJson(output, entry.getValue(), depth + 1);
             }
             output.append('}');
         } else {
@@ -396,7 +403,11 @@ public final class YkaExportCodec {
         while (leading + 1 < digits.length() && digits.charAt(leading) == '0') {
             leading++;
         }
-        digits = digits.substring(leading);
+        int trailing = digits.length();
+        while (trailing > leading + 1 && digits.charAt(trailing - 1) == '0') {
+            trailing--;
+        }
+        digits = digits.substring(leading, trailing);
 
         StringBuilder output = new StringBuilder();
         if (negative) {
@@ -420,13 +431,9 @@ public final class YkaExportCodec {
             return output.toString();
         }
 
-        int last = digits.length();
-        while (last > 1 && digits.charAt(last - 1) == '0') {
-            last--;
-        }
         output.append(digits.charAt(0));
-        if (last > 1) {
-            output.append('.').append(digits, 1, last);
+        if (digits.length() > 1) {
+            output.append('.').append(digits, 1, digits.length());
         }
         output.append('e').append(exponent >= 0 ? '+' : '-');
         int absoluteExponent = Math.abs(exponent);

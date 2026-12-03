@@ -38,6 +38,24 @@ public class YkaDiagnosticRepositoryTest {
         Assert.assertEquals("s-2", repository.snapshot().get(4).getSessionId());
     }
 
+    @Test public void asyncWriteFailureRemainsVisibleUntilAWriteSucceeds() throws Exception {
+        File directory = Files.createTempDirectory("yka-diag-failure").toFile();
+        File parent = new File(directory, "pending");
+        File file = new File(parent, "yka-diagnostics.json");
+        YkaDiagnosticRepository repository = new YkaDiagnosticRepository(5, file, 0L);
+        YkaDiagnosticSession session = new YkaDiagnosticSession("saved-on-retry", null);
+        repository.add(session);
+        Assert.assertThrows(java.util.concurrent.ExecutionException.class, repository::flush);
+        Assert.assertTrue(repository.persistenceFailed());
+
+        Files.createDirectory(parent.toPath());
+        repository.update(session);
+        repository.flush();
+        Assert.assertFalse(repository.persistenceFailed());
+        Assert.assertEquals("saved-on-retry",
+                new YkaDiagnosticRepository(5, file, 0L).latest().getSessionId());
+    }
+
     @Test public void clearRemovesAllSessions() {
         YkaDiagnosticRepository repository = new YkaDiagnosticRepository();
         repository.add(new YkaDiagnosticSession("s-1", null));

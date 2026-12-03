@@ -16,6 +16,7 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -23,6 +24,7 @@ import uuid
 import zipfile
 import ipaddress
 import zlib
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -56,6 +58,8 @@ REQUIRED_ARCHIVE_PATHS = (CORE_REQUIRED_ARCHIVE_PATHS | SUCCESS_ONLY_ARCHIVE_PAT
 PCAP_MAGICS = {b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d"}
 PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 PCAPNG_BOMS = {b"\x4d\x3c\x2b\x1a": "little", b"\x1a\x2b\x3c\x4d": "big"}
+ZIP_METHODS = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+READ_BYTES = 64 * 1024
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 SAFE_HASH = re.compile(r"^[0-9a-f]{64}$")
 SAFE_METADATA_HASH = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -231,58 +235,69 @@ def require_id(value: Any, field: str) -> str:
 
 
 def validate_capture(path: Path) -> str:
-    size = path.stat().st_size
+    with path.open("rb") as handle:
+        return _validate_capture(handle.read, os.fstat(handle.fileno()).st_size)
+
+
+def _validate_capture(read: Callable[[int], bytes], size: int) -> str:
     if size < 24:
         raise ApiError(422, "capture is shorter than a global header")
-    with path.open("rb", buffering=0) as handle:
-        first = handle.read(4)
-        if first in PCAP_MAGICS:
-            header = first + handle.read(20)
-            if len(header) != 24: raise ApiError(422, "truncated PCAP header")
-            endian = "little" if first in {b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"} else "big"
-            while handle.tell() < size:
-                record = handle.read(16)
-                if len(record) != 16: raise ApiError(422, "truncated PCAP record header")
-                captured = int.from_bytes(record[8:12], endian)
-                if captured > size - handle.tell(): raise ApiError(422, "truncated PCAP record")
-                handle.seek(captured, os.SEEK_CUR)
-            return "pcap"
-        if first != PCAPNG_MAGIC:
-            raise ApiError(422, "capture is neither PCAP nor PCAPNG")
-        handle.seek(0)
-        first_block, endian = True, None
-        while handle.tell() < size:
-            start = handle.tell()
-            prefix = handle.read(8)
-            if len(prefix) != 8: raise ApiError(422, "truncated PCAPNG block header")
-            if first_block:
-                if prefix[:4] != PCAPNG_MAGIC: raise ApiError(422, "PCAPNG must start with a section header")
-                bom = handle.read(4)
-                endian = PCAPNG_BOMS.get(bom)
-                if endian is None: raise ApiError(422, "invalid PCAPNG byte order magic")
-                version = handle.read(4)
-                if len(version) != 4: raise ApiError(422, "truncated PCAPNG section version")
-                if (int.from_bytes(version[:2], endian) != 1
-                        or int.from_bytes(version[2:], endian) != 0):
-                    raise ApiError(422, "unsupported PCAPNG section version")
-                prefix_bytes = 16
-            else:
-                prefix_bytes = 8
-            length = int.from_bytes(prefix[4:8], endian)
-            if length < 12 or length % 4 or start + length > size:
-                raise ApiError(422, "invalid PCAPNG block length")
-            remaining = length - prefix_bytes
-            tail = b""
-            while remaining:
-                block = handle.read(min(64 * 1024, remaining))
-                if not block:
-                    raise ApiError(422, "truncated PCAPNG block")
-                remaining -= len(block)
-                tail = (tail + block)[-4:]
-            if len(tail) != 4 or int.from_bytes(tail, endian) != length:
-                raise ApiError(422, "invalid PCAPNG trailing block length")
-            first_block = False
-        return "pcapng"
+
+    def take(length: int, error: str) -> bytes:
+        value = read(length)
+        if len(value) != length:
+            raise ApiError(422, error)
+        return value
+
+    def discard(length: int, error: str) -> None:
+        while length > 0:
+            length -= len(take(min(READ_BYTES, length), error))
+
+    block_type = take(4, "truncated capture header")
+    if block_type in PCAP_MAGICS:
+        take(20, "truncated PCAP header")
+        endian = "little" if block_type in {b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"} else "big"
+        offset = 24
+        while offset < size:
+            record = take(16, "truncated PCAP record header")
+            length = int.from_bytes(record[8:12], endian)
+            offset += 16 + length
+            if offset > size:
+                raise ApiError(422, "truncated PCAP record")
+            discard(length, "truncated PCAP record")
+        return "pcap"
+
+    if block_type != PCAPNG_MAGIC:
+        raise ApiError(422, "capture is neither PCAP nor PCAPNG")
+    offset = 0
+    endian = "little"  # Established by the required first section header.
+    while offset < size:
+        if offset:
+            block_type = take(4, "truncated PCAPNG block header")
+        raw_length = take(4, "truncated PCAPNG block header")
+        minimum = 12
+        prefix_bytes = 8
+        if block_type == PCAPNG_MAGIC:
+            detected = PCAPNG_BOMS.get(take(4, "truncated PCAPNG byte order magic"))
+            if detected is None:
+                raise ApiError(422, "invalid PCAPNG byte order magic")
+            endian = detected
+            minimum = 28
+            prefix_bytes = 16
+        length = int.from_bytes(raw_length, endian)
+        if length < minimum or length % 4 or offset + length > size:
+            raise ApiError(422, "invalid PCAPNG block length")
+        if block_type == PCAPNG_MAGIC:
+            version = take(4, "truncated PCAPNG section version")
+            if (int.from_bytes(version[:2], endian) != 1
+                    or int.from_bytes(version[2:], endian) != 0):
+                raise ApiError(422, "unsupported PCAPNG section version")
+        discard(length - prefix_bytes - 4, "truncated PCAPNG block")
+        tail = take(4, "truncated PCAPNG block")
+        if int.from_bytes(tail, endian) != length:
+            raise ApiError(422, "invalid PCAPNG trailing block length")
+        offset += length
+    return "pcapng"
 
 
 def require_safe_archive_path(value: Any, field: str) -> str:
@@ -297,21 +312,53 @@ def require_safe_archive_path(value: Any, field: str) -> str:
     return value
 
 
-def _read_zip_json(archive: zipfile.ZipFile, name: str, maximum_bytes: int) -> dict[str, Any]:
-    info = archive.getinfo(name)
+def _consume_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo,
+                       maximum_bytes: int,
+                       consume: Callable[[Callable[[int], bytes]], None] | None = None
+                       ) -> tuple[int, str]:
+    if info.compress_type not in ZIP_METHODS:
+        raise ApiError(422, "archive entry uses an unsupported compression method")
     if info.file_size > maximum_bytes:
-        raise ApiError(422, f"{name} exceeds its server limit")
-    raw = bytearray()
+        raise ApiError(422, f"{info.filename} exceeds its server limit")
+    size = 0
+    digest = hashlib.sha256()
     with archive.open(info) as source:
+        def read(length: int) -> bytes:
+            nonlocal size
+            allowed = min(maximum_bytes, info.file_size) - size
+            block = source.read(min(length, allowed + 1))
+            if len(block) > allowed:
+                raise ApiError(422, f"{info.filename} exceeds its server limit")
+            size += len(block)
+            digest.update(block)
+            return block
+
+        if consume is not None:
+            consume(read)
+        while read(READ_BYTES):
+            pass
+    if size != info.file_size:
+        raise ApiError(422, f"{info.filename} does not match its declared size")
+    return size, digest.hexdigest()
+
+
+def _read_zip_json(archive: zipfile.ZipFile, name: str, maximum_bytes: int,
+                   expected_hash: str | None = None) -> dict[str, Any]:
+    info = archive.getinfo(name)
+    raw = bytearray()
+
+    def collect(read: Callable[[int], bytes]) -> None:
         while True:
-            block = source.read(min(64 * 1024, maximum_bytes + 1 - len(raw)))
+            block = read(READ_BYTES)
             if not block:
-                break
+                return
             raw.extend(block)
-            if len(raw) > maximum_bytes:
-                raise ApiError(422, f"{name} exceeds its server limit")
+
+    _, digest = _consume_zip_entry(archive, info, maximum_bytes, collect)
+    if expected_hash is not None and digest != expected_hash:
+        raise ApiError(422, "manifest SHA-256 mismatch")
     try:
-        value = json.loads(bytes(raw).decode("utf-8"))
+        value = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
         raise ApiError(422, f"{name} JSON is invalid") from error
     if not isinstance(value, dict) or not value:
@@ -489,15 +536,7 @@ def validate_metadata(archive: zipfile.ZipFile, manifest: dict[str, Any], maximu
         _require_nonempty_string(analysis, "failure_reason", "analysis-report.json")
 
 
-def _hash_zip_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
-    digest = hashlib.sha256()
-    with archive.open(info) as source:
-        for block in iter(lambda: source.read(64 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def validate_archive(path: Path, expected_manifest_hash: str, settings: Settings, work_dir: Path,
+def validate_archive(path: Path, expected_manifest_hash: str, settings: Settings,
                      expected_session_id: str | None = None) -> None:
     try:
         with zipfile.ZipFile(path) as archive:
@@ -510,6 +549,8 @@ def validate_archive(path: Path, expected_manifest_hash: str, settings: Settings
                 mode = item.external_attr >> 16
                 if mode & 0o170000 == 0o120000:
                     raise ApiError(422, "archive contains an unsafe path")
+                if item.compress_type not in ZIP_METHODS:
+                    raise ApiError(422, "archive entry uses an unsupported compression method")
             total = 0
             auxiliary_total = 0
             for item in infos:
@@ -532,10 +573,8 @@ def validate_archive(path: Path, expected_manifest_hash: str, settings: Settings
             manifest_info = archive.getinfo("manifest.json")
             if manifest_info.file_size > settings.max_manifest_bytes:
                 raise ApiError(422, "manifest.json exceeds its server limit")
-            manifest_raw_hash = _hash_zip_entry(archive, manifest_info)
-            if manifest_raw_hash != expected_manifest_hash:
-                raise ApiError(422, "manifest SHA-256 mismatch")
-            manifest = _read_zip_json(archive, "manifest.json", settings.max_manifest_bytes)
+            manifest = _read_zip_json(archive, "manifest.json", settings.max_manifest_bytes,
+                                      expected_manifest_hash)
             entries = manifest.get("files")
             if not isinstance(entries, list): raise ApiError(422, "manifest file list is invalid")
             analysis_status = manifest.get("analysis_status")
@@ -575,20 +614,25 @@ def validate_archive(path: Path, expected_manifest_hash: str, settings: Settings
 
             if set(expected) != set(names) - {"manifest.json"}:
                 raise ApiError(422, "manifest file list does not match archive contents")
+            remaining_total = settings.max_uncompressed_bytes - manifest_info.file_size
+            remaining_auxiliary = settings.max_auxiliary_bytes - manifest_info.file_size
             for name in sorted(expected):
                 entry, info = expected[name], archive.getinfo(name)
-                if (entry["sizeBytes"] != info.file_size
-                        or entry["sha256"] != _hash_zip_entry(archive, info)):
+                if entry["sizeBytes"] != info.file_size:
+                    raise ApiError(422, f"manifest does not validate {name}")
+                limit = min(settings.max_file_bytes, remaining_total)
+                if name == "capture.pcapng":
+                    size, digest = _consume_zip_entry(
+                        archive, info, min(limit, settings.max_capture_bytes),
+                        lambda read: _validate_capture(read, info.file_size))
+                else:
+                    size, digest = _consume_zip_entry(archive, info, min(limit, remaining_auxiliary))
+                    remaining_auxiliary -= size
+                remaining_total -= size
+                if entry["sha256"] != digest:
                     raise ApiError(422, f"manifest does not validate {name}")
             validate_metadata(archive, manifest, settings.max_metadata_json_bytes,
                               expected_session_id)
-            capture_path = work_dir / "capture.pcapng.validate"
-            try:
-                with archive.open("capture.pcapng") as source, capture_path.open("xb") as destination:
-                    shutil.copyfileobj(source, destination, 64 * 1024)
-                validate_capture(capture_path)
-            finally:
-                capture_path.unlink(missing_ok=True)
     except ApiError:
         raise
     except zipfile.BadZipFile as error:
@@ -712,7 +756,8 @@ class Store:
         return None
 
     @staticmethod
-    def _release_reservation(quota: dict[str, Any], upload_id: str, decrement_usage: bool) -> bool:
+    def _release_reservation(quota: dict[str, Any], upload_id: str, *,
+                             retained_bytes: int | None = None) -> bool:
         changed = False
         days = quota.get("days", {})
         if not isinstance(days, dict):
@@ -731,12 +776,14 @@ class Store:
                 if not isinstance(reservations, dict) or upload_id not in reservations:
                     continue
                 reserved = reservations.pop(upload_id)
-                if decrement_usage:
+                if retained_bytes is not None:
                     size = reserved if isinstance(reserved, int) and not isinstance(reserved, bool) and reserved > 0 else 0
-                    sessions = entry.get("sessions", 0)
-                    used_bytes = entry.get("bytes", 0)
-                    entry["sessions"] = max(0, sessions - 1) if isinstance(sessions, int) and not isinstance(sessions, bool) else 0
-                    entry["bytes"] = max(0, used_bytes - size) if isinstance(used_bytes, int) and not isinstance(used_bytes, bool) else 0
+                    if not retained_bytes:
+                        sessions = entry.get("sessions", 0)
+                        entry["sessions"] = max(0, sessions - 1) if isinstance(sessions, int) and not isinstance(sessions, bool) else 0
+                    adjustment = retained_bytes - size
+                    used = entry.get("bytes", 0)
+                    entry["bytes"] = max(0, used + adjustment) if isinstance(used, int) and not isinstance(used, bool) else 0
                 changed = True
         return changed
 
@@ -803,10 +850,18 @@ class Store:
         return (now - state["created_at"] > self.s.session_seconds
                 or now - state["updated_at"] > self.s.session_idle_seconds)
 
-    def _release_upload_locked(self, upload_id: str, *, decrement_usage: bool) -> None:
+    @staticmethod
+    def _part_archive_size(part: Path) -> int:
+        try:
+            return (part / "archive.zip.part").stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    def _expire_upload_locked(self, upload_id: str, part: Path) -> None:
         quota = self._quota()
         mappings = self._mappings()
-        quota_changed = self._release_reservation(quota, upload_id, decrement_usage)
+        quota_changed = self._release_reservation(
+            quota, upload_id, retained_bytes=self._part_archive_size(part))
         mappings_changed = False
         for key, value in list(mappings.items()):
             if isinstance(value, dict) and value.get("upload_id") == upload_id and value.get("status") != "completed":
@@ -816,6 +871,7 @@ class Store:
             self._save_quota(quota)
         if mappings_changed:
             self._save_mappings(mappings)
+        self._retain_part(part, "upload_session_expired")
 
     def _retain_part(self, part: Path, reason: str) -> None:
         """Move non-resumable bytes out of the active namespace without deleting them."""
@@ -929,7 +985,7 @@ class Store:
                 if existing.get("request_hash") != request_hash: raise ApiError(409, "idempotency key was reused with different data")
                 ack = self._ack(existing.get("ack"))
                 if existing.get("status") == "completed" and ack is not None:
-                    if self._release_reservation(quota, existing["upload_id"], False):
+                    if self._release_reservation(quota, existing["upload_id"]):
                         self._save_quota(quota)
                     return self._initialize_response(existing)
                 part = self.s.parts / existing["upload_id"]
@@ -937,26 +993,31 @@ class Store:
                     state = read_json(part / "state.json", None)
                 except ApiError:
                     state = None
-                if (
+                resumable = (
                     self._valid_upload_state(state, existing["upload_id"])
                     and state["identity"] == identity
                     and state["request_hash"] == request_hash
                     and not self._session_expired(state)
-                ):
+                )
+                if resumable and state.get("status") != "finalizing":
                     return self._initialize_response(existing)
                 recovered = self._find_case_ack(existing["upload_id"])
                 if recovered is not None:
                     self._complete_mapping(mappings, mapping_key, existing, state if isinstance(state, dict) else {}, recovered)
                     self._save_mappings(mappings)
-                    if self._release_reservation(quota, existing["upload_id"], False):
+                    if self._release_reservation(quota, existing["upload_id"]):
                         self._save_quota(quota)
                     shutil.rmtree(part, ignore_errors=True)
+                    return self._initialize_response(existing)
+                if resumable:
+                    # A finalizer that has not committed yet still owns the part.
                     return self._initialize_response(existing)
 
                 # A stale mapping must not retain a daily reservation forever. Save
                 # the quota release before removing the mapping so a crash can only
                 # cause another harmless release attempt, never a leaked reservation.
-                if self._release_reservation(quota, existing["upload_id"], True):
+                if self._release_reservation(
+                        quota, existing["upload_id"], retained_bytes=self._part_archive_size(part)):
                     self._save_quota(quota)
                 mappings.pop(mapping_key, None)
                 self._save_mappings(mappings)
@@ -1031,19 +1092,16 @@ class Store:
                 mappings[mapping_key] = mapping
                 self._save_mappings(mappings)
             except BaseException:
-                self._release_reservation(quota, upload_id, True)
+                self._release_reservation(quota, upload_id, retained_bytes=0)
                 with contextlib.suppress(Exception): self._save_quota(quota)
                 shutil.rmtree(part, ignore_errors=True)
                 raise
             return self._initialize_response(mapping)
 
-    def _state(self, upload_id: str) -> tuple[Path, dict[str, Any]]:
+    def _state(self, upload_id: str, identity: str | None = None) -> tuple[Path, dict[str, Any]]:
         upload_id = require_id(upload_id, "upload_id")
         part = self.s.parts / upload_id
-        try:
-            state = read_json(part / "state.json", None)
-        except ApiError:
-            raise
+        state = read_json(part / "state.json", None)
         state_invalid = isinstance(state, dict) and not self._valid_upload_state(state, upload_id)
         if not isinstance(state, dict) or state_invalid:
             _, mapping = self._mapping_for_upload(self._mappings(), upload_id)
@@ -1052,13 +1110,14 @@ class Store:
                 state = dict(mapping)
                 state["status"] = "completed"
                 state["ack"] = ack
-                return part, state
-            if state_invalid:
+            elif state_invalid:
                 raise ApiError(500, "upload state is invalid")
-            raise ApiError(404, "upload was not found")
-        if self._session_expired(state):
-            self._release_upload_locked(upload_id, decrement_usage=True)
-            self._retain_part(part, "upload_session_expired")
+            else:
+                raise ApiError(404, "upload was not found")
+        if identity is not None and identity != state["identity"]:
+            raise ApiError(401, "installation token does not own this upload")
+        if state.get("status") != "completed" and self._session_expired(state):
+            self._expire_upload_locked(upload_id, part)
             raise ApiError(408, "upload session expired")
         return part, state
 
@@ -1080,6 +1139,36 @@ class Store:
             if source.read(len(data)) != data:
                 raise ApiError(409, "replayed chunk differs from committed bytes")
 
+    def _check_chunk(self, state: dict[str, Any], index: int, offset: int, size: int) -> None:
+        if state.get("status") == "completed":
+            return
+        if state.get("status") != "uploading":
+            raise ApiError(409, "upload is not accepting chunks")
+        expected_size = state["expected_size"]
+        maximum_parts = (expected_size + self.s.chunk_bytes - 1) // self.s.chunk_bytes
+        if index >= maximum_parts:
+            raise ApiError(400, "chunk index exceeds archive bounds")
+        next_part, received = state["next_part"], state["received"]
+        if index < next_part:
+            if offset + size > received:
+                raise ApiError(409, "replayed chunk is outside committed range")
+        elif index != next_part or offset != received or received + size > expected_size:
+            raise ApiError(409, "chunk order or offset is invalid")
+
+    def preflight_chunk(self, upload_id: str, index: int, offset: int, size: int,
+                        headers: http.client.HTTPMessage) -> None:
+        if size < 1:
+            raise ApiError(413, "invalid chunk size")
+        identity = self._identity(headers)
+        with self.locked():
+            _, state = self._state(upload_id, identity)
+            self._check_chunk(state, index, offset, size)
+
+    def preflight_finalize(self, upload_id: str, headers: http.client.HTTPMessage) -> None:
+        identity = self._identity(headers)
+        with self.locked():
+            self._state(upload_id, identity)
+
     def put_chunk(self, upload_id: str, index: int, offset: int, data: bytes, digest: str,
                   headers: http.client.HTTPMessage, source_ip: str = "127.0.0.1") -> None:
         if index < 0 or offset < 0: raise ApiError(400, "invalid chunk position")
@@ -1087,19 +1176,15 @@ class Store:
         digest = require_hash(digest, "X-YKA-Chunk-SHA256")
         if hashlib.sha256(data).hexdigest() != digest:
             raise ApiError(422, "chunk SHA-256 mismatch")
+        identity = self._identity(headers)
         with self.locked():
-            part, state = self._state(upload_id)
-            if self._identity(headers) != state["identity"]: raise ApiError(401, "installation token does not own this upload")
+            part, state = self._state(upload_id, identity)
+            self._check_chunk(state, index, offset, len(data))
             if state.get("status") == "completed":
                 self._verify_completed_chunk(state, index, offset, data, digest)
                 return
-            if state.get("status") != "uploading":
-                raise ApiError(409, "upload is not accepting chunks")
             archive = part / "archive.zip.part"
-            next_part, received = int(state["next_part"]), int(state["received"])
-            maximum_parts = (int(state["expected_size"]) + self.s.chunk_bytes - 1) // self.s.chunk_bytes
-            if index >= maximum_parts:
-                raise ApiError(400, "chunk index exceeds archive bounds")
+            next_part, received = state["next_part"], state["received"]
             if archive.exists():
                 with archive.open("r+b") as destination:
                     destination.seek(0, os.SEEK_END)
@@ -1113,7 +1198,6 @@ class Store:
             elif received:
                 raise ApiError(500, "upload archive is missing committed bytes")
             if index < next_part:
-                if offset + len(data) > received: raise ApiError(409, "replayed chunk is outside committed range")
                 chunks = state.get("chunks")
                 if isinstance(chunks, list) and index < len(chunks) and isinstance(chunks[index], dict):
                     expected = chunks[index]
@@ -1124,8 +1208,6 @@ class Store:
                     source.seek(offset)
                     if source.read(len(data)) != data: raise ApiError(409, "replayed chunk differs from committed bytes")
                 return
-            if index != next_part or offset != received or received + len(data) > state["expected_size"]:
-                raise ApiError(409, "chunk order or offset is invalid")
             if self._storage_usage_bytes() + len(data) > self.s.max_storage_bytes:
                 raise ApiError(507, "collector storage limit reached")
             with archive.open("r+b" if archive.exists() else "w+b") as destination:
@@ -1171,9 +1253,9 @@ class Store:
     def finalize(self, upload_id: str, body: dict[str, Any], headers: http.client.HTTPMessage,
                  source_ip: str = "127.0.0.1") -> dict[str, Any]:
         """Fence the upload under the state lock, then validate ZIP bytes without it."""
+        identity = self._identity(headers)
         with self.locked():
-            part, state = self._state(upload_id)
-            if self._identity(headers) != state["identity"]: raise ApiError(401, "installation token does not own this upload")
+            part, state = self._state(upload_id, identity)
             expected_hash = require_hash(body.get("archive_sha256"), "archive_sha256")
             expected_manifest = require_hash(body.get("manifest_sha256"), "manifest_sha256")
             if expected_hash != state["archive_sha256"] or expected_manifest != state["manifest_sha256"]:
@@ -1193,7 +1275,7 @@ class Store:
                 self._complete_mapping(mappings, mapping_key, mapping if isinstance(mapping, dict) else {}, state, recovered)
                 self._save_mappings(mappings)
                 quota = self._quota()
-                if self._release_reservation(quota, upload_id, False):
+                if self._release_reservation(quota, upload_id):
                     self._save_quota(quota)
                 shutil.rmtree(part, ignore_errors=True)
                 return recovered
@@ -1211,7 +1293,7 @@ class Store:
         try:
             if sha256_file(archive) != expected_hash:
                 raise ApiError(422, "archive SHA-256 mismatch")
-            validate_archive(archive, expected_manifest, self.s, part, state["session_id"])
+            validate_archive(archive, expected_manifest, self.s, state["session_id"])
             case_code = "YKA-" + secrets.token_hex(12).upper()
             final = self.s.cases / case_code
             while final.exists():
@@ -1228,6 +1310,15 @@ class Store:
                 **ack, "upload_id": upload_id,
                 "received_at": datetime.now(timezone.utc).isoformat(),
             })
+            # A setgid cases root opts into sharing published files with the
+            # case reader group. The source upload remains under a private root.
+            case_root = self.s.cases.stat()
+            if os.name == "posix" and case_root.st_mode & stat.S_ISGID:
+                for file_name in ("bundle.zip", "manifest.json"):
+                    published = temporary / file_name
+                    os.chown(published, -1, case_root.st_gid)
+                    published.chmod(0o640)
+                temporary.chmod(0o2750)
         except BaseException:
             if temporary is not None:
                 shutil.rmtree(temporary, ignore_errors=True)
@@ -1260,7 +1351,7 @@ class Store:
                 self._complete_mapping(mappings, mapping_key, mapping, current, ack)
                 self._save_mappings(mappings)
                 quota = self._quota()
-                if self._release_reservation(quota, upload_id, False):
+                if self._release_reservation(quota, upload_id):
                     self._save_quota(quota)
                 shutil.rmtree(part)
                 return ack
@@ -1290,6 +1381,7 @@ class Store:
             quota_changed = False
             mappings_changed = False
             live_uploads: set[str] = set()
+            pending_retention: list[tuple[Path, str]] = []
             for part in list(self.s.parts.iterdir() if self.s.parts.exists() else []):
                 if not part.is_dir():
                     continue
@@ -1314,14 +1406,15 @@ class Store:
                     if ack is not None and isinstance(mapping_key, str) and isinstance(mapping, dict):
                         self._complete_mapping(mappings, mapping_key, mapping, {}, ack)
                         mappings_changed = True
-                        quota_changed |= self._release_reservation(quota, upload_id, False)
+                        quota_changed |= self._release_reservation(quota, upload_id)
                     else:
-                        quota_changed |= self._release_reservation(quota, upload_id, True)
+                        quota_changed |= self._release_reservation(
+                            quota, upload_id, retained_bytes=self._part_archive_size(part))
                         for key, value in list(mappings.items()):
                             if isinstance(value, dict) and value.get("upload_id") == upload_id and value.get("status") != "completed":
                                 mappings.pop(key, None)
                                 mappings_changed = True
-                    self._retain_part(part, "invalid_upload_state")
+                    pending_retention.append((part, "invalid_upload_state"))
                     continue
 
                 if mapping is None:
@@ -1339,17 +1432,18 @@ class Store:
                 if ack is not None and isinstance(mapping_key, str) and isinstance(mapping, dict):
                     self._complete_mapping(mappings, mapping_key, mapping, state, ack)
                     mappings_changed = True
-                    quota_changed |= self._release_reservation(quota, upload_id, False)
+                    quota_changed |= self._release_reservation(quota, upload_id)
                     shutil.rmtree(part, ignore_errors=True)
                     continue
 
                 if self._session_expired(state, now):
-                    quota_changed |= self._release_reservation(quota, upload_id, True)
+                    quota_changed |= self._release_reservation(
+                        quota, upload_id, retained_bytes=self._part_archive_size(part))
                     for key, value in list(mappings.items()):
                         if isinstance(value, dict) and value.get("upload_id") == upload_id and value.get("status") != "completed":
                             mappings.pop(key, None)
                             mappings_changed = True
-                    self._retain_part(part, "upload_session_expired")
+                    pending_retention.append((part, "upload_session_expired"))
                 else:
                     live_uploads.add(upload_id)
 
@@ -1365,7 +1459,7 @@ class Store:
                     continue
                 ack = self._ack(mapping.get("ack"))
                 if mapping.get("status") == "completed" and ack is not None:
-                    quota_changed |= self._release_reservation(quota, upload_id, False)
+                    quota_changed |= self._release_reservation(quota, upload_id)
                     continue
                 if upload_id in live_uploads:
                     continue
@@ -1373,9 +1467,9 @@ class Store:
                 if recovered is not None:
                     self._complete_mapping(mappings, key, mapping, {}, recovered)
                     mappings_changed = True
-                    quota_changed |= self._release_reservation(quota, upload_id, False)
+                    quota_changed |= self._release_reservation(quota, upload_id)
                 else:
-                    quota_changed |= self._release_reservation(quota, upload_id, True)
+                    quota_changed |= self._release_reservation(quota, upload_id, retained_bytes=0)
                     mappings.pop(key, None)
                     mappings_changed = True
 
@@ -1405,7 +1499,8 @@ class Store:
             for upload_id in reservations:
                 if upload_id in active:
                     continue
-                quota_changed |= self._release_reservation(quota, upload_id, upload_id not in completed)
+                quota_changed |= self._release_reservation(
+                    quota, upload_id, retained_bytes=None if upload_id in completed else 0)
 
             for day_name in list(quota.get("days", {})):
                 try:
@@ -1417,10 +1512,13 @@ class Store:
                 if now - day_timestamp > self.s.metadata_retention_seconds:
                     quota["days"].pop(day_name, None)
                     quota_changed = True
-            if mappings_changed:
-                self._save_mappings(mappings)
             if quota_changed:
                 self._save_quota(quota)
+            if mappings_changed:
+                self._save_mappings(mappings)
+            # Keep the source in parts until the retained bytes have been charged.
+            for part, reason in pending_retention:
+                self._retain_part(part, reason)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1478,11 +1576,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _body(self, limit: int) -> bytes:
+    def _body_length(self, limit: int) -> int:
         try: length = int(self.headers.get("Content-Length", "-1"))
         except ValueError: length = -1
         if length < 0: raise ApiError(411, "Content-Length is required")
         if length > limit: raise ApiError(413, "request body exceeds limit")
+        return length
+
+    def _body(self, length: int) -> bytes:
         started = time.monotonic(); remaining = length; chunks: list[bytes] = []
         while remaining:
             left = self._request_deadline - time.monotonic()
@@ -1504,7 +1605,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return b"".join(chunks)
 
     def _json_body(self) -> dict[str, Any]:
-        try: value = json.loads(self._body(128 * 1024).decode("utf-8"))
+        try: value = json.loads(self._body(self._body_length(128 * 1024)).decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as error: raise ApiError(400, "invalid JSON body") from error
         if not isinstance(value, dict): raise ApiError(400, "JSON body must be an object")
         return value
@@ -1520,12 +1621,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _dispatch(self) -> None:
         try:
             source_ip = self.client_address[0]
-            if self.command == "POST" and self.path == "/v1/uploads/init": self._json(201, self.collector.initialize(self._json_body(), self.headers, source_ip)); return
+            if self.command == "POST" and self.path == "/v1/uploads/init":
+                self.collector._identity(self.headers)
+                require_id(self.headers.get("Idempotency-Key"), "Idempotency-Key")
+                self._json(201, self.collector.initialize(self._json_body(), self.headers, source_ip))
+                return
             match = re.fullmatch(r"/v1/uploads/([A-Za-z0-9_-]{8,128})/chunks/(\d{1,9})", self.path)
             if self.command == "PUT" and match:
-                self.collector.put_chunk(match.group(1), int(match.group(2)), self._header_nonnegative_int("X-YKA-Chunk-Offset"), self._body(self.settings.chunk_bytes), self.headers.get("X-YKA-Chunk-SHA256", ""), self.headers, source_ip); self._json(200, {"ok": True}); return
+                upload_id, index = match.group(1), int(match.group(2))
+                offset = self._header_nonnegative_int("X-YKA-Chunk-Offset")
+                digest = require_hash(self.headers.get("X-YKA-Chunk-SHA256"), "X-YKA-Chunk-SHA256")
+                length = self._body_length(self.settings.chunk_bytes)
+                self.collector.preflight_chunk(upload_id, index, offset, length, self.headers)
+                self.collector.put_chunk(upload_id, index, offset, self._body(length),
+                                         digest, self.headers, source_ip)
+                self._json(200, {"ok": True})
+                return
             match = re.fullmatch(r"/v1/uploads/([A-Za-z0-9_-]{8,128})/finalize", self.path)
-            if self.command == "POST" and match: self._json(200, self.collector.finalize(match.group(1), self._json_body(), self.headers, source_ip)); return
+            if self.command == "POST" and match:
+                upload_id = match.group(1)
+                self.collector.preflight_finalize(upload_id, self.headers)
+                self._json(200, self.collector.finalize(upload_id, self._json_body(),
+                                                        self.headers, source_ip))
+                return
             raise ApiError(404, "unknown upload endpoint")
         except ApiError as error:
             response: dict[str, Any] = {"error": str(error)}

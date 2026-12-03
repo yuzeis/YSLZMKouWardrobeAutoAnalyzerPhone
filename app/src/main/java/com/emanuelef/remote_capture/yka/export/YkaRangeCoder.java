@@ -33,6 +33,26 @@ public final class YkaRangeCoder {
             return output.toByteArray();
         }
 
+        /**
+         * Format 2 flush. The decoder reads zero after the input ends, so the
+         * flush names one value V in [low, low + range): the smallest multiple
+         * of 256^(4 - count) that is at least low, for the smallest count in
+         * 0..4 where V is at most low + range - 1. Its first count big-endian
+         * bytes are written.
+         */
+        public byte[] finishTrimmed() {
+            for(int count = 0; count <= 4; count++) {
+                long unit = 1L << (8 * (4 - count));
+                long value = (low + unit - 1) / unit * unit;
+                if(value <= low + range - 1 && value <= M32) {
+                    for(int index = 0; index < count; index++)
+                        output.write((int)(value >>> (24 - 8 * index)) & 0xFF);
+                    return output.toByteArray();
+                }
+            }
+            throw new IllegalStateException("range coder state is invalid");
+        }
+
         public int emittedBytes() {
             return output.size();
         }

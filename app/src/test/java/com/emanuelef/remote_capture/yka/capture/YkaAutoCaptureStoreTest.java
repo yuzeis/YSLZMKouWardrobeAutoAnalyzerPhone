@@ -142,6 +142,16 @@ public class YkaAutoCaptureStoreTest {
         Assert.assertTrue(YkaAutoCaptureStore.isPendingFor(context, onDisk));
     }
 
+    @Test public void savedFormatTwoIsReadFromTheWireAcrossDictionaryDefaults() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaConfigDictionaryPairStore.Snapshot pair = YkaConfigDictionaryPairStore.open(context).snapshot();
+        YkaAutoCaptureProcessor.Result original = result(pair, 2, 2);
+        commit(context, pair, original);
+        Assert.assertEquals(2, readCommitted(context).getAsJsonObject("metadata")
+                .get("c2_format_version").getAsInt());
+        Assert.assertEquals(original.c2Base64, YkaAutoCaptureStore.readVerifiedArtifacts(context).c2Base64);
+    }
+
     @Test public void legacyResultWithoutItsCatalogOffersOnlyVerifiedJson() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         YkaConfigDictionaryPairStore.Snapshot pair =
@@ -150,6 +160,7 @@ public class YkaAutoCaptureStoreTest {
         commit(context, pair, original);
         JsonObject envelope = readCommitted(context);
         JsonObject metadata = envelope.getAsJsonObject("metadata");
+        metadata.remove("c2_format_version");
         // Represents a previously committed remote pair that is no longer retained.
         metadata.addProperty("config_id", "retired-remote-pair");
         writeLegacyFiles(context, envelope, metadata);
@@ -223,6 +234,13 @@ public class YkaAutoCaptureStoreTest {
     private static YkaAutoCaptureProcessor.Result result(
             YkaConfigDictionaryPairStore.Snapshot pair, int drawCount, boolean c2)
             throws Exception {
+        return result(pair, drawCount, c2 ? 1 : 0);
+    }
+
+    private static YkaAutoCaptureProcessor.Result result(
+            YkaConfigDictionaryPairStore.Snapshot pair, int drawCount, int formatVersion)
+            throws Exception {
+        boolean c2 = formatVersion != 0;
         JsonArray rows = new JsonArray();
         YkaCompactCodec.Catalog catalog = pair.catalog();
         JsonObject catalogData = JsonParser.parseString(
@@ -243,7 +261,7 @@ public class YkaAutoCaptureStoreTest {
         String canonical = rows.toString();
         String canonicalSha = YkaExportCodec.sha256Utf8(canonical);
         String base64 = c2 ? YkaExportCodec.encodeBase64(
-                YkaCompactCodec.encode(canonical, catalog, null)) : "";
+                YkaCompactCodec.encode(canonical, catalog, null, formatVersion)) : "";
         String c2Sha = c2 ? YkaExportCodec.sha256Utf8(base64) : "";
         JsonObject identity = new JsonObject();
         identity.addProperty("status", "observed_absent");
@@ -258,7 +276,7 @@ public class YkaAutoCaptureStoreTest {
                         JsonObject.class, String.class, String.class, List.class,
                         String.class, String.class, String.class, String.class, String.class,
                         String.class, String.class, String.class, String.class, long.class,
-                        String.class, String.class, long.class, String.class, int.class,
+                        String.class, String.class, long.class, String.class, int.class, int.class,
                         String.class);
         ctor.setAccessible(true);
         return ctor.newInstance(report, canonical, base64,
@@ -268,7 +286,7 @@ public class YkaAutoCaptureStoreTest {
                 YkaAutoCaptureProcessor.SOURCE_CONFIGURATION, pair.config().configId(),
                 pair.config().configVersion(), pair.config().signedPayloadSha256(),
                 pair.dictionary().dictionaryId(), pair.dictionary().dictionaryVersion(),
-                pair.dictionary().payloadSha(), catalog.catalogIdValue(),
+                pair.dictionary().payloadSha(), formatVersion, catalog.catalogIdValue(),
                 catalog.contentSha256());
     }
 

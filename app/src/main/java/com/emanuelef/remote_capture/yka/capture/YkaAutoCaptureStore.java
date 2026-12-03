@@ -80,6 +80,7 @@ public final class YkaAutoCaptureStore {
         metadata.addProperty("account_id", result.accountId);
         metadata.addProperty("canonical_json_sha256", result.canonicalSha256);
         metadata.addProperty("c2_base64_sha256", result.c2Base64Sha256);
+        metadata.addProperty("c2_format_version", result.c2FormatVersion);
         metadata.addProperty("account_binding_sha256", result.accountBindingSha256);
         metadata.addProperty("binding_mode", result.accountBindingMode);
         metadata.addProperty("export_binding_sha256", result.accountBindingSha256);
@@ -296,7 +297,9 @@ public final class YkaAutoCaptureStore {
                     "c2_base64_sha256")))
                 throw new IllegalArgumentException("C2 Base64 SHA-256 mismatch");
 
-            int catalogId = requiredPositiveInt(metadata, "catalog_id");
+            int catalogId = requiredInt(metadata, "catalog_id");
+            if(catalogId < 1)
+                throw new IllegalArgumentException("invalid C2 catalog ID");
             String catalogContentSha256 = requiredString(metadata,
                     "catalog_content_sha256");
             if(catalog != null && (catalog.catalogIdValue() != catalogId
@@ -324,7 +327,7 @@ public final class YkaAutoCaptureStore {
                     String fingerprint = requiredString(identity, "fingerprint_sha256");
                     if(!accountId.matches("[1-9][0-9]{5,14}")
                             || !fingerprint.matches("[0-9A-F]{64}")
-                            || requiredPositiveInt(identity, "observation_count") < 1)
+                            || requiredInt(identity, "observation_count") < 1)
                         throw new IllegalArgumentException("account identity evidence is invalid");
                     requireAuthenticationFrameTypes(identity);
                     expectedBinding = YkaAutoCaptureProcessor.accountBindingSha256(
@@ -332,8 +335,8 @@ public final class YkaAutoCaptureStore {
                 } else if(YkaAutoCaptureProcessor.BINDING_WARDROBE_ONLY.equals(bindingMode)) {
                     if(!accountId.isEmpty() || identity == null
                             || !"observed_absent".equals(requiredString(identity, "status"))
-                            || requiredPositiveInt(identity, "observation_count") != 0
-                            || requiredPositiveInt(identity, "unique_identity_count") != 0
+                            || requiredInt(identity, "observation_count") != 0
+                            || requiredInt(identity, "unique_identity_count") != 0
                             || identity.has("account_id") || identity.has("fingerprint_sha256")
                             || identity.has("authentication_frame_types")
                             || identity.has("authentication_frame_type")
@@ -378,8 +381,14 @@ public final class YkaAutoCaptureStore {
                     || !catalogContentSha256.matches("[0-9A-Fa-f]{64}"))
                 throw new IllegalArgumentException("generation payload SHA is invalid");
             boolean exposeC2 = catalog != null && !c2Base64.isEmpty();
+            if(c2Base64.isEmpty() && metadata.has("c2_format_version")
+                    && requiredInt(metadata, "c2_format_version") != 0)
+                throw new IllegalArgumentException("unexpected C2 format for JSON-only export");
             if(exposeC2) {
                 byte[] wire = YkaExportCodec.decodeBase64(c2Base64);
+                if(metadata.has("c2_format_version") && (wire.length == 0
+                        || requiredInt(metadata, "c2_format_version") != (wire[0] & 0xff)))
+                    throw new IllegalArgumentException("C2 wire version does not match stored metadata");
                 String projected = YkaCompactCodec.projectCanonicalJson(canonical, catalog);
                 if(!projected.equals(YkaCompactCodec.decode(wire, catalog)))
                     throw new IllegalArgumentException(
@@ -464,10 +473,8 @@ public final class YkaAutoCaptureStore {
         return object.get(key).getAsString();
     }
 
-    private static int requiredPositiveInt(JsonObject object, String key) {
-        if(object == null || !object.has(key) || !object.get(key).isJsonPrimitive())
-            throw new IllegalArgumentException("missing metadata field: " + key);
-        return object.get(key).getAsInt();
+    private static int requiredInt(JsonObject object, String key) {
+        return Integer.parseInt(requiredString(object, key));
     }
 
     private static void requireAuthenticationFrameTypes(JsonObject identity) {

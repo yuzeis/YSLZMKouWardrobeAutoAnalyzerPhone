@@ -72,7 +72,7 @@ def classify(data):
     return None, None
 
 
-def process_pack(label, path, out):
+def process_pack(label, path, out, extracted):
     raw = path.read_bytes()
     info = {"size": len(raw), "head_hex": raw[:64].hex(),
             "magic_ok": raw[:4] == MAGIC,
@@ -88,9 +88,10 @@ def process_pack(label, path, out):
             target = out / "game" / label
             target.mkdir(parents=True, exist_ok=True)
             dest = target / name
-            if dest.exists():
+            if (label, name) in extracted:
                 dest = target / ("%s.%d" % (name, offset))
             dest.write_bytes(data)
+            extracted.add((label, name))
             found.append({"file": str(dest.relative_to(out)), "stream_offset": offset, "bytes": len(data),
                           "meta": meta})
     info.update({"streams": streams, "first_stream_gaps": first_gaps, "last_stream_end": last_end,
@@ -118,6 +119,7 @@ def main():
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     report = {"batch": "YKA-SLOT-D2", "started": datetime.datetime.now().isoformat(timespec="seconds"), "packs": {}}
+    extracted = set()
     for label, folder in pack_dirs(args.game_root):
         for name in ("data.png", "configs.png", "lua.png"):
             key = "%s/%s" % (label, name)
@@ -126,7 +128,7 @@ def main():
                 report["packs"][key] = {"missing": True}
                 continue
             try:
-                report["packs"][key] = process_pack(label, path, out)
+                report["packs"][key] = process_pack(label, path, out, extracted)
             except Exception:
                 report["packs"][key] = {"error": traceback.format_exc()[-1500:]}
             p = report["packs"][key]
@@ -135,19 +137,21 @@ def main():
                      [(f["file"], f["bytes"], f["meta"]) for f in p.get("found", [])],
                      (p.get("error") or "")[-200:]), flush=True)
     wanted = set(TABLES.values()) | set(LUA.values())
-    have = {Path(f["file"]).name.split(".")[0] + "." + Path(f["file"]).name.split(".")[1]
-            for p in report["packs"].values() for f in p.get("found", [])}
+    have = {name for _, name in extracted}
     report["missing"] = sorted(wanted - have)
+    report["extracted"] = sorted(f"{label}/{name}" for label, name in extracted)
     print("[summary] found=%s missing=%s" % (sorted(have), report["missing"]), flush=True)
     report["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
     (out / "d2.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out / "d2.exit.txt").write_text("0\n", encoding="ascii")
-    print("D2 DONE " + str(out / "d2.json"), flush=True)
+    status = 1 if report["missing"] or any(p.get("error") for p in report["packs"].values()) else 0
+    (out / "d2.exit.txt").write_text(f"{status}\n", encoding="ascii")
+    print(("D2 FAILED " if status else "D2 DONE ") + str(out / "d2.json"), flush=True)
+    return status
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except Exception:
         text = traceback.format_exc()
         print(text, file=sys.stderr)

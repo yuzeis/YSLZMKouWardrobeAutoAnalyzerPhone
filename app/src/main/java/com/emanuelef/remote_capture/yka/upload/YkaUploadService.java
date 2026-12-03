@@ -13,6 +13,7 @@ import android.util.AtomicFile;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
 
 import com.emanuelef.remote_capture.Log;
@@ -27,7 +28,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -44,7 +44,8 @@ public final class YkaUploadService extends Service {
             "com.emanuelef.remote_capture.action.YKA_UPLOAD_RESULT_AVAILABLE";
     private static final String TAG = "YkaUploadService";
     private static final String CHANNEL = "YKA_UPLOAD";
-    private static final int NOTIFICATION_ID = 7;
+    private static final int FOREGROUND_NOTIFICATION_ID = 7;
+    private static final int RESULT_NOTIFICATION_ID = 8;
     private static final String EXTRA_DIRECTORY = "directory";
     private static final String EXTRA_DIAGNOSTIC_SESSION_ID = "diagnostic_session_id";
     private static final String SESSION_ROOT = "yka-upload-sessions";
@@ -56,11 +57,15 @@ public final class YkaUploadService extends Service {
                     + 24L * 1024L * 1024L;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Object RETENTION_LOCK = new Object();
+    private static final Set<String> STARTING_SESSION_PATHS = new HashSet<>();
     private static final Set<String> ACTIVE_SESSION_PATHS = new HashSet<>();
     private static final Set<String> PREPARING_SESSION_PATHS = new HashSet<>();
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Set<String> queuedDirectories = Collections.synchronizedSet(new HashSet<>());
+    // Guard start IDs and task count with the same lock used for session ownership.
+    private int latestStartId;
+    private int pendingJobs;
+    private volatile boolean stopping;
 
     public static void enqueue(Context context, File directory, String primaryHost,
                                String fallbackHost, int port,
@@ -93,7 +98,7 @@ public final class YkaUploadService extends Service {
         YkaPendingUploadState pending = YkaPendingUploadState.load(session);
         requireCurrentDisclosure(pending);
         if(!pending.retryAllowed(System.currentTimeMillis()))
-            throw new IOException("upload retry is deferred by collector retry_after");
+            throw new IOException("upload retry is unavailable or deferred");
         cleanupRetainedSessions(context, session);
         startPending(context, session, pending.diagnosticSessionId());
     }
@@ -105,40 +110,45 @@ public final class YkaUploadService extends Service {
         File[] sessions = root.listFiles(File::isDirectory);
         if(sessions == null) return 0;
         int queued = 0;
-        for(File session : sessions) {
+        for(File entry : sessions) {
             try {
-                if(!YkaPendingUploadState.load(session).usesCurrentDisclosure())
+                File session = requirePrivateSession(context, entry);
+                YkaPendingUploadState pending = YkaPendingUploadState.load(session);
+                if(!pending.usesCurrentDisclosure()
+                        || !pending.retryAllowed(System.currentTimeMillis()))
                     continue;
-                retry(context, session);
-                queued++;
+                if(startPending(context, session, pending.diagnosticSessionId())) queued++;
             } catch(IOException | RuntimeException error) {
-                Log.w(TAG, "Skipping invalid retained upload session: " + session.getName());
+                Log.w(TAG, "Skipping invalid retained upload session: " + entry.getName());
             }
         }
         return queued;
     }
 
-    static void startPending(Context context, File directory,
-                             String diagnosticSessionId) {
+    static boolean startPending(Context context, File directory,
+                                String diagnosticSessionId) {
         String normalizedPath = normalizedSessionPath(directory);
         synchronized(RETENTION_LOCK) {
             // Protect the durable bundle before the asynchronous service callback.
             // Otherwise a concurrent retry/cleanup can delete it in this hand-off window.
-            ACTIVE_SESSION_PATHS.add(normalizedPath);
+            if(ACTIVE_SESSION_PATHS.contains(normalizedPath)
+                    || !STARTING_SESSION_PATHS.add(normalizedPath)) return false;
         }
         try {
             Intent intent = new Intent(context, YkaUploadService.class)
                     .putExtra(EXTRA_DIRECTORY, directory.getAbsolutePath())
                     .putExtra(EXTRA_DIAGNOSTIC_SESSION_ID, diagnosticSessionId);
             ContextCompat.startForegroundService(context, intent);
+            return true;
         } catch(RuntimeException error) {
-            releaseActiveSession(normalizedPath);
+            releaseStartingSession(normalizedPath);
             // The pending bundle is already durable. Any framework/OEM failure
             // to start this optional service must leave it queued instead of
             // escaping back into the capture/UI path.
             Log.w(TAG, "Upload retained for foreground retry after start failure: "
                     + error.getClass().getName());
             postDeferredNotification(context);
+            return false;
         }
     }
 
@@ -196,7 +206,7 @@ public final class YkaUploadService extends Service {
                             context.getString(R.string.yka_upload_notification_deferred)))
                     .setOnlyAlertOnce(false).setAutoCancel(true)
                     .setContentIntent(action);
-            Utils.postNotification(context, NOTIFICATION_ID, notification.build());
+            Utils.postNotification(context, RESULT_NOTIFICATION_ID, notification.build());
         } catch(RuntimeException error) {
             Log.w(TAG, "Could not publish deferred-upload notification: " + error);
         }
@@ -219,32 +229,45 @@ public final class YkaUploadService extends Service {
     }
 
     @Override public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        try {
+            return startUpload(intent, startId);
+        } finally {
+            synchronized(RETENTION_LOCK) {
+                latestStartId = startId;
+            }
+            stopIfIdle();
+        }
+    }
+
+    private int startUpload(@Nullable Intent intent, int startId) {
+        String path = intent == null ? null : intent.getStringExtra(EXTRA_DIRECTORY);
+        if(stopping) {
+            releaseStartingSession(path);
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         NotificationCompat.Builder notification = notification(
                 getString(R.string.yka_upload_notification_running));
         try {
             if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                startForeground(NOTIFICATION_ID, notification.build(),
+                startForeground(FOREGROUND_NOTIFICATION_ID, notification.build(),
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
             else
-                startForeground(NOTIFICATION_ID, notification.build());
+                startForeground(FOREGROUND_NOTIFICATION_ID, notification.build());
         } catch(RuntimeException error) {
             // The pending bundle is already durable. OEM/background FGS policy must
             // leave it queued for an explicit retry instead of crashing the process.
             Log.e(TAG, "Could not enter foreground upload state: " + error);
-            releaseActiveSession(intent == null ? null
-                    : intent.getStringExtra(EXTRA_DIRECTORY));
+            releaseStartingSession(path);
             postDeferredNotification(this);
-            stopSelf(startId);
             return START_NOT_STICKY;
         }
 
-        String path = intent == null ? null : intent.getStringExtra(EXTRA_DIRECTORY);
         String diagnosticSessionId = intent == null ? null
                 : intent.getStringExtra(EXTRA_DIAGNOSTIC_SESSION_ID);
         if(path == null) {
             File retained = firstPendingSession();
             if(retained == null) {
-                stopSelf(startId);
                 return START_NOT_STICKY;
             }
             path = retained.getAbsolutePath();
@@ -252,42 +275,64 @@ public final class YkaUploadService extends Service {
                 diagnosticSessionId = YkaPendingUploadState.load(retained)
                         .diagnosticSessionId();
             } catch(IOException invalidPending) {
-                releaseActiveSession(path);
-                stopSelf(startId);
                 return START_NOT_STICKY;
             }
         }
         if(diagnosticSessionId == null || diagnosticSessionId.trim().isEmpty()) {
-            releaseActiveSession(path);
-            stopSelf(startId);
+            releaseStartingSession(path);
             return START_NOT_STICKY;
         }
-        queue(startId, path, diagnosticSessionId);
+        queue(path, diagnosticSessionId);
         return START_REDELIVER_INTENT;
     }
 
-    private void queue(int startId, String path, String diagnosticSessionId) {
+    private void queue(String path, String diagnosticSessionId) {
         String normalizedPath = normalizedSessionPath(new File(path));
         synchronized(RETENTION_LOCK) {
-            if(!queuedDirectories.add(path)) {
-                executor.execute(() -> stopSelf(startId));
-                return;
-            }
-            ACTIVE_SESSION_PATHS.add(normalizedPath);
+            STARTING_SESSION_PATHS.remove(normalizedPath);
+            if(stopping || !ACTIVE_SESSION_PATHS.add(normalizedPath)) return;
+            pendingJobs++;
+            executor.execute(new UploadTask(normalizedPath, diagnosticSessionId));
         }
-        executor.execute(() -> {
-            try { upload(startId, path, diagnosticSessionId); }
-            finally {
-                synchronized(RETENTION_LOCK) {
-                    ACTIVE_SESSION_PATHS.remove(normalizedPath);
-                    queuedDirectories.remove(path);
-                }
-            }
-        });
     }
 
-    private void upload(int startId, String path, String expectedDiagnosticSessionId) {
-        File directory = path == null ? null : new File(path);
+    private final class UploadTask implements Runnable {
+        private final String path;
+        private final String diagnosticSessionId;
+
+        private UploadTask(String path, String diagnosticSessionId) {
+            this.path = path;
+            this.diagnosticSessionId = diagnosticSessionId;
+        }
+
+        @Override public void run() {
+            try {
+                if(!stopping) upload(path, diagnosticSessionId);
+            } finally {
+                finish();
+            }
+        }
+
+        private void finish() {
+            synchronized(RETENTION_LOCK) {
+                ACTIVE_SESSION_PATHS.remove(path);
+                pendingJobs--;
+            }
+            stopIfIdle();
+        }
+    }
+
+    private void stopIfIdle() {
+        int startId;
+        synchronized(RETENTION_LOCK) {
+            if(stopping || pendingJobs != 0 || latestStartId == 0) return;
+            startId = latestStartId;
+        }
+        stopSelf(startId);
+    }
+
+    private void upload(String path, String expectedDiagnosticSessionId) {
+        File directory = new File(path);
         YkaPendingUploadState pending = null;
         try {
             directory = requirePrivateSession(this, directory);
@@ -295,11 +340,13 @@ public final class YkaUploadService extends Service {
             if(!expectedDiagnosticSessionId.equals(loaded.diagnosticSessionId()))
                 throw new IOException("upload intent diagnostic session identity mismatch");
             requireCurrentDisclosure(loaded);
+            if(!loaded.retryAllowed(System.currentTimeMillis())) return;
             pending = loaded;
             YkaUploadBundle bundle = pending.bundle();
             YkaCollectorEndpoint primary = pending.primary();
             YkaCollectorEndpoint fallback = pending.fallback();
             YkaCollectorEndpoint bound = pending.boundEndpoint();
+            if(stopping) return;
             pending.markUploading();
             persistPending(pending, "uploading");
 
@@ -325,14 +372,17 @@ public final class YkaUploadService extends Service {
                     new HttpsYkaUploadTransport(this, installationToken), primary, fallback,
                     pending.idempotencyKey(), bound, observer)
                     .upload(bundle);
+            if(stopping) return;
             if(!result.complete) {
                 if(result.dailyLimit == null)
                     throw new IOException("collector did not acknowledge the upload");
-                pending.markRateLimited(result.dailyLimit);
-                persistRateLimit(pending, result.dailyLimit);
-                recordRateLimitedDiagnostics(pending, result.dailyLimit);
+                YkaUploadProtocol.DailyLimit limit = new YkaUploadProtocol.DailyLimit(
+                        pending.markRateLimited(result.dailyLimit),
+                        result.dailyLimit.remainingDailyUploads);
+                persistRateLimit(pending, limit);
+                recordRateLimitedDiagnostics(pending, limit);
                 String detail = "daily upload limit reached; retry_after_seconds="
-                        + result.dailyLimit.retryAfterSeconds;
+                        + limit.retryAfterSeconds;
                 tryNotifyFinished(getString(R.string.yka_upload_notification_failed, detail),
                         false, pending.directory());
                 return;
@@ -351,9 +401,14 @@ public final class YkaUploadService extends Service {
                     result.caseCode), true, null);
             deleteSession(directory);
         } catch(Exception error) {
+            if(stopping) return;
             Log.e(TAG, "Online diagnostic upload failed: " + error);
+            boolean retryable = false;
             if(pending != null) {
-                try { pending.markFailed(error); }
+                try {
+                    pending.markFailed(error);
+                    retryable = pending.isRetryable();
+                }
                 catch(IOException stateError) {
                     error.addSuppressed(stateError);
                     Log.e(TAG, "Could not persist pending upload failure: " + stateError);
@@ -364,12 +419,12 @@ public final class YkaUploadService extends Service {
             } catch(RuntimeException diagnosticError) {
                 Log.e(TAG, "Could not record upload failure diagnostics: " + diagnosticError);
             }
-            persistFailure(error, pending);
+            persistFailure(error, pending, retryable);
+            String detail = error instanceof YkaUploadHttpException
+                    ? "HTTP " + ((YkaUploadHttpException) error).status
+                    : error.getClass().getSimpleName();
             tryNotifyFinished(getString(R.string.yka_upload_notification_failed,
-                    safeMessage(error)), false,
-                    pending == null ? null : pending.directory());
-        } finally {
-            stopSelf(startId);
+                    detail), false, retryable ? pending.directory() : null);
         }
     }
 
@@ -465,10 +520,11 @@ public final class YkaUploadService extends Service {
         }
     }
 
-    private void persistFailure(Exception error, YkaPendingUploadState pending) {
+    private void persistFailure(Exception error, YkaPendingUploadState pending,
+                                boolean retryable) {
         JsonObject value = new JsonObject();
         value.addProperty("status", "failed");
-        value.addProperty("retryable", pending != null);
+        value.addProperty("retryable", retryable);
         if(pending != null) {
             value.addProperty("session_id", pending.directory().getName());
             try { value.addProperty("attempt_count", pending.attemptCount()); }
@@ -519,10 +575,10 @@ public final class YkaUploadService extends Service {
                 .setOnlyAlertOnce(false)
                 .setPriority(success ? NotificationCompat.PRIORITY_HIGH
                         : NotificationCompat.PRIORITY_DEFAULT);
-        if(success) {
+        if(success || retryDirectory == null) {
             PendingIntent action = launchPendingIntent(this);
             if(action != null) notification.setContentIntent(action);
-        } else if(retryDirectory != null) {
+        } else {
             Intent retry = new Intent(this, YkaUploadService.class)
                     .putExtra(EXTRA_DIRECTORY, retryDirectory.getAbsolutePath());
             try {
@@ -543,7 +599,7 @@ public final class YkaUploadService extends Service {
                     retryDirectory.getName().hashCode(), retry, flags);
             notification.setContentIntent(action);
         }
-        Utils.postNotification(this, NOTIFICATION_ID, notification.build());
+        Utils.postNotification(this, RESULT_NOTIFICATION_ID, notification.build());
     }
 
     @Nullable
@@ -555,7 +611,7 @@ public final class YkaUploadService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
             flags |= PendingIntent.FLAG_IMMUTABLE;
-        return PendingIntent.getActivity(context, NOTIFICATION_ID, launch, flags);
+        return PendingIntent.getActivity(context, RESULT_NOTIFICATION_ID, launch, flags);
     }
 
     private void tryNotifyFinished(String text, boolean success,
@@ -628,6 +684,7 @@ public final class YkaUploadService extends Service {
             total += treeSize(session);
             String sessionPath = normalizedSessionPath(session);
             if(sessionPath.equals(protectedPath)
+                    || STARTING_SESSION_PATHS.contains(sessionPath)
                     || ACTIVE_SESSION_PATHS.contains(sessionPath)
                     || PREPARING_SESSION_PATHS.contains(sessionPath)) {
                 pending.add(session);
@@ -657,6 +714,7 @@ public final class YkaUploadService extends Service {
                 if(total <= MAX_RETAINED_SESSION_BYTES) break;
                 String sessionPath = normalizedSessionPath(session);
                 if(sessionPath.equals(protectedPath)
+                        || STARTING_SESSION_PATHS.contains(sessionPath)
                         || ACTIVE_SESSION_PATHS.contains(sessionPath)
                         || PREPARING_SESSION_PATHS.contains(sessionPath))
                     continue;
@@ -672,6 +730,7 @@ public final class YkaUploadService extends Service {
                 if(total <= MAX_RETAINED_SESSION_BYTES || pendingRemaining <= 1) break;
                 String sessionPath = normalizedSessionPath(session);
                 if(sessionPath.equals(protectedPath)
+                        || STARTING_SESSION_PATHS.contains(sessionPath)
                         || ACTIVE_SESSION_PATHS.contains(sessionPath)
                         || PREPARING_SESSION_PATHS.contains(sessionPath)) continue;
                 long size = treeSize(session);
@@ -694,10 +753,11 @@ public final class YkaUploadService extends Service {
         }
     }
 
-    private static void releaseActiveSession(String path) {
+    private static void releaseStartingSession(String path) {
         if(path == null || path.trim().isEmpty()) return;
+        String normalizedPath = normalizedSessionPath(new File(path));
         synchronized(RETENTION_LOCK) {
-            ACTIVE_SESSION_PATHS.remove(normalizedSessionPath(new File(path)));
+            STARTING_SESSION_PATHS.remove(normalizedPath);
         }
     }
 
@@ -742,8 +802,25 @@ public final class YkaUploadService extends Service {
                 ? error.getClass().getSimpleName() : message;
     }
 
+    @Override public void onTimeout(int startId, int fgsType) {
+        if((fgsType & ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) == 0) return;
+        stopUploads();
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void stopUploads() {
+        List<Runnable> unstarted;
+        synchronized(RETENTION_LOCK) {
+            if(stopping) return;
+            stopping = true;
+            unstarted = executor.shutdownNow();
+        }
+        for(Runnable task : unstarted) ((UploadTask) task).finish();
+    }
+
     @Override public void onDestroy() {
-        executor.shutdownNow();
+        stopUploads();
         super.onDestroy();
     }
 

@@ -14,12 +14,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /** Durable description of an app-private upload that can be replayed after process death. */
 public final class YkaPendingUploadState {
     public static final String FILE_NAME = "upload-pending.json";
     private static final int SCHEMA_VERSION = 2;
     private static final int MAX_STATE_BYTES = 1024 * 1024;
+    private static final int MAX_CONSECUTIVE_FAILURES = 5;
+    private static final long MIN_RETRY_DELAY_SECONDS = 60L;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private final File directory;
@@ -169,6 +172,8 @@ public final class YkaPendingUploadState {
         value.addProperty("retryable", true);
         value.remove("last_error_type");
         value.remove("last_error_message");
+        value.remove("retry_after_seconds");
+        value.remove("retry_after_epoch_ms");
         touchAndWrite();
     }
 
@@ -192,29 +197,60 @@ public final class YkaPendingUploadState {
     }
 
     public synchronized void markFailed(Throwable error) throws IOException {
+        int failures = Math.min(consecutiveFailures() + 1, MAX_CONSECUTIVE_FAILURES);
+        boolean retryable = failures < MAX_CONSECUTIVE_FAILURES
+                && (!(error instanceof YkaUploadHttpException)
+                || ((YkaUploadHttpException) error).canRetry());
         value.addProperty("status", "failed");
-        value.addProperty("retryable", true);
+        value.addProperty("consecutive_failures", failures);
+        value.addProperty("retryable", retryable);
         value.addProperty("last_error_type", error.getClass().getName());
         value.addProperty("last_error_message", safeMessage(error));
+        if(retryable) setRetryDelay(MIN_RETRY_DELAY_SECONDS << (failures - 1));
+        else {
+            value.remove("retry_after_seconds");
+            value.remove("retry_after_epoch_ms");
+        }
         touchAndWrite();
     }
 
-    public synchronized void markRateLimited(YkaUploadProtocol.DailyLimit limit) throws IOException {
+    public synchronized long markRateLimited(YkaUploadProtocol.DailyLimit limit) throws IOException {
         value.addProperty("status", "rate_limited");
         value.addProperty("retryable", true);
-        value.addProperty("retry_after_seconds", limit.retryAfterSeconds);
+        value.remove("consecutive_failures");
         value.addProperty("remaining_daily_uploads", limit.remainingDailyUploads);
-        long retryAfter = Math.max(0L, limit.retryAfterSeconds);
-        long now = System.currentTimeMillis();
-        long delayMs = retryAfter > Long.MAX_VALUE / 1000L ? Long.MAX_VALUE : retryAfter * 1000L;
-        long retryAt = delayMs > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + delayMs;
-        value.addProperty("retry_after_epoch_ms", retryAt);
+        long retryAfter = limit.retryAfterSeconds < 0
+                ? MIN_RETRY_DELAY_SECONDS : limit.retryAfterSeconds;
+        setRetryDelay(retryAfter);
         touchAndWrite();
+        return retryAfter;
+    }
+
+    private void setRetryDelay(long seconds) {
+        long now = System.currentTimeMillis();
+        long delayMs = TimeUnit.SECONDS.toMillis(seconds);
+        long retryAt = delayMs > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + delayMs;
+        value.addProperty("retry_after_seconds", seconds);
+        value.addProperty("retry_after_epoch_ms", retryAt);
     }
 
     public synchronized boolean retryAllowed(long nowEpochMillis) throws IOException {
         JsonElement retry = value.get("retry_after_epoch_ms");
-        return retry == null || retry.isJsonNull() || nowEpochMillis >= retry.getAsLong();
+        return isRetryable() && (retry == null || retry.isJsonNull()
+                || nowEpochMillis >= requiredLong("retry_after_epoch_ms"));
+    }
+
+    synchronized boolean isRetryable() {
+        JsonElement retryable = value.get("retryable");
+        return retryable == null || retryable.isJsonNull() || retryable.getAsBoolean();
+    }
+
+    private int consecutiveFailures() throws IOException {
+        if(!value.has("consecutive_failures")) return 0;
+        int failures = requiredInt("consecutive_failures");
+        if(failures < 0 || failures > MAX_CONSECUTIVE_FAILURES)
+            throw new IOException("invalid consecutive upload failures");
+        return failures;
     }
 
     public synchronized boolean usesCurrentDisclosure() {
@@ -250,10 +286,16 @@ public final class YkaPendingUploadState {
             throw new IOException("invalid pending upload timestamps");
         if(requiredLong("attempt_count") < 0)
             throw new IOException("invalid pending upload attempt count");
+        consecutiveFailures();
+        JsonElement retryable = value.get("retryable");
+        if(retryable != null && (!retryable.isJsonPrimitive()
+                || !retryable.getAsJsonPrimitive().isBoolean()))
+            throw new IOException("invalid pending upload retry eligibility");
     }
 
     private void touchAndWrite() throws IOException {
-        value.addProperty("updated_at_epoch_ms", System.currentTimeMillis());
+        value.addProperty("updated_at_epoch_ms",
+                Math.max(System.currentTimeMillis(), requiredLong("created_at_epoch_ms")));
         write();
     }
 

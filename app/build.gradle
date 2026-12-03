@@ -15,8 +15,8 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10701
-        versionName "Ver1.7.0-beta1-Gratwanderung"
+        versionCode 10702
+        versionName "Ver1.7.0-beta2-Gratwanderung"
 
         // only include full translations
         // NOTE: keep in sync with locales_config.xml
@@ -96,6 +96,18 @@ android {
         // needed by robolectric
         unitTests.includeAndroidResources = true
         unitTests.all {
+            // Bound retained Robolectric state across large export tests.
+            maxHeapSize = '512m'
+            forkEvery = 16
+            ['yka.integration.requireEvidence', 'yka.integration.capture', 'yka.integration.expected'].each { key ->
+                if (System.getProperty(key) != null) systemProperty key, System.getProperty(key)
+            }
+            def crossCases = System.getProperty('yka.c2.cases')
+            if (crossCases) {
+                def casesFile = rootProject.file(crossCases)
+                inputs.file(casesFile)
+                systemProperty 'yka.c2.cases', casesFile.absolutePath
+            }
             systemProperty "java.library.path", "${buildDir}/hostJni"
         }
     }
