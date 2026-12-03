@@ -6,6 +6,7 @@ import android.os.Bundle;
 import android.view.ViewGroup;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -16,16 +17,26 @@ import androidx.annotation.Nullable;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.activities.BaseActivity;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+
 /**
- * Hosts the online YKA asset page inside the app.
+ * Hosts the wardrobe assets page.
  *
- * <p>The page is a single self-contained HTML file published on doubao.link, so tweaks to the
- * filters/layout ship by refreshing that page: no APK rebuild and no reinstall for players.
- * Only the shell (this WebView + the menu entry) lives in the APK.
+ * <p>The page is a single self-contained HTML file shipped in the APK
+ * ({@code assets/yka/assets/index.html}), so it works offline and every install runs the same
+ * build. It is served from a synthetic https origin through
+ * {@link WebViewClient#shouldInterceptRequest} rather than {@code file://}, because the page keeps
+ * the theme choice and saved templates in {@code localStorage} and {@code file://} origins are
+ * opaque.
  */
 public final class YkaAssetsActivity extends BaseActivity {
-    /** Keep this in sync with the published app id in the YKA release notes. */
-    static final String ASSETS_URL = "https://4mn4jf416m8ym.doubao.link/app/app_17k73d2f41f";
+    /** Synthetic origin: gives the bundled page a stable, secure context for localStorage. */
+    static final String ASSET_ORIGIN = "https://yka.invalid";
+    static final String PAGE_URL = ASSET_ORIGIN + "/assets/index.html";
+    private static final String ASSET_PATH = "yka/assets/index.html";
 
     private WebView webView;
 
@@ -42,11 +53,29 @@ public final class YkaAssetsActivity extends BaseActivity {
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
-        // The page keeps the theme choice, saved templates and checkbox state in localStorage.
         settings.setDomStorageEnabled(true);
-        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                    WebResourceRequest request) {
+                if(!ASSET_ORIGIN.equals(request.getUrl().getScheme() + "://"
+                        + request.getUrl().getHost()))
+                    return null;
+
+                try {
+                    InputStream in = getAssets().open(ASSET_PATH);
+                    WebResourceResponse response =
+                            new WebResourceResponse("text/html", "utf-8", in);
+                    response.setStatusCodeAndReasonPhrase(200, "OK");
+                    return response;
+                } catch(IOException e) {
+                    return new WebResourceResponse("text/plain", "utf-8",
+                            404, "Not Found", null,
+                            new ByteArrayInputStream("not found".getBytes(StandardCharsets.UTF_8)));
+                }
+            }
+
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request,
                     WebResourceError error) {
@@ -60,7 +89,7 @@ public final class YkaAssetsActivity extends BaseActivity {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
-            webView.loadUrl(ASSETS_URL);
+            webView.loadUrl(PAGE_URL);
         }
     }
 
