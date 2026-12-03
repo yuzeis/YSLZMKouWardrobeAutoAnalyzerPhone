@@ -148,7 +148,8 @@ public final class YkaAssetsActivity extends BaseActivity {
             return windowInsets;
         });
 
-        mState = new ViewModelProvider(this).get(State.class);
+        mState = new ViewModelProvider(this,
+                new ViewModelProvider.AndroidViewModelFactory(getApplication())).get(State.class);
         configureLocalWebView();
         if(savedInstanceState != null) {
             Bundle webState = savedInstanceState.getBundle("assets.web");
