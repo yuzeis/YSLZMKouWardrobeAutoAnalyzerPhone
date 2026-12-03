@@ -8,6 +8,7 @@ import java.util.List;
 import android.content.Context;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.Reader;
@@ -93,14 +94,10 @@ public final class YkaDiagnosticRepository {
         persist();
     }
 
-    /** Persists an existing session without making an older async callback look newest. */
+    /** Persists a retained session without restoring cleared or evicted history. */
     public synchronized void update(YkaDiagnosticSession session) {
         if(session == null) throw new IllegalArgumentException("session must not be null");
-        if(!sessions.contains(session)) {
-            add(session);
-            return;
-        }
-        persist();
+        if(sessions.contains(session)) persist();
     }
 
     public synchronized YkaDiagnosticSession latest() {
@@ -156,13 +153,14 @@ public final class YkaDiagnosticRepository {
                     }
                 }
                 writeNow();
+                return null;
             });
         } catch (RuntimeException rejected) {
             writeScheduled = false;
         }
     }
 
-    private void writeNow() {
+    private void writeNow() throws IOException {
         List<YkaDiagnosticSession> copy;
         synchronized (this) {
             writeScheduled = false;
@@ -174,13 +172,10 @@ public final class YkaDiagnosticRepository {
         File tmp = new File(persistenceFile.getParentFile(), persistenceFile.getName() + ".tmp");
         try (Writer writer = new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8)) {
             gson.toJson(json, writer);
-        } catch (Exception ignored) {
-            // Diagnostics must never affect capture; retain the in-memory copy.
-            return;
         }
-        if (!tmp.renameTo(persistenceFile)) {
-            // Windows/Android can reject replace when the target exists.
-            if (persistenceFile.delete()) tmp.renameTo(persistenceFile);
-        }
+        // Windows JVM tests may need to remove the old pathname before replacing it.
+        if (!tmp.renameTo(persistenceFile)
+                && !(persistenceFile.delete() && tmp.renameTo(persistenceFile)))
+            throw new IOException("cannot replace diagnostic history");
     }
 }

@@ -53,6 +53,7 @@ public final class YkaExportCodec {
     public static final int MAX_WIRE_BYTES = 16 * 1024 * 1024;
     public static final int MAX_JSON_BYTES = 16 * 1024 * 1024;
     public static final int MAX_BASE64_CHARACTERS = 4 * ((MAX_WIRE_BYTES + 2) / 3);
+    static final String RAW_JSON_SIZE_ERROR = "Raw JSON exceeds the 16 MiB UTF-8 limit";
 
     private static final String BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -166,13 +167,9 @@ public final class YkaExportCodec {
 
     /** Decode canonical raw JSON or strict Base64 carrying a C2 wire. */
     public static String decodeTransport(String input, YkaCompactCodec.Catalog catalog) {
-        if(input == null)
-            throw error("import input is empty");
-        String text = input.trim();
-        if(text.isEmpty())
-            throw error("import input is empty");
+        String text = trimTransport(input);
         if(text.startsWith("["))
-            return canonicalizeJsonText(text, false);
+            return canonicalizeCheckedJson(text, false);
         if(catalog == null)
             throw error("C2 Base64 import requires the compact catalog");
         byte[] wire = decodeBase64(text);
@@ -185,13 +182,9 @@ public final class YkaExportCodec {
      */
     public static String decodeTransportWithDictionary(
             String input, YkaC1Dictionary dictionary) {
-        if(input == null)
-            throw error("import input is empty");
-        String text = input.trim();
-        if(text.isEmpty())
-            throw error("import input is empty");
+        String text = trimTransport(input);
         if(text.charAt(0) == '[')
-            return canonicalizeJsonText(text, false);
+            return canonicalizeCheckedJson(text, false);
         if(dictionary == null)
             throw error("C2 Base64 import requires the standalone dictionary");
         byte[] wire = decodeBase64(text);
@@ -203,9 +196,49 @@ public final class YkaExportCodec {
         if (text == null) {
             throw error("Raw JSON must be text");
         }
-        if (text.codePointCount(0, text.length()) > MAX_JSON_BYTES) {
-            throw error("Raw JSON exceeds the safety limit");
+        requireRawJsonSize(text);
+        return canonicalizeCheckedJson(text, requireCanonical);
+    }
+
+    static boolean isRawJsonInput(String input) {
+        // Match String.trim() at the existing transport boundary.
+        for(int i = 0; i < input.length(); i++)
+            if(input.charAt(i) > ' ')
+                return input.charAt(i) == '[';
+        return false;
+    }
+
+    private static String trimTransport(String input) {
+        if(input == null)
+            throw error("import input is empty");
+        if(isRawJsonInput(input))
+            requireRawJsonSize(input);
+        String trimmed = input.trim();
+        if(trimmed.isEmpty())
+            throw error("import input is empty");
+        return trimmed;
+    }
+
+    static void requireRawJsonSize(String text) {
+        if(text.length() <= MAX_JSON_BYTES / 3)
+            return;
+        if(text.length() > MAX_JSON_BYTES)
+            throw error(RAW_JSON_SIZE_ERROR);
+        int bytes = 0;
+        for(int i = 0; i < text.length();) {
+            int point = text.codePointAt(i);
+            if(point < 0x80) bytes++;
+            else if(point < 0x800) bytes += 2;
+            else if(point > 0xffff) bytes += 4;
+            else if(Character.isSurrogate((char) point)) bytes++; // UTF-8 encoder replacement
+            else bytes += 3;
+            if(bytes > MAX_JSON_BYTES)
+                throw error(RAW_JSON_SIZE_ERROR);
+            i += Character.charCount(point);
         }
+    }
+
+    private static String canonicalizeCheckedJson(String text, boolean requireCanonical) {
         JsonElement value = parseStrictJson(text);
         String canonical = canonicalJson(value);
         if (requireCanonical && !canonical.equals(text)) {

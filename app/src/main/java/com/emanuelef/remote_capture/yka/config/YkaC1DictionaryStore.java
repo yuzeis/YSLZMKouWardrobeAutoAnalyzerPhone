@@ -6,14 +6,9 @@
 package com.emanuelef.remote_capture.yka.config;
 
 import android.content.Context;
-import android.util.AtomicFile;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
@@ -54,11 +49,12 @@ public final class YkaC1DictionaryStore {
             byte[] trust;
             synchronized(YkaC1DictionaryStore.class) {
                 if(sBuiltinAsset == null)
-                    sBuiltinAsset = readBounded(app.getAssets().open(BUILTIN_ASSET),
+                    sBuiltinAsset = YkaConfigFiles.readBounded(
+                            app.getAssets().open(BUILTIN_ASSET),
                             YkaC1Dictionary.MAX_DICTIONARY_BYTES);
                 if(sTrustAsset == null)
-                    sTrustAsset = readBounded(app.getAssets().open(TRUST_ASSET),
-                            MAX_TRUST_BYTES);
+                    sTrustAsset = YkaConfigFiles.readBounded(
+                            app.getAssets().open(TRUST_ASSET), MAX_TRUST_BYTES);
                 builtin = sBuiltinAsset;
                 trust = sTrustAsset;
             }
@@ -92,7 +88,8 @@ public final class YkaC1DictionaryStore {
     /** Last successful remote dictionary activation, or 0 when none is recorded. */
     public long lastSuccessfulUpdateMillis() {
         synchronized(FILE_LOCK) {
-            byte[] stored = readFileBounded(file(LAST_SUCCESSFUL_UPDATE), 64);
+            byte[] stored = YkaConfigFiles.readAtomicOrNull(
+                    file(LAST_SUCCESSFUL_UPDATE), 64);
             if(stored == null) return 0;
             try {
                 long value = Long.parseLong(new String(stored,
@@ -122,6 +119,12 @@ public final class YkaC1DictionaryStore {
     YkaC1Dictionary builtinSnapshot() {
         synchronized(FILE_LOCK) {
             return verifyOrThrow(builtinBytes);
+        }
+    }
+
+    YkaC1Dictionary remoteCurrentSnapshot() {
+        synchronized(FILE_LOCK) {
+            return verifyFile(file("current.json"));
         }
     }
 
@@ -159,7 +162,7 @@ public final class YkaC1DictionaryStore {
             ensureDirectory();
 
             File currentFile = file("current.json");
-            byte[] currentBytes = readFileBounded(currentFile,
+            byte[] currentBytes = YkaConfigFiles.readAtomicOrNull(currentFile,
                     YkaC1Dictionary.MAX_DICTIONARY_BYTES);
             YkaC1Dictionary current = verifyBytes(currentBytes);
             YkaC1Dictionary previous = verifyFile(file("previous.json"));
@@ -177,7 +180,7 @@ public final class YkaC1DictionaryStore {
                 writeAtomic(file("previous.json"), currentBytes);
             writeAtomic(currentFile, candidateDocument);
 
-            byte[] activatedBytes = readFileBounded(currentFile,
+            byte[] activatedBytes = YkaConfigFiles.readAtomicOrNull(currentFile,
                     YkaC1Dictionary.MAX_DICTIONARY_BYTES);
             YkaC1Dictionary activated = verifyBytes(activatedBytes);
             if(activated == null
@@ -212,7 +215,7 @@ public final class YkaC1DictionaryStore {
                 highest = Math.max(highest, candidate.dictionaryVersion());
         }
 
-        byte[] stored = readFileBounded(file("highest-version.txt"), 64);
+        byte[] stored = YkaConfigFiles.readAtomicOrNull(file("highest-version.txt"), 64);
         if(stored != null) {
             String text = new String(stored, StandardCharsets.US_ASCII).trim();
             try {
@@ -229,7 +232,7 @@ public final class YkaC1DictionaryStore {
     }
 
     private YkaC1Dictionary verifyFile(File source) {
-        return verifyBytes(readFileBounded(source,
+        return verifyBytes(YkaConfigFiles.readAtomicOrNull(source,
                 YkaC1Dictionary.MAX_DICTIONARY_BYTES));
     }
 
@@ -278,49 +281,7 @@ public final class YkaC1DictionaryStore {
     }
 
     private static void writeAtomic(File destination, byte[] bytes) {
-        AtomicFile atomic = new AtomicFile(destination);
-        FileOutputStream output = null;
-        try {
-            output = atomic.startWrite();
-            output.write(bytes);
-            output.flush();
-            output.getFD().sync();
-            atomic.finishWrite(output);
-        } catch(IOException error) {
-            if(output != null) atomic.failWrite(output);
-            throw new IllegalStateException(
-                    "could not atomically store C1 dictionary", error);
-        }
-    }
-
-    private static byte[] readFileBounded(File source, int maximum) {
-        // Written through AtomicFile; openRead() restores an interrupted write on
-        // Android 5-10 instead of returning truncated bytes.
-        try(FileInputStream input = new AtomicFile(source).openRead()) {
-            return readBounded(input, maximum);
-        } catch(IOException error) {
-            return null;
-        }
-    }
-
-    private static byte[] readBounded(InputStream input, int maximum)
-            throws IOException {
-        try(InputStream source = input;
-            ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[16 * 1024];
-            int total = 0;
-            while(true) {
-                int read = source.read(buffer);
-                if(read < 0) break;
-                if(read == 0) continue;
-                total += read;
-                if(total > maximum)
-                    throw new IOException("input exceeds size limit");
-                output.write(buffer, 0, read);
-            }
-            if(total == 0)
-                throw new IOException("input is empty");
-            return output.toByteArray();
-        }
+        YkaConfigFiles.writeAtomic(destination, bytes,
+                "could not atomically store C1 dictionary");
     }
 }

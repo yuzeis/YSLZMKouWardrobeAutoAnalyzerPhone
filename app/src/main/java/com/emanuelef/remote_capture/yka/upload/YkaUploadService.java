@@ -83,7 +83,7 @@ public final class YkaUploadService extends Service {
             builder.add(name, new File(session, name));
         YkaPendingUploadState pending = YkaPendingUploadState.prepare(session,
                 builder.build(), primary, fallback, diagnosticSessionId);
-        cleanupRetainedSessions(context, System.currentTimeMillis(), session);
+        cleanupRetainedSessions(context, session);
         startPending(context, session, pending.diagnosticSessionId());
     }
 
@@ -94,13 +94,13 @@ public final class YkaUploadService extends Service {
         requireCurrentDisclosure(pending);
         if(!pending.retryAllowed(System.currentTimeMillis()))
             throw new IOException("upload retry is deferred by collector retry_after");
-        cleanupRetainedSessions(context, System.currentTimeMillis(), session);
+        cleanupRetainedSessions(context, session);
         startPending(context, session, pending.diagnosticSessionId());
     }
 
     /** Re-queues retained sessions prepared under the current disclosure. */
     public static int retryAllPending(Context context) {
-        cleanupRetainedSessions(context);
+        cleanupRetainedSessions(context, null);
         File root = new File(context.getNoBackupFilesDir(), SESSION_ROOT);
         File[] sessions = root.listFiles(File::isDirectory);
         if(sessions == null) return 0;
@@ -608,26 +608,15 @@ public final class YkaUploadService extends Service {
     }
 
     /** Cleans crash leftovers and enforces the app-private retry quota at process start. */
-    static int cleanupRetainedSessions(Context context) {
-        return cleanupRetainedSessions(context, System.currentTimeMillis());
-    }
-
-    static int cleanupRetainedSessions(Context context, long nowEpochMillis) {
-        return cleanupRetainedSessions(context, nowEpochMillis, null);
-    }
-
-    static int cleanupRetainedSessions(Context context, long nowEpochMillis,
-                                       File protectedSession) {
+    static int cleanupRetainedSessions(Context context, File protectedSession) {
         synchronized(RETENTION_LOCK) {
-            return cleanupRetainedSessionsLocked(context, nowEpochMillis,
+            return cleanupRetainedSessionsLocked(context,
                     protectedSession == null ? null
                             : normalizedSessionPath(protectedSession));
         }
     }
 
-    private static int cleanupRetainedSessionsLocked(Context context,
-                                                      long nowEpochMillis,
-                                                      String protectedPath) {
+    private static int cleanupRetainedSessionsLocked(Context context, String protectedPath) {
         File root = new File(context.getNoBackupFilesDir(), SESSION_ROOT);
         File[] entries = root.listFiles(File::isDirectory);
         if(entries == null) return 0;

@@ -1,5 +1,6 @@
 package com.emanuelef.remote_capture.yka.pipeline;
 
+import com.emanuelef.remote_capture.yka.HistoricalCaptureGolden;
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.emanuelef.remote_capture.yka.export.YkaExportCodec;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureProcessor;
@@ -1145,10 +1146,10 @@ public class YkaCaptureAnalyzerTest {
         JsonObject catalog = wardrobeReport.getAsJsonObject("catalog");
         Assert.assertEquals("loaded", string(catalog, "status"));
         Assert.assertEquals("bundled_pool_catalog", string(catalog, "source"));
-        Assert.assertEquals("17DF8A95C224318656A666F0BF5B0E5A50E87B311659652D550C07308D5BB8A4",
+        Assert.assertEquals("B80AC4EADAD3E04F9BAC93E0FB3BBA189BD35226D56DC2D42C7FA4A68B541A65",
                 string(catalog, "sha256"));
-        Assert.assertEquals(10057, catalog.get("fashion_catalog_count").getAsInt());
-        Assert.assertEquals("3DF8658BA73B6EA6B123CBD7EFADD04110EFCAD2531ADDB35D0918E42798C358",
+        Assert.assertEquals(10304, catalog.get("fashion_catalog_count").getAsInt());
+        Assert.assertEquals("004B23BE4454685E237FB7859DA71703E2126F1268B367D58E9FEAA87B13019D",
                 string(catalog, "pool_catalog_sha256"));
 
         JsonObject draw = report.getAsJsonObject("data_coverage")
@@ -1347,11 +1348,7 @@ public class YkaCaptureAnalyzerTest {
         }
         Assert.assertEquals(compactBackgroundCount(), backgroundRows);
         Assert.assertEquals(0, ownedBackgroundRows);
-        Assert.assertEquals(9637,
-                automatic.canonicalJson.getBytes(StandardCharsets.UTF_8).length);
-        Assert.assertEquals(
-                "2D6EC1C49758E03CDF2A50DB5F159776CE85442D0986D34327C1E3EC68214DF2",
-                automatic.canonicalSha256);
+        HistoricalCaptureGolden.assertAutomaticLogin(automatic);
     }
 
     @Test public void finalRuntimeCaptureMatchesDesktopCanonicalGolden()
@@ -1377,11 +1374,7 @@ public class YkaCaptureAnalyzerTest {
                 "[\"lx29\",40,0,\"\",[73,92,73,173,73,255]]"), lx29);
         Assert.assertEquals(com.google.gson.JsonParser.parseString(
                 "[\"pp29\",40,1,\"\",[8,9,73,9,8,90]]"), pp29);
-        Assert.assertEquals(9683,
-                automatic.canonicalJson.getBytes(StandardCharsets.UTF_8).length);
-        Assert.assertEquals(
-                "0D5BA195F0D939D2E3C02625104C2AEEA75323F2CDFC17CBED9912B8C98EA3E7",
-                automatic.canonicalSha256);
+        HistoricalCaptureGolden.assertFinalLogin(automatic);
     }
 
     @Test public void missingIdentityDoesNotReplaceOtherContentBlockers() throws Exception {
@@ -1511,8 +1504,8 @@ public class YkaCaptureAnalyzerTest {
 
     @Test public void profileCannotBindDifferentCatalogBundle() throws Exception {
         String profile = asset("YKACompatibilityProfiles.json")
-                .replace("\"catalog_bundle_id\":\"00000003\"",
-                        "\"catalog_bundle_id\":\"00000004\"");
+                .replace("\"catalog_bundle_id\":\"00000007\"",
+                        "\"catalog_bundle_id\":\"00000008\"");
         JsonObject report = YkaCaptureAnalyzer.analyze(
                 gameCapture(frame(1, new byte[0]), new byte[0]),
                 asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"), profile);

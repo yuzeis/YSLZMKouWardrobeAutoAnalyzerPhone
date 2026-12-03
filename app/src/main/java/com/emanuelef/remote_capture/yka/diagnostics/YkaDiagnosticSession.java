@@ -101,7 +101,7 @@ public final class YkaDiagnosticSession {
         if (state != YkaDiagnosticState.EXPORTED) transition(YkaDiagnosticState.FAILED, type);
     }
 
-    public synchronized String toJson() {
+    public String toJson() {
         return GSON.toJson(toMap());
     }
 

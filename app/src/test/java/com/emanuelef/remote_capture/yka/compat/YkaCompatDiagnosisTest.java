@@ -1,5 +1,7 @@
 package com.emanuelef.remote_capture.yka.compat;
 
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticState;
+
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -12,7 +14,7 @@ public class YkaCompatDiagnosisTest {
                 .batteryOptimizationIgnored(true).vpnPrepared(true)
                 .alwaysOn(false, false).tunEstablished(true).nativeLoaded(true)
                 .nativeLoopRunning(true).targetUid(12345).firstPacketSeen(true)
-                .firstYkaFrameSeen(true).stage(YkaCompatStage.FIRST_YKA_FRAME);
+                .firstYkaFrameSeen(true).stage(YkaDiagnosticState.FIRST_YKA_FRAME);
     }
 
     @Test public void readySnapshotHasNoFailure() {
@@ -52,7 +54,7 @@ public class YkaCompatDiagnosisTest {
                 .firstYkaFrameSeen(false)
                 .availableMemoryBytes(1024)
                 .backgroundRestricted(true)
-                .stage(YkaCompatStage.FGS_STARTED)
+                .stage(YkaDiagnosticState.FGS_STARTED)
                 .build();
 
         Assert.assertEquals(YkaCompatFailure.TUN_ESTABLISH_FAILED,
@@ -65,13 +67,13 @@ public class YkaCompatDiagnosisTest {
         Assert.assertEquals(YkaCompatFailure.NATIVE_PAGE_SIZE_INCOMPATIBLE,
                 YkaCompatDiagnosis.classify(ready()
                         .nativeLoaded(false)
-                        .stage(YkaCompatStage.FGS_STARTED)
+                        .stage(YkaDiagnosticState.FGS_STARTED)
                         .build()));
         Assert.assertEquals(YkaCompatFailure.NATIVE_LOAD_FAILED,
                 YkaCompatDiagnosis.classify(ready()
                         .pageSizeBytes(4096)
                         .nativeLoaded(false)
-                        .stage(YkaCompatStage.FGS_STARTED)
+                        .stage(YkaDiagnosticState.FGS_STARTED)
                         .build()));
     }
 
@@ -87,13 +89,13 @@ public class YkaCompatDiagnosisTest {
 
     @Test public void failedSnapshotPreservesFailureStageAndRootCause() {
         YkaCompatSnapshot failed = new YkaCompatSnapshot.Builder(ready()
-                .stage(YkaCompatStage.VPN_PERMISSION)
+                .stage(YkaDiagnosticState.VPN_PERMISSION)
                 .build())
-                .failure("FGS_START_REJECTED", YkaCompatStage.VPN_PERMISSION)
+                .failure("FGS_START_REJECTED", YkaDiagnosticState.VPN_PERMISSION)
                 .build();
 
-        Assert.assertEquals(YkaCompatStage.FAILED, failed.stage);
-        Assert.assertEquals(YkaCompatStage.VPN_PERMISSION, failed.failureFromStage);
+        Assert.assertEquals(YkaDiagnosticState.FAILED, failed.stage);
+        Assert.assertEquals(YkaDiagnosticState.VPN_PERMISSION, failed.failureFromStage);
         Assert.assertEquals("FGS_START_REJECTED", failed.asMap().get("failure_type"));
         Assert.assertEquals(YkaCompatFailure.FGS_START_FAILED,
                 YkaCompatDiagnosis.classify(failed));
@@ -101,7 +103,7 @@ public class YkaCompatDiagnosisTest {
 
     @Test public void failedTargetIdentityDoesNotMasqueradeAsMissingUid() {
         YkaCompatSnapshot failed = new YkaCompatSnapshot.Builder(ready().build())
-                .failure("TARGET_VALIDATION_FAILED", YkaCompatStage.FGS_STARTED)
+                .failure("TARGET_VALIDATION_FAILED", YkaDiagnosticState.FGS_STARTED)
                 .build();
         Assert.assertEquals(YkaCompatFailure.TARGET_IDENTITY_INVALID,
                 YkaCompatDiagnosis.classify(failed));
@@ -109,7 +111,7 @@ public class YkaCompatDiagnosisTest {
 
     @Test public void completedExportIsNotRelabeledByResourceHints() {
         YkaCompatSnapshot exported = ready()
-                .stage(YkaCompatStage.EXPORTED)
+                .stage(YkaDiagnosticState.EXPORTED)
                 .backgroundRestricted(true)
                 .availableMemoryBytes(1024)
                 .build();

@@ -302,8 +302,9 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
 
     private static JsonObject parseObject(String json) throws IOException {
         try {
-            if (!JsonParser.parseString(json).isJsonObject()) throw new IOException("collector response must be JSON object");
-            return JsonParser.parseString(json).getAsJsonObject();
+            JsonElement parsed = JsonParser.parseString(json);
+            if (!parsed.isJsonObject()) throw new IOException("collector response must be JSON object");
+            return parsed.getAsJsonObject();
         } catch (RuntimeException badJson) {
             throw new IOException("invalid collector JSON response", badJson);
         }

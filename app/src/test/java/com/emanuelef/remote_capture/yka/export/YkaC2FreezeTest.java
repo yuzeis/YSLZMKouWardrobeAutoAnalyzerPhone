@@ -2,6 +2,7 @@ package com.emanuelef.remote_capture.yka.export;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -17,6 +18,19 @@ import java.util.List;
 /** Java half of the frozen S1-S5 Python/Java differential. */
 public class YkaC2FreezeTest {
     private static final Path ROOT = Path.of("..", "data");
+
+    @Test
+    public void rawJsonTransportLimitsOriginalUtf8BytesIncludingWhitespace() {
+        String json = "[\"é衣🌸\"]";
+        int padding = YkaExportCodec.MAX_JSON_BYTES - json.getBytes(StandardCharsets.UTF_8).length;
+        String exact = json + " ".repeat(padding);
+        assertEquals(json, YkaExportCodec.decodeTransport(exact, null));
+        String over = " " + exact;
+        assertEquals(YkaExportCodec.RAW_JSON_SIZE_ERROR, assertThrows(YkaTransportException.class,
+                () -> YkaExportCodec.decodeTransportWithDictionary(over, null)).getMessage());
+        assertEquals(YkaExportCodec.RAW_JSON_SIZE_ERROR, assertThrows(YkaTransportException.class,
+                () -> YkaExportCodec.canonicalizeJsonText(over, false)).getMessage());
+    }
 
     @Test
     public void fivePythonVectorsDecodeAndReencodeExactly() throws Exception {
@@ -40,6 +54,10 @@ public class YkaC2FreezeTest {
             assertEquals(id, sample.get("wire_bytes").getAsInt(), wire.length);
             assertEquals(id, canonical, YkaCompactCodec.decode(wire, catalog));
             assertArrayEquals(id, wire, YkaCompactCodec.encode(canonical, catalog, null));
+            YkaCompactCodec.Projection projection = YkaCompactCodec.projectRows(
+                    JsonParser.parseString(canonical).getAsJsonArray(), catalog);
+            assertEquals(id, canonical, projection.canonicalJson());
+            assertArrayEquals(id, wire, projection.encode());
             assertEquals(id, sample.get("wire_base64").getAsString(),
                     YkaExportCodec.encodeBase64(wire));
         }

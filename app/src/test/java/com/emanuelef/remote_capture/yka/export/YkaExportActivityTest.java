@@ -2,20 +2,37 @@ package com.emanuelef.remote_capture.yka.export;
 
 import android.content.Context;
 import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Looper;
 import android.widget.EditText;
+import android.widget.TextView;
 
 import androidx.test.core.app.ApplicationProvider;
 
 import com.emanuelef.remote_capture.R;
+import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
+import com.emanuelef.remote_capture.yka.importer.YkaWechatImport.ImportDataError;
+import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.util.ReflectionHelpers;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import java.util.ArrayList;
 import java.io.InputStream;
@@ -73,6 +90,134 @@ public class YkaExportActivityTest {
             throws Exception {
         YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
                 resource("YKACompactCatalog.json"), null);
+        String raw = fullJson(catalog);
+
+        YkaExportActivity.CodeSet codes =
+                YkaExportActivity.buildCodes(raw, catalog);
+        Assert.assertEquals(raw, codes.canonical);
+        Assert.assertFalse(codes.c2Base64.isEmpty());
+        Assert.assertNull(codes.c2Error);
+
+        YkaExportActivity.CodeSet withoutRetainedPair =
+                YkaExportActivity.buildCodes(raw, null);
+        Assert.assertEquals(raw, withoutRetainedPair.canonical);
+        Assert.assertEquals("", withoutRetainedPair.c2Base64);
+        Assert.assertNotNull(withoutRetainedPair.c2Error);
+    }
+
+    @Test public void nonDefaultCatalogWidthPreservesItsCoordinatesAndRawJsonFallback()
+            throws Exception {
+        JsonObject definition = JsonParser.parseString(resource("YKACompactCatalog.json"))
+                .getAsJsonObject();
+        definition.addProperty("default_width", 400);
+        definition.addProperty("content_sha256", "");
+        definition.addProperty("content_sha256", YkaExportCodec.sha256Utf8(definition.toString()));
+        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(definition.toString(), null);
+        JsonArray rows = JsonParser.parseString(fullJson(catalog)).getAsJsonArray();
+        JsonArray first = rows.get(0).getAsJsonArray();
+        Assert.assertEquals("wxz30", first.get(0).getAsString());
+        // Frozen catalog 1 first slot center (0.125, 0.14), source 983 x 930, marker size 49.
+        first.add("");
+        first.add(JsonParser.parseString("[26,28]"));
+        String at400 = rows.toString();
+        YkaExportActivity.CodeSet encoded = YkaExportActivity.buildCodes(at400, catalog);
+        Assert.assertNull(encoded.c2Error);
+        Assert.assertEquals(at400, encoded.canonical);
+        Assert.assertArrayEquals(YkaCompactCodec.encode(at400, catalog, 400),
+                YkaExportCodec.decodeBase64(encoded.c2Base64));
+
+        first.set(4, JsonParser.parseString("[8,10]"));
+        String at261 = rows.toString();
+        Assert.assertEquals(at261, YkaCompactCodec.decode(
+                YkaCompactCodec.encode(at261, catalog, 261), catalog));
+        YkaExportActivity.CodeSet fallback = YkaExportActivity.buildCodes(at261, catalog);
+        Assert.assertEquals(at261, fallback.canonical);
+        Assert.assertTrue(fallback.c2Base64.isEmpty());
+        Assert.assertTrue(fallback.c2Error.contains("coordinate is not in the compact catalog"));
+    }
+
+    @Test public void malformedRowsAreRejectedWithAndWithoutAvailableCatalog() throws Exception {
+        YkaCompactCodec.Catalog catalog = YkaCompactCodec.loadCatalog(
+                resource("YKACompactCatalog.json"), null);
+        for(String input : new String[]{"[1]", "[[\"lx29\",0,0],[\"lx29\",1,0]]"}) {
+            Assert.assertThrows(ImportDataError.class,
+                    () -> YkaExportActivity.buildCodes(input, catalog));
+            Assert.assertThrows(ImportDataError.class,
+                    () -> YkaExportActivity.buildCodes(input, null));
+        }
+        String validPartial = "[[\"lx29\",0,0]]";
+        YkaExportActivity.CodeSet result = YkaExportActivity.buildCodes(validPartial, catalog);
+        Assert.assertEquals(validPartial, result.canonical);
+        Assert.assertTrue(result.c2Base64.isEmpty());
+        Assert.assertNotNull(result.c2Error);
+    }
+
+    @Test public void restoredManualFileKeepsLatestInputAndSelectedFormat()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        String original = "[[\"lx29\",0,0]]";
+        Intent capture = YkaExportActivity.createIntent(context, original,
+                "earlier capture", new ArrayList<>(), "100000000000001",
+                "missing-config", 2, "A".repeat(64),
+                "missing-dictionary", 3, "B".repeat(64));
+        String raw = fullJson(YkaConfigDictionaryPairStore.open(context).snapshot().catalog());
+        File input = File.createTempFile("wardrobe", ".json", context.getCacheDir());
+        Files.write(input.toPath(), raw.getBytes(StandardCharsets.UTF_8));
+        ActivityController<YkaExportActivity> first =
+                Robolectric.buildActivity(YkaExportActivity.class, capture).setup();
+
+        await(() -> original.equals(output(first.get())));
+        Assert.assertFalse(first.get().findViewById(R.id.yka_export_format_c2).isEnabled());
+        ReflectionHelpers.callInstanceMethod(first.get(), "loadJson",
+                ReflectionHelpers.ClassParameter.from(Uri.class, Uri.fromFile(input)));
+        await(() -> raw.equals(output(first.get())));
+        MaterialButtonToggleGroup formats = first.get().findViewById(R.id.yka_export_format);
+        formats.check(R.id.yka_export_format_c2);
+        String expectedC2 = output(first.get());
+        Assert.assertFalse(expectedC2.isEmpty());
+        Assert.assertNotEquals(raw, expectedC2);
+        Assert.assertFalse(first.get().findViewById(R.id.yka_export_input).isSaveEnabled());
+        Assert.assertFalse(first.get().findViewById(R.id.yka_export_output).isSaveEnabled());
+
+        String draft = "[[\"lx29\",3,0]]";
+        ((EditText)first.get().findViewById(R.id.yka_export_input)).setText(draft);
+        first.recreate();
+        await(() -> expectedC2.equals(output(first.get())));
+        EditText restoredInput = first.get().findViewById(R.id.yka_export_input);
+        Assert.assertEquals(draft, restoredInput.getText().toString());
+
+        Bundle state = new Bundle();
+        first.pause().stop().saveInstanceState(state);
+        // Reopen with a new ViewModelStore and with the original document already gone.
+        Files.delete(input.toPath());
+        ActivityController<YkaExportActivity> reopened =
+                Robolectric.buildActivity(YkaExportActivity.class, capture).setup(state);
+        try {
+            await(() -> expectedC2.equals(output(reopened.get())));
+            TextView source = reopened.get().findViewById(R.id.yka_export_source);
+            Assert.assertEquals(input.getName(), source.getText().toString());
+            Assert.assertTrue(reopened.get().findViewById(R.id.yka_export_copy).isEnabled());
+        } finally {
+            reopened.pause().stop().destroy();
+            first.destroy();
+        }
+    }
+
+    private static String output(YkaExportActivity activity) {
+        TextView view = activity.findViewById(R.id.yka_export_output);
+        return view.getText().toString();
+    }
+
+    private static void await(BooleanSupplier done) throws InterruptedException {
+        long stop = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        while(!done.getAsBoolean() && System.nanoTime() < stop) {
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20));
+            Thread.sleep(5);
+        }
+        Assert.assertTrue("Expected export state was not rendered", done.getAsBoolean());
+    }
+
+    private static String fullJson(YkaCompactCodec.Catalog catalog) {
         JsonArray rows = new JsonArray();
         for(YkaCompactCodec.OrdinaryPool pool : catalog.ordinary) {
             JsonArray row = new JsonArray();
@@ -87,19 +232,7 @@ public class YkaExportActivityTest {
             row.add(0);
             rows.add(row);
         }
-        String raw = YkaExportCodec.canonicalJson(rows);
-
-        YkaExportActivity.CodeSet codes =
-                YkaExportActivity.buildCodes(raw, catalog);
-        Assert.assertEquals(raw, codes.canonical);
-        Assert.assertFalse(codes.c2Base64.isEmpty());
-        Assert.assertNull(codes.c2Error);
-
-        YkaExportActivity.CodeSet withoutRetainedPair =
-                YkaExportActivity.buildCodes(raw, null);
-        Assert.assertEquals(raw, withoutRetainedPair.canonical);
-        Assert.assertEquals("", withoutRetainedPair.c2Base64);
-        Assert.assertNotNull(withoutRetainedPair.c2Error);
+        return YkaExportCodec.canonicalJson(rows);
     }
 
     private static String resource(String name) throws Exception {

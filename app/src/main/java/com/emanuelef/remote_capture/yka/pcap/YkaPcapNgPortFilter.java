@@ -20,6 +20,10 @@ public final class YkaPcapNgPortFilter {
     private static final long INTERFACE_DESCRIPTION_BLOCK = 1;
     private static final long ENHANCED_PACKET_BLOCK = 6;
     private static final int EPB_PACKET_OFFSET = 28;
+    private static final int PACKET_MATCHES = 1;
+    private static final int PACKET_SERVER_PAYLOAD = 2;
+    private static final int PACKET_CONNECTION_CONTROL = 4;
+    private static final int PACKET_SERVICE_OPEN = 8;
 
     private YkaPcapNgPortFilter() {
     }
@@ -27,10 +31,23 @@ public final class YkaPcapNgPortFilter {
     public static final class FilterResult {
         public final byte[] retainedBytes;
         public final boolean matchedTarget;
+        /**
+         * A retained packet carries, or may carry, TCP payload sent from a service port.
+         * Unreadable TCP headers count as payload so that analysis is never skipped on a
+         * guess.
+         */
+        public final boolean serverPayload;
+        /** A retained packet opens, closes or resets a service connection. */
+        public final boolean connectionControl;
+        /** A retained packet is a client SYN that starts a new service connection. */
+        public final boolean serviceConnectionOpened;
 
-        private FilterResult(byte[] retainedBytes, boolean matchedTarget) {
+        private FilterResult(byte[] retainedBytes, int traits) {
             this.retainedBytes = retainedBytes;
-            this.matchedTarget = matchedTarget;
+            this.matchedTarget = (traits & PACKET_MATCHES) != 0;
+            this.serverPayload = (traits & PACKET_SERVER_PAYLOAD) != 0;
+            this.connectionControl = (traits & PACKET_CONNECTION_CONTROL) != 0;
+            this.serviceConnectionOpened = (traits & PACKET_SERVICE_OPEN) != 0;
         }
     }
 
@@ -52,12 +69,12 @@ public final class YkaPcapNgPortFilter {
     /** Filters a chunk once and reports whether any complete target packet was observed. */
     public static FilterResult retainTcpPortsWithMatch(byte[] blocks, Set<Integer> ports) {
         if(blocks == null || blocks.length == 0)
-            return new FilterResult(new byte[0], false);
+            return new FilterResult(new byte[0], 0);
         if(ports == null || ports.isEmpty())
             throw new IllegalArgumentException("at least one analysis port is required");
 
         ByteArrayOutputStream retained = null;
-        boolean matchedTarget = false;
+        int traits = 0;
         int offset = 0;
         while(offset < blocks.length) {
             try {
@@ -75,9 +92,10 @@ public final class YkaPcapNgPortFilter {
 
                 boolean keepContext = blockType == SECTION_HEADER_BLOCK
                         || blockType == INTERFACE_DESCRIPTION_BLOCK;
-                boolean keepPacket = blockType == ENHANCED_PACKET_BLOCK
-                        && enhancedPacketMatches(blocks, offset, blockLength, ports);
-                matchedTarget |= keepPacket;
+                int packetTraits = blockType == ENHANCED_PACKET_BLOCK
+                        ? enhancedPacketTraits(blocks, offset, blockLength, ports) : 0;
+                boolean keepPacket = (packetTraits & PACKET_MATCHES) != 0;
+                traits |= packetTraits;
                 if(keepContext || keepPacket) {
                     if(retained == null)
                         retained = new ByteArrayOutputStream(
@@ -86,11 +104,12 @@ public final class YkaPcapNgPortFilter {
                 }
                 offset += blockLength;
             } catch(IllegalArgumentException error) {
-                throw new MalformedChunkException(error.getMessage(), matchedTarget, error);
+                throw new MalformedChunkException(error.getMessage(),
+                        (traits & PACKET_MATCHES) != 0, error);
             }
         }
         return new FilterResult(retained == null ? new byte[0] : retained.toByteArray(),
-                matchedTarget);
+                traits);
     }
 
     /** Returns true only when a complete enhanced-packet block matches a configured port. */
@@ -114,16 +133,16 @@ public final class YkaPcapNgPortFilter {
             if(littleU32(blocks, offset + blockLength - 4) != blockLengthValue)
                 throw new IllegalArgumentException("PCAPNG block trailer mismatch");
             if(blockType == ENHANCED_PACKET_BLOCK
-                    && enhancedPacketMatches(blocks, offset, blockLength, ports))
+                    && enhancedPacketTraits(blocks, offset, blockLength, ports) != 0)
                 return true;
             offset += blockLength;
         }
         return false;
     }
 
-    private static boolean enhancedPacketMatches(byte[] block, int offset,
-                                                 int blockLength,
-                                                 Set<Integer> ports) {
+    private static int enhancedPacketTraits(byte[] block, int offset,
+                                            int blockLength,
+                                            Set<Integer> ports) {
         if(blockLength < 32)
             throw new IllegalArgumentException("short enhanced packet block");
         long capturedLengthValue = littleU32(block, offset + 20);
@@ -133,37 +152,70 @@ public final class YkaPcapNgPortFilter {
         long paddedLength = (capturedLengthValue + 3L) & ~3L;
         if(EPB_PACKET_OFFSET + paddedLength + 4L > blockLength)
             throw new IllegalArgumentException("packet extends beyond PCAPNG block");
-        return packetMatches(block, offset + EPB_PACKET_OFFSET, capturedLength, ports);
+        return packetTraits(block, offset + EPB_PACKET_OFFSET, capturedLength, ports);
     }
 
-    private static boolean packetMatches(byte[] packet, int offset, int length,
-                                         Set<Integer> ports) {
+    /** Returns 0 for a packet outside the configured ports, otherwise its PACKET_* bits. */
+    private static int packetTraits(byte[] packet, int offset, int length,
+                                    Set<Integer> ports) {
         if(length < 1)
-            return false;
+            return 0;
         int version = (packet[offset] >>> 4) & 0x0F;
         int tcpOffset;
+        // End of the IP datagram inside the captured bytes; -1 when the IP length field
+        // cannot be trusted.
+        int datagramEnd;
         if(version == 4) {
             if(length < 20)
-                return false;
+                return 0;
             int headerLength = (packet[offset] & 0x0F) * 4;
             if(headerLength < 20 || headerLength > length || u8(packet, offset + 9) != 6)
-                return false;
+                return 0;
             int fragment = u16be(packet, offset + 6);
             if((fragment & 0x3FFF) != 0)
-                return false;
+                return 0;
             tcpOffset = offset + headerLength;
+            int totalLength = u16be(packet, offset + 2);
+            datagramEnd = totalLength >= headerLength && totalLength <= length
+                    ? offset + totalLength : -1;
         } else if(version == 6) {
             tcpOffset = ipv6TcpOffset(packet, offset, length);
             if(tcpOffset < 0)
-                return false;
+                return 0;
+            int payloadLength = u16be(packet, offset + 4);
+            datagramEnd = payloadLength != 0 && 40 + payloadLength <= length
+                    ? offset + 40 + payloadLength : -1;
         } else {
-            return false;
+            return 0;
         }
         if(tcpOffset + 4 > offset + length)
-            return false;
+            return 0;
         int sourcePort = u16be(packet, tcpOffset);
         int destinationPort = u16be(packet, tcpOffset + 2);
-        return ports.contains(sourcePort) || ports.contains(destinationPort);
+        boolean fromService = ports.contains(sourcePort);
+        boolean toService = ports.contains(destinationPort);
+        if(!fromService && !toService)
+            return 0;
+
+        int traits = PACKET_MATCHES;
+        if(datagramEnd < 0 || tcpOffset + 14 > datagramEnd) {
+            // Truncated or inconsistent headers: assume the packet matters.
+            return traits | PACKET_CONNECTION_CONTROL
+                    | (fromService ? PACKET_SERVER_PAYLOAD : 0);
+        }
+        int tcpHeaderLength = ((u8(packet, tcpOffset + 12) >>> 4) & 0x0F) * 4;
+        if(tcpHeaderLength < 20 || tcpOffset + tcpHeaderLength > datagramEnd) {
+            return traits | PACKET_CONNECTION_CONTROL
+                    | (fromService ? PACKET_SERVER_PAYLOAD : 0);
+        }
+        int flags = u8(packet, tcpOffset + 13);
+        if((flags & 0x07) != 0)
+            traits |= PACKET_CONNECTION_CONTROL;
+        if((flags & 0x12) == 0x02 && toService)
+            traits |= PACKET_SERVICE_OPEN;
+        if(fromService && datagramEnd - tcpOffset - tcpHeaderLength > 0)
+            traits |= PACKET_SERVER_PAYLOAD;
+        return traits;
     }
 
     private static int ipv6TcpOffset(byte[] packet, int offset, int length) {

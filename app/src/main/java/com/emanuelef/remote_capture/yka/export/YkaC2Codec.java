@@ -37,6 +37,11 @@ public final class YkaC2Codec {
         String canonical = YkaExportCodec.canonicalizeJsonText(text);
         YkaCompactCodec.ParsedRows rows = YkaCompactCodec.parseRows(
                 JsonParser.parseString(canonical).getAsJsonArray(), catalog, width);
+        return encodeRows(rows, catalog, width);
+    }
+
+    static byte[] encodeRows(YkaCompactCodec.ParsedRows rows,
+                             YkaCompactCodec.Catalog catalog, int width) {
         byte[] payload = encodePayload(catalog, width, rows);
         byte[] prefix = {(byte)FORMAT_VERSION, (byte)(catalog.catalogIdValue >>> 8),
                 (byte)catalog.catalogIdValue};
@@ -612,15 +617,6 @@ public final class YkaC2Codec {
         if(selected.isEmpty() || selected.size() == count)
             throw YkaCompactCodec.failure("mixed background is not mixed");
         return result;
-    }
-
-    private static List<Long> strictAlphabet(long[] draws) {
-        ArrayList<Long> values = new ArrayList<>();
-        for(long draw : draws)
-            if(draw != 0 && !values.contains(draw))
-                values.add(draw);
-        values.sort(Long::compare);
-        return values;
     }
 
     private static YkaValueModel valueModel(YkaCompactCodec.Catalog catalog,

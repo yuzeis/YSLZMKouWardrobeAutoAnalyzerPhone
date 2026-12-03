@@ -7,6 +7,7 @@ package com.emanuelef.remote_capture.yka.config;
 
 import android.util.Base64;
 
+import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCatalogBundle;
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
@@ -51,7 +52,7 @@ import java.util.regex.Pattern;
 public final class YkaConfigVerifier {
     public static final int MAX_BUNDLE_BYTES = 4 * 1024 * 1024;
     public static final int SHELL_VERSION = 1;
-    public static final String TARGET_PACKAGE = "com.zulong.yslzm";
+    public static final String TARGET_PACKAGE = YkaTargetApps.OFFICIAL_PACKAGE;
     static final int MAX_JSON_DEPTH = 128;
     private static final String ALGORITHM = "RSA-3072-PKCS1-v1_5-SHA256";
     private static final long FUTURE_CLOCK_TOLERANCE_MILLIS = 5 * 60 * 1000L;
@@ -113,11 +114,18 @@ public final class YkaConfigVerifier {
         return verified.shallowCopy();
     }
 
+    static boolean isCurrent(YkaConfigBundle config, long nowMillis) {
+        return config.issuedAtMillis() <= latestIssueTime(nowMillis)
+                && nowMillis < config.expiresAtMillis();
+    }
+
+    private static long latestIssueTime(long nowMillis) {
+        return nowMillis > Long.MAX_VALUE - FUTURE_CLOCK_TOLERANCE_MILLIS
+                ? Long.MAX_VALUE : nowMillis + FUTURE_CLOCK_TOLERANCE_MILLIS;
+    }
+
     private static void requireValidAt(long issuedAt, long expiresAt, long nowMillis) {
-        long latestIssueTime = nowMillis > Long.MAX_VALUE
-                - FUTURE_CLOCK_TOLERANCE_MILLIS ? Long.MAX_VALUE
-                : nowMillis + FUTURE_CLOCK_TOLERANCE_MILLIS;
-        if(issuedAt > latestIssueTime)
+        if(issuedAt > latestIssueTime(nowMillis))
             throw failure("configuration is not valid yet");
         if(nowMillis >= expiresAt)
             throw failure("configuration has expired");

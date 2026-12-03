@@ -26,7 +26,9 @@ import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 @RunWith(RobolectricTestRunner.class)
 public class YkaUploadServiceTest {
@@ -150,7 +152,7 @@ public class YkaUploadServiceTest {
         try(FileOutputStream output = new FileOutputStream(new File(orphan, "capture.pcapng"))) {
             output.write(new byte[4096]);
         }
-        Assert.assertTrue(YkaUploadService.cleanupRetainedSessions(context) >= 1);
+        Assert.assertTrue(YkaUploadService.cleanupRetainedSessions(context, null) >= 1);
         Assert.assertFalse(orphan.exists());
     }
 
@@ -165,10 +167,12 @@ public class YkaUploadServiceTest {
                 output.write(new byte[4096]);
             }
             upload.markPreparationFailure("TEST_FAILURE", "synthetic failure");
-            long now = System.currentTimeMillis();
-            YkaUploadService.cleanupRetainedSessions(context,
-                    now + 30L * 24L * 60L * 60L * 1000L);
-            Assert.assertTrue(session.isDirectory());
+            File marker = new File(session, YkaUploadSession.PREPARATION_FAILURE_FILE);
+            ageRetentionFixture(session, marker, "recorded_at_epoch_ms");
+
+            YkaUploadService.cleanupRetainedSessions(context, null);
+
+            Assert.assertTrue(marker.isFile());
         } finally {
             deleteTree(session);
         }
@@ -187,10 +191,12 @@ public class YkaUploadServiceTest {
             YkaPendingUploadState.prepare(session, bundle,
                     new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
                     new YkaCollectorEndpoint("by.ctymc.cn", 23406, true), sessionId);
-            long now = System.currentTimeMillis();
-            YkaUploadService.cleanupRetainedSessions(context,
-                    now + 30L * 24L * 60L * 60L * 1000L);
-            Assert.assertTrue(session.isDirectory());
+            File state = new File(session, YkaPendingUploadState.FILE_NAME);
+            ageRetentionFixture(session, state, "created_at_epoch_ms", "updated_at_epoch_ms");
+
+            YkaUploadService.cleanupRetainedSessions(context, null);
+
+            Assert.assertTrue(state.isFile());
         } finally {
             deleteTree(session);
         }
@@ -214,7 +220,7 @@ public class YkaUploadServiceTest {
                 oversized.setLength(YkaUploadService.MAX_RETAINED_SESSION_BYTES + 1L);
             }
 
-            YkaUploadService.cleanupRetainedSessions(context);
+            YkaUploadService.cleanupRetainedSessions(context, null);
 
             Assert.assertTrue(session.isDirectory());
             Assert.assertTrue(new File(session, YkaPendingUploadState.FILE_NAME).isFile());
@@ -241,9 +247,7 @@ public class YkaUploadServiceTest {
                 oversized.setLength(YkaUploadService.MAX_RETAINED_SESSION_BYTES + 1L);
             }
 
-            YkaUploadService.cleanupRetainedSessions(context,
-                    System.currentTimeMillis() + 30L * 24L * 60L * 60L * 1000L,
-                    session);
+            YkaUploadService.cleanupRetainedSessions(context, session);
 
             Assert.assertTrue(session.isDirectory());
         } finally {
@@ -265,8 +269,7 @@ public class YkaUploadServiceTest {
             }
             YkaUploadService.protectPreparingSession(session);
 
-            YkaUploadService.cleanupRetainedSessions(context,
-                    System.currentTimeMillis() + 30L * 24L * 60L * 60L * 1000L);
+            YkaUploadService.cleanupRetainedSessions(context, null);
 
             Assert.assertTrue(session.isDirectory());
             Assert.assertTrue(new File(session, "capture.pcapng").isFile());
@@ -302,8 +305,7 @@ public class YkaUploadServiceTest {
             }
 
             YkaUploadService.startPending(accepting, session, sessionId);
-            YkaUploadService.cleanupRetainedSessions(base,
-                    System.currentTimeMillis() + 30L * 24L * 60L * 60L * 1000L);
+            YkaUploadService.cleanupRetainedSessions(base, null);
 
             Assert.assertTrue(session.isDirectory());
         } finally {
@@ -376,6 +378,28 @@ public class YkaUploadServiceTest {
             Thread.sleep(25);
         }
         throw new AssertionError("timed out waiting for retained upload failure state");
+    }
+
+    private static void ageRetentionFixture(File session, File state, String... timestampKeys)
+            throws Exception {
+        long oldEpochMillis = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(30);
+        JsonObject value = JsonParser.parseString(new String(Files.readAllBytes(state.toPath()),
+                StandardCharsets.UTF_8)).getAsJsonObject();
+        for(String key : timestampKeys) {
+            Assert.assertTrue(value.has(key));
+            value.addProperty(key, oldEpochMillis);
+        }
+        Files.write(state.toPath(), value.toString().getBytes(StandardCharsets.UTF_8));
+        setTreeLastModified(session, oldEpochMillis);
+    }
+
+    private static void setTreeLastModified(File file, long timestamp) {
+        if(file.isDirectory()) {
+            File[] children = file.listFiles();
+            Assert.assertNotNull(children);
+            for(File child : children) setTreeLastModified(child, timestamp);
+        }
+        Assert.assertTrue(file.setLastModified(timestamp));
     }
 
     private static void deleteTree(File value) {

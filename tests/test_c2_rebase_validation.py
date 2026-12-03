@@ -24,7 +24,7 @@ from yka_c2_rc import (
 
 
 CATALOG = json.loads((ROOT / "data/YKACompactCatalog.json").read_text(encoding="utf-8"))
-CURRENT_CATALOG = json.loads((ROOT / "data/YKACompactCatalog3.json").read_text(encoding="utf-8"))
+CURRENT_CATALOG = json.loads((ROOT / "data/YKACompactCatalog7.json").read_text(encoding="utf-8"))
 SOURCE_CATALOG = json.loads((ROOT / "app/src/main/assets/yka/YKAPoolCatalog.json").read_text(encoding="utf-8"))
 VECTORS = json.loads((ROOT / "data/vectors/c2_vectors.json").read_text(encoding="utf-8"))
 
@@ -177,11 +177,12 @@ class C2RebaseValidation(unittest.TestCase):
         source_pools = source["pools"]
         source_ordinary = [pool for pool in source_pools if pool.get("att_type") != "attbg"]
         source_background = [pool for pool in source_pools if pool.get("att_type") == "attbg"]
-        self.assertEqual(219, len(source_ordinary))
-        self.assertEqual(132, len(source_background))
-        self.assertEqual(351, len(source_pools))
-        self.assertEqual(218, len(compact["ordinary"]))
-        self.assertEqual(132, len(compact["background"]))
+        self.assertEqual(7, compact["catalog_id"])
+        self.assertEqual(224, len(source_ordinary))
+        self.assertEqual(144, len(source_background))
+        self.assertEqual(368, len(source_pools))
+        self.assertEqual(223, len(compact["ordinary"]))
+        self.assertEqual(144, len(compact["background"]))
 
         excluded = [pool for pool in source_pools if pool.get("c2_excluded_reason")]
         self.assertEqual(["xmcl5"], [pool["key"] for pool in excluded])
@@ -193,8 +194,8 @@ class C2RebaseValidation(unittest.TestCase):
             compact_keys = [entry["key"] for entry in compact_entries]
             expected_keys = [pool["key"] for pool in pools
                              if not pool.get("c2_excluded_reason")]
-            if len(pools) != 351 or len(compact_value["ordinary"]) != 218 \
-                    or len(compact_value["background"]) != 132:
+            if len(pools) != 368 or len(compact_value["ordinary"]) != 223 \
+                    or len(compact_value["background"]) != 144:
                 raise AssertionError("source/C2 catalog dimensions differ")
             for pool in pools:
                 reason = pool.get("c2_excluded_reason")

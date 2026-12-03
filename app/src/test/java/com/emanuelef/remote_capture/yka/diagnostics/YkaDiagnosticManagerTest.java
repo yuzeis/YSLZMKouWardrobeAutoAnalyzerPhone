@@ -7,6 +7,7 @@ import androidx.test.core.app.ApplicationProvider;
 import androidx.preference.PreferenceManager;
 
 import com.emanuelef.remote_capture.model.CaptureSettings;
+import com.emanuelef.remote_capture.model.CaptureStats;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -49,6 +50,34 @@ public class YkaDiagnosticManagerTest {
                 stale.getAsJsonObject("upload").get("state").getAsString());
         Assert.assertEquals("LATE_ASYNC_FAILURE",
                 stale.getAsJsonObject("errors").get("type").getAsString());
+    }
+
+    @Test
+    public void clearingHistoryDoesNotRestoreClearedSessionsOrInterruptActiveCapture() {
+        Context context = ApplicationProvider.getApplicationContext();
+        String older = YkaDiagnosticManager.start(context, null);
+        String active = YkaDiagnosticManager.start(context, null);
+        YkaDiagnosticRepository history = YkaDiagnosticRepository.shared(context);
+        history.clear();
+
+        CaptureStats traffic = new CaptureStats();
+        traffic.bytes_sent = 42;
+        Assert.assertTrue(YkaDiagnosticManager.recordTrafficStatsForSession(
+                context, active, traffic, false));
+        YkaDiagnosticManager.put(context, "capture", "continued", true);
+        Assert.assertFalse(YkaDiagnosticManager.putForSession(
+                context, older, "upload", "state", "late"));
+        Assert.assertTrue(history.snapshot().isEmpty());
+        JsonObject activeDetails = JsonParser.parseString(
+                YkaDiagnosticManager.currentJsonForSession(context, active)).getAsJsonObject();
+        Assert.assertEquals(42, activeDetails.getAsJsonObject("traffic").get("bytes_sent").getAsInt());
+        Assert.assertTrue(activeDetails.getAsJsonObject("capture").get("continued").getAsBoolean());
+
+        String next = YkaDiagnosticManager.start(context, null);
+        Assert.assertFalse(YkaDiagnosticManager.transitionForSession(
+                context, active, YkaDiagnosticState.FGS_STARTED, "late_callback"));
+        Assert.assertEquals(1, history.snapshot().size());
+        Assert.assertEquals(next, history.latest().getSessionId());
     }
 
     @Test

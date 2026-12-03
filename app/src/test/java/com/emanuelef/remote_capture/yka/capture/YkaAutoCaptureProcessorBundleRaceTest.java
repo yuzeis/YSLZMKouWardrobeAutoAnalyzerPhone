@@ -170,7 +170,7 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
                         oldRow, newRow);
             }
         }
-        Assert.assertEquals(22, additions);
+        Assert.assertEquals(39, additions);
     }
 
     private static boolean isCurrentSourceAddition(String key) {
@@ -185,7 +185,15 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
                 || "bg129".equals(key) || "bg130".equals(key)
                 || "bg131".equals(key) || "bg132".equals(key)
                 || "lx31".equals(key) || "pp31".equals(key)
-                || "cl32".equals(key);
+                || "cl32".equals(key)
+                || "wxz32".equals(key) || "wxf32".equals(key)
+                || "lx32".equals(key) || "pp32".equals(key) || "cl33".equals(key)
+                || "bg133".equals(key) || "bg134".equals(key)
+                || "bg135".equals(key) || "bg136".equals(key)
+                || "bg137".equals(key) || "bg138".equals(key)
+                || "bg139".equals(key) || "bg140".equals(key)
+                || "bg141".equals(key) || "bg142".equals(key)
+                || "bg143".equals(key) || "bg144".equals(key);
     }
 
     private static boolean isNewlyMapped(String key) {
@@ -197,7 +205,7 @@ public class YkaAutoCaptureProcessorBundleRaceTest {
         byte[] document = Files.readAllBytes(asset("YKAConfigBuiltin.json"));
         byte[] trust = Files.readAllBytes(asset("YKAConfigTrust.json"));
         return YkaConfigVerifier.verify(document, trust,
-                Instant.parse("2026-10-20T00:00:00Z").toEpochMilli(),
+                Instant.parse("2026-11-28T00:00:00Z").toEpochMilli(),
                 10003, 1072, false);
     }
 

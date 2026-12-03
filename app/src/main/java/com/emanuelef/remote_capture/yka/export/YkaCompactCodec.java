@@ -85,6 +85,17 @@ public final class YkaCompactCodec {
             return backgrounds.size();
         }
 
+        public int statusCount() {
+            return statusCount;
+        }
+
+        /** Access pool keys in catalog order, with ordinary pools preceding backgrounds. */
+        public String poolKeyAt(int index) {
+            int ordinaryCount = ordinary.size();
+            return index < ordinaryCount ? ordinary.get(index).key
+                    : backgrounds.get(index - ordinaryCount);
+        }
+
         public String contentSha256() {
             return source.get("content_sha256").getAsString();
         }
@@ -352,7 +363,14 @@ public final class YkaCompactCodec {
         if(catalog == null)
             throw failure("C2 catalog is required");
         String canonical = YkaExportCodec.canonicalizeJsonText(canonicalJson);
-        JsonArray source = JsonParser.parseString(canonical).getAsJsonArray();
+        return projectRows(JsonParser.parseString(canonical).getAsJsonArray(), catalog)
+                .canonicalJson();
+    }
+
+    /** Project parsed import rows using the catalog's coordinate width. */
+    public static Projection projectRows(JsonArray source, Catalog catalog) {
+        if(catalog == null)
+            throw failure("C2 catalog is required");
         LinkedHashMap<String, JsonArray> rows = new LinkedHashMap<>();
         HashSet<String> domain = new HashSet<>();
         for(OrdinaryPool pool : catalog.ordinary)
@@ -384,8 +402,29 @@ public final class YkaCompactCodec {
         if(backgrounds != 0)
             for(String key : catalog.backgrounds)
                 projected.add(rows.get(key));
-        parseRows(projected, catalog, catalog.defaultWidth);
-        return YkaExportCodec.canonicalJson(projected);
+        return new Projection(projected, catalog, catalog.defaultWidth);
+    }
+
+    public static final class Projection {
+        private final JsonArray projected;
+        private final Catalog catalog;
+        private final int width;
+        private final ParsedRows rows;
+
+        private Projection(JsonArray projected, Catalog catalog, int width) {
+            this.projected = projected;
+            this.catalog = catalog;
+            this.width = width;
+            this.rows = parseRows(projected, catalog, width);
+        }
+
+        public byte[] encode() {
+            return YkaC2Codec.encodeRows(rows, catalog, width);
+        }
+
+        public String canonicalJson() {
+            return YkaExportCodec.canonicalJson(projected);
+        }
     }
 
     static ParsedRows parseRows(JsonArray rows, Catalog catalog, int width) {

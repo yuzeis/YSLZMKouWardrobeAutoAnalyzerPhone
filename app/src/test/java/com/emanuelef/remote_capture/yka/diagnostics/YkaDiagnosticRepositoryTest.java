@@ -46,6 +46,23 @@ public class YkaDiagnosticRepositoryTest {
         Assert.assertNull(repository.latest());
     }
 
+    @Test public void clearStaysClearedOnDiskWhenAnOldSessionReceivesAnUpdate() throws Exception {
+        File file = new File(Files.createTempDirectory("yka-diag-clear").toFile(),
+                "yka-diagnostics.json");
+        YkaDiagnosticRepository repository = new YkaDiagnosticRepository(5, file, 0L);
+        YkaDiagnosticSession session = new YkaDiagnosticSession("cleared", null);
+        repository.add(session);
+        repository.flush();
+
+        repository.clear();
+        session.put("traffic", "bytes_sent", 42);
+        repository.update(session);
+        repository.flush();
+
+        Assert.assertTrue(repository.snapshot().isEmpty());
+        Assert.assertTrue(new YkaDiagnosticRepository(5, file, 0L).snapshot().isEmpty());
+    }
+
     @Test public void updatingOlderAsyncSessionPreservesChronologicalOrder() {
         YkaDiagnosticRepository repository = new YkaDiagnosticRepository();
         YkaDiagnosticSession older = new YkaDiagnosticSession("older", null);

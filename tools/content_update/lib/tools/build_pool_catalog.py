@@ -5,10 +5,6 @@ from mpkg import parse_pools as _parse
 
 
 def parse_pools(path):
-    rows, _, _ = _parse_any(path)
+    with open(path, encoding="utf-8") as source:
+        rows, _ = _parse(source.read())
     return rows
-
-
-def _parse_any(path):
-    result = _parse(open(path, encoding="utf-8").read())
-    return result if len(result) == 3 else (result[0], result[1], None)

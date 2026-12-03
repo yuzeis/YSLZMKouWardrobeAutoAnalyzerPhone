@@ -1,5 +1,7 @@
 package com.emanuelef.remote_capture.yka.compat;
 
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticState;
+
 /** Deterministic classifier for iQOO/Android startup failures. */
 public final class YkaCompatDiagnosis {
     private YkaCompatDiagnosis() { }
@@ -13,7 +15,7 @@ public final class YkaCompatDiagnosis {
         if(explicitFailure != null)
             return explicitFailure;
         if (!s.vpnPrepared) return YkaCompatFailure.VPN_PERMISSION_REQUIRED;
-        if (reached(s, YkaCompatStage.FGS_STARTED)) {
+        if (reached(s, YkaDiagnosticState.FGS_STARTED)) {
             if (!s.nativeLoaded) {
                 if (s.pageSizeBytes >= 16 * 1024)
                     return YkaCompatFailure.NATIVE_PAGE_SIZE_INCOMPATIBLE;
@@ -22,17 +24,17 @@ public final class YkaCompatDiagnosis {
             if (s.targetUid < 0) return YkaCompatFailure.TARGET_UID_MISSING;
             if (!s.tunEstablished) return YkaCompatFailure.TUN_ESTABLISH_FAILED;
         }
-        if (reached(s, YkaCompatStage.TUN_ESTABLISHED) && !s.nativeLoopRunning)
+        if (reached(s, YkaDiagnosticState.TUN_ESTABLISHED) && !s.nativeLoopRunning)
             return YkaCompatFailure.NATIVE_LOOP_FAILED;
-        if (reached(s, YkaCompatStage.NATIVE_LOOP) && !s.firstPacketSeen)
+        if (reached(s, YkaDiagnosticState.NATIVE_LOOP) && !s.firstPacketSeen)
             return YkaCompatFailure.NO_FIRST_PACKET;
-        if (reached(s, YkaCompatStage.FIRST_PACKET) && !s.firstYkaFrameSeen)
+        if (reached(s, YkaDiagnosticState.FIRST_PACKET) && !s.firstYkaFrameSeen)
             return YkaCompatFailure.NO_YKA_FRAME;
 
-        if(s.stage == YkaCompatStage.FAILED
+        if(s.stage == YkaDiagnosticState.FAILED
                 && s.failureType != null && !s.failureType.isEmpty())
             return YkaCompatFailure.UNKNOWN;
-        if(s.stage == YkaCompatStage.EXPORTED)
+        if(s.stage == YkaDiagnosticState.EXPORTED)
             return YkaCompatFailure.NONE;
 
         // Resource hints are secondary: never let them obscure the failed startup link.
@@ -47,8 +49,8 @@ public final class YkaCompatDiagnosis {
         return YkaCompatFailure.NONE;
     }
 
-    private static boolean reached(YkaCompatSnapshot snapshot, YkaCompatStage expected) {
-        YkaCompatStage stage = snapshot.stage == YkaCompatStage.FAILED
+    private static boolean reached(YkaCompatSnapshot snapshot, YkaDiagnosticState expected) {
+        YkaDiagnosticState stage = snapshot.stage == YkaDiagnosticState.FAILED
                 ? snapshot.failureFromStage : snapshot.stage;
         return stage != null && stage.ordinal() >= expected.ordinal();
     }

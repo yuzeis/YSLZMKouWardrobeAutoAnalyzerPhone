@@ -54,27 +54,167 @@ public class YkaPcapNgRollingSpoolTest {
         }
     }
 
-    @Test public void lateHeaderMakesBufferedWindowValidWithoutGrowingIt()
+    @Test public void analysisReadsAGrowingPrefixWithoutSealingOrCopyingTheWindow()
+            throws Exception {
+        File directory = Files.createTempDirectory("yka-rolling-prefix-").toFile();
+        byte[] header = pcapngHeader();
+        byte[] first = pcapngBlock(6, 16 * 1024);
+        byte[] second = pcapngBlock(0x40000005, 8 * 1024);
+        YkaPcapNgRollingSpool spool = new YkaPcapNgRollingSpool(
+                directory, header, WINDOW_BYTES);
+        try {
+            Assert.assertFalse(spool.hasPendingData());
+            Assert.assertNull(spool.takeForAnalysis());
+
+            spool.append(first);
+            Assert.assertTrue(spool.hasPendingData());
+            YkaPcapNgRollingSpool.Segment early = spool.takeForAnalysis();
+            Assert.assertNotNull(early);
+            Assert.assertTrue(early.live);
+            Assert.assertEquals(header.length + first.length, early.length);
+            Assert.assertFalse(spool.hasPendingData());
+            Assert.assertNull(spool.takeForAnalysis());
+            String[] filesAfterFirstPass = sortedFiles(directory);
+
+            // The window keeps growing behind a prefix that a pass is still reading.
+            spool.append(second);
+            Assert.assertTrue(spool.hasPendingData());
+            YkaPcapNgRollingSpool.Segment later = spool.takeForAnalysis();
+            Assert.assertNotNull(later);
+            Assert.assertEquals(early.file, later.file);
+            Assert.assertEquals(early.length + second.length, later.length);
+            Assert.assertEquals(0L, later.startOffset);
+
+            // Taking the later snapshot flushed the suffix to the same file.
+            byte[] window = new byte[WINDOW_BYTES];
+            window[early.length] = 0x7f;
+            spool.readInto(early, window);
+            Assert.assertArrayEquals(header, slice(window, header.length));
+            Assert.assertArrayEquals(first, slice(window, header.length, first.length));
+            Assert.assertEquals(0x7f, window[early.length]);
+            spool.release(early);
+            Assert.assertTrue(early.file.isFile());
+
+            spool.readInto(later, window);
+            Assert.assertArrayEquals(header, slice(window, header.length));
+            Assert.assertArrayEquals(first, slice(window, header.length, first.length));
+            Assert.assertArrayEquals(second,
+                    slice(window, header.length + first.length, second.length));
+            // No window was sealed and no overlap was copied between the two passes.
+            Assert.assertArrayEquals(filesAfterFirstPass, sortedFiles(directory));
+            Assert.assertEquals(first.length + second.length, spool.appendedBytes());
+        } finally {
+            spool.close();
+            Assert.assertTrue(directory.delete());
+        }
+    }
+
+    @Test public void fullWindowIsAnalyzedWholeAndTheNextOneStartsAtItsOverlap()
+            throws Exception {
+        File directory = Files.createTempDirectory("yka-rolling-offsets-").toFile();
+        byte[] header = pcapngHeader();
+        int blockLength = (WINDOW_BYTES - header.length) / 2;
+        byte[] first = pcapngBlock(0x40000001, blockLength);
+        byte[] second = pcapngBlock(0x40000002, blockLength);
+        byte[] third = pcapngBlock(0x40000003, blockLength);
+        YkaPcapNgRollingSpool spool = new YkaPcapNgRollingSpool(
+                directory, header, WINDOW_BYTES);
+        YkaPcapNgRollingSpool.Segment live = null;
+        YkaPcapNgRollingSpool.Segment full = null;
+        try {
+            spool.append(first);
+            spool.append(second);
+            live = spool.takeForAnalysis();
+            Assert.assertTrue(live.live);
+            Assert.assertEquals(WINDOW_BYTES, live.length);
+            Assert.assertEquals(0L, spool.analysisStartOffset());
+
+            // The third block does not fit: the window is sealed while a pass still
+            // holds its prefix, and the next window opens with one block of overlap.
+            spool.append(third);
+            Assert.assertEquals(0L, spool.analysisStartOffset());
+            byte[] window = new byte[WINDOW_BYTES];
+            spool.readInto(live, window);
+            spool.release(live);
+
+            full = spool.takeForAnalysis();
+            Assert.assertNotNull(full);
+            Assert.assertFalse(full.live);
+            Assert.assertEquals(live.file, full.file);
+            Assert.assertEquals(WINDOW_BYTES, full.length);
+            Assert.assertEquals(0L, full.startOffset);
+            spool.readInto(full, window);
+            Assert.assertArrayEquals(header, slice(window, header.length));
+            Assert.assertArrayEquals(first, slice(window, header.length, blockLength));
+            Assert.assertArrayEquals(second,
+                    slice(window, header.length + blockLength, blockLength));
+            // With the full window handed over, data before the overlap has left.
+            Assert.assertEquals(blockLength, spool.analysisStartOffset());
+
+            YkaPcapNgRollingSpool.Segment next = spool.takeForAnalysis();
+            Assert.assertNotNull(next);
+            Assert.assertTrue(next.live);
+            Assert.assertEquals(blockLength, next.startOffset);
+            Assert.assertEquals(WINDOW_BYTES, next.length);
+            spool.readInto(next, window);
+            Assert.assertArrayEquals(header, slice(window, header.length));
+            Assert.assertArrayEquals(second, slice(window, header.length, blockLength));
+            Assert.assertArrayEquals(third,
+                    slice(window, header.length + blockLength, blockLength));
+            Assert.assertEquals(WINDOW_BYTES, spool.maxObservedWindowBytes());
+            Assert.assertEquals(3L * blockLength, spool.appendedBytes());
+            Assert.assertFalse(spool.hasPendingData());
+        } finally {
+            spool.release(full);
+            spool.close();
+            Assert.assertTrue(directory.delete());
+        }
+    }
+
+    @Test public void lateHeaderIsPrependedBeforeAllBufferedBlocks()
             throws Exception {
         File directory = Files.createTempDirectory("yka-rolling-late-header-").toFile();
         byte[] header = pcapngHeader();
-        byte[] packet = pcapngBlock(6, 16 * 1024);
+        byte[] first = pcapngBlock(0x40000001, 16 * 1024);
+        byte[] second = pcapngBlock(0x40000002, 8 * 1024);
         YkaPcapNgRollingSpool spool = new YkaPcapNgRollingSpool(
                 directory, null, WINDOW_BYTES);
         YkaPcapNgRollingSpool.Segment segment = null;
         try {
-            spool.append(packet);
-            spool.append(packet);
+            spool.append(first);
+            spool.append(second);
             spool.setHeader(header);
             segment = spool.takeForAnalysis();
             Assert.assertNotNull(segment);
-            Assert.assertTrue(segment.length <= WINDOW_BYTES);
+            Assert.assertEquals(header.length + first.length + second.length, segment.length);
             byte[] analysisWindow = new byte[WINDOW_BYTES];
             spool.readInto(segment, analysisWindow);
             Assert.assertArrayEquals(header, slice(analysisWindow, header.length));
+            Assert.assertArrayEquals(first, slice(analysisWindow, header.length, first.length));
+            Assert.assertArrayEquals(second,
+                    slice(analysisWindow, header.length + first.length, second.length));
         } finally {
             spool.release(segment);
             spool.close();
+            Assert.assertTrue(directory.delete());
+        }
+    }
+
+    @Test public void appendRejectsBlocksThatCannotFitInAnAnalysisWindow()
+            throws Exception {
+        File directory = Files.createTempDirectory("yka-rolling-oversized-block-").toFile();
+        byte[] header = pcapngHeader();
+        byte[] oversized = pcapngBlock(0x40000001, WINDOW_BYTES - header.length + 4);
+        byte[] invalidLength = pcapngBlock(0x40000002, 12);
+        ByteBuffer.wrap(invalidLength).order(ByteOrder.LITTLE_ENDIAN).putInt(4, 0xfffffffc);
+
+        try(YkaPcapNgRollingSpool spool = new YkaPcapNgRollingSpool(
+                directory, header, WINDOW_BYTES)) {
+            Assert.assertThrows(IOException.class, () -> spool.append(oversized));
+            Assert.assertThrows(IOException.class, () -> spool.append(invalidLength));
+            Assert.assertEquals(0L, spool.appendedBytes());
+            Assert.assertNull(spool.takeForAnalysis());
+        } finally {
             Assert.assertTrue(directory.delete());
         }
     }
@@ -285,6 +425,13 @@ public class YkaPcapNgRollingSpoolTest {
             spool.close();
             Assert.assertTrue(directory.delete());
         }
+    }
+
+    private static String[] sortedFiles(File directory) {
+        String[] names = directory.list();
+        Assert.assertNotNull(names);
+        java.util.Arrays.sort(names);
+        return names;
     }
 
     private static byte[] pcapngBlock(int type, int length) {

@@ -52,6 +52,11 @@ public final class YkaTargetApps {
 
     private YkaTargetApps() {}
 
+    /** Only the official channel has a documented shared version-code range. */
+    public static boolean usesConfigurationVersionCodes(String packageName) {
+        return OFFICIAL_PACKAGE.equals(packageName);
+    }
+
     public static String findInstalledKnownPackage(Context context) {
         PackageManager pm = context.getPackageManager();
         for(String packageName : KNOWN_PACKAGES) {
@@ -271,7 +276,8 @@ public final class YkaTargetApps {
             }
             long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                     ? info.getLongVersionCode() : info.versionCode;
-            String warning = compatibilityWarning(currentSigner, versionCode);
+            String warning = compatibilityWarning(currentSigner, versionCode,
+                    usesConfigurationVersionCodes(packageName));
             if(warning != null)
                 return packageName + ": " + warning;
         }
@@ -279,13 +285,21 @@ public final class YkaTargetApps {
     }
 
     static String compatibilityWarning(String signerIdentity, long versionCode) {
+        return compatibilityWarning(signerIdentity, versionCode, true);
+    }
+
+    private static String compatibilityWarning(String signerIdentity, long versionCode,
+                                               boolean comparableVersion) {
         ArrayList<String> warnings = new ArrayList<>();
         if(signerIdentity == null || signerIdentity.isEmpty())
             warnings.add("signing certificate is unavailable");
         else if(!TESTED_SIGNER_SHA256.equalsIgnoreCase(signerIdentity))
             warnings.add("signing certificate differs from the tested channel");
 
-        if(!KNOWN_COMPATIBLE_VERSION_CODES.contains(versionCode))
+        if(!comparableVersion)
+            warnings.add("channel versionCode " + versionCode
+                    + " cannot be compared with the configuration range");
+        else if(!KNOWN_COMPATIBLE_VERSION_CODES.contains(versionCode))
             warnings.add("versionCode " + versionCode + " is outside known-compatible "
                     + KNOWN_COMPATIBLE_VERSION_CODES);
         return warnings.isEmpty() ? null : String.join("; ", warnings);

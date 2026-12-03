@@ -1,15 +1,57 @@
 package com.emanuelef.remote_capture.yka.diagnostics;
 
 import com.emanuelef.remote_capture.yka.compat.YkaCompatSnapshot;
-import com.emanuelef.remote_capture.yka.compat.YkaCompatStage;
+import com.google.gson.JsonParser;
 
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.util.List;
-import java.util.Map;
+import java.util.Arrays;
 
 public class YkaDiagnosticSessionTest {
+    @Test public void diagnosticStateNamesAndOrderMatchPersistedMilestones() {
+        Assert.assertArrayEquals(new String[]{
+                "START_REQUESTED", "VPN_PERMISSION", "FGS_STARTED", "TUN_ESTABLISHED",
+                "NATIVE_LOOP", "FIRST_PACKET", "FIRST_TARGET_PACKET", "FIRST_YKA_FRAME",
+                "EXPORTED", "FAILED"
+        }, Arrays.stream(YkaDiagnosticState.values()).map(Enum::name).toArray(String[]::new));
+    }
+
+    @Test public void legacyFailedHistoryRoundTripsWithCompatibilitySnapshot() {
+        String legacy = """
+                {
+                  "schema": "yka-diagnostic.v1",
+                  "session_id": "legacy-session",
+                  "started_at": "2026-08-02T00:00:00Z",
+                  "state": "FAILED",
+                  "timeline": [
+                    {"state": "START_REQUESTED", "at": "2026-08-02T00:00:00Z"},
+                    {"state": "TUN_ESTABLISHED", "at": "2026-08-02T00:00:01Z"},
+                    {"state": "FAILED", "at": "2026-08-02T00:00:02Z",
+                     "detail": "NATIVE_LOOP_FD_INVALID"}
+                  ],
+                  "compatibility": {
+                    "snapshot": {
+                      "stage": "FAILED",
+                      "failure_from_stage": "TUN_ESTABLISHED",
+                      "failure_type": "NATIVE_LOOP_FD_INVALID",
+                      "tun_established": true,
+                      "native_loop_running": false,
+                      "first_packet_seen": false,
+                      "first_yka_frame_seen": false
+                    },
+                    "diagnosis": "NATIVE_LOOP_FAILED"
+                  }
+                }
+                """;
+
+        YkaDiagnosticSession restored = YkaDiagnosticSession.fromJson(legacy);
+
+        Assert.assertEquals(YkaDiagnosticState.FAILED, restored.getState());
+        Assert.assertEquals(JsonParser.parseString(legacy),
+                JsonParser.parseString(restored.toJson()));
+    }
+
     @Test public void publicJsonRoundTripsForPersistentHistory() {
         YkaDiagnosticSession original = new YkaDiagnosticSession(
                 "session-roundtrip", "2026-08-02T00:00:00Z");
@@ -111,14 +153,19 @@ public class YkaDiagnosticSessionTest {
 
     @Test public void managerFailureSnapshotRecordsActualFailureBoundary() {
         YkaCompatSnapshot running = new YkaCompatSnapshot.Builder()
-                .stage(YkaCompatStage.TUN_ESTABLISHED)
+                .stage(YkaDiagnosticState.TUN_ESTABLISHED)
+                .tunEstablished(true)
                 .build();
 
         YkaCompatSnapshot failed = YkaDiagnosticManager.markFailedSnapshot(
                 running, "NATIVE_LOOP_FD_INVALID");
 
-        Assert.assertEquals(YkaCompatStage.FAILED, failed.stage);
-        Assert.assertEquals(YkaCompatStage.TUN_ESTABLISHED, failed.failureFromStage);
+        Assert.assertEquals(YkaDiagnosticState.FAILED, failed.stage);
+        Assert.assertEquals(YkaDiagnosticState.TUN_ESTABLISHED, failed.failureFromStage);
         Assert.assertEquals("NATIVE_LOOP_FD_INVALID", failed.failureType);
+        Assert.assertTrue(failed.tunEstablished);
+        Assert.assertFalse(failed.nativeLoopRunning);
+        Assert.assertEquals("FAILED", failed.asMap().get("stage"));
+        Assert.assertEquals("TUN_ESTABLISHED", failed.asMap().get("failure_from_stage"));
     }
 }

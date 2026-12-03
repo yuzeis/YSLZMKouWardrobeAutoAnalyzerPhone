@@ -7,21 +7,32 @@ package com.emanuelef.remote_capture.yka.capture;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.system.ErrnoException;
+import android.system.Os;
 
 import androidx.preference.PreferenceManager;
 
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.emanuelef.remote_capture.yka.export.YkaExportCodec;
+import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Reader;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -35,22 +46,35 @@ public final class YkaAutoCaptureStore {
             "yka_auto_capture_suppress_pcap_dialog";
     private static final String PREF_CAPTURE_NAME = "yka_auto_capture_name";
     private static final String PREF_COMPLETED_AT = "yka_auto_capture_completed_at";
+    private static final String PREF_PENDING_BINDING = "yka_auto_capture_pending_binding";
+    private static final String FILE_COMMITTED = "yka-auto-result.json";
+    private static final String STAGING_PREFIX = "yka-auto-result-";
+    private static final String STAGING_SUFFIX = ".pending";
+    private static final Gson GSON = new GsonBuilder().serializeNulls().create();
+    private static File sCleanedStagingDirectory;
+
+    // Legacy schema 4 artifacts still remain readable until the first new commit.
     private static final String FILE_CANONICAL = "yka-auto-import.json";
     private static final String FILE_C2_BASE64 = "yka-auto-c2-base64.txt";
-    private static final String FILE_REPORT = "yka-auto-report.json";
     private static final String FILE_WARNINGS = "yka-auto-warnings.json";
     private static final String FILE_METADATA = "yka-auto-metadata.json";
 
     private YkaAutoCaptureStore() {
     }
 
-    public static void saveArtifacts(Context context,
-                                     YkaAutoCaptureProcessor.Result result)
-            throws IOException {
-        write(context, FILE_CANONICAL, result.canonicalJson);
-        write(context, FILE_C2_BASE64, result.c2Base64);
-        write(context, FILE_REPORT, result.report.toString());
-        write(context, FILE_WARNINGS, encodeWarnings(result.warnings));
+    /** Prepares and verifies a private result without changing the latest committed result. */
+    public static PreparedArtifacts prepareArtifacts(Context context,
+            YkaAutoCaptureProcessor.Result result,
+            YkaConfigDictionaryPairStore.Snapshot capturePair) throws IOException {
+        if(capturePair == null || capturePair.catalog() == null
+                || !capturePair.config().configId().equals(result.configId)
+                || capturePair.config().configVersion() != result.configVersion
+                || !capturePair.config().signedPayloadSha256().equals(result.configPayloadSha256)
+                || !capturePair.dictionary().dictionaryId().equals(result.dictionaryId)
+                || capturePair.dictionary().dictionaryVersion() != result.dictionaryVersion
+                || !capturePair.dictionary().payloadSha().equals(result.dictionaryPayloadSha256))
+            throw new IOException("automatic capture does not match its verified configuration");
+
         JsonObject metadata = new JsonObject();
         metadata.addProperty("schema_version", 4);
         metadata.addProperty("account_id", result.accountId);
@@ -76,22 +100,124 @@ public final class YkaAutoCaptureStore {
                     result.report.getAsJsonObject("account_identity").deepCopy());
         if(result.report.has("catalogs") && result.report.get("catalogs").isJsonObject())
             metadata.add("catalogs", result.report.getAsJsonObject("catalogs").deepCopy());
-        write(context, FILE_METADATA, metadata.toString());
+        JsonObject envelope = new JsonObject();
+        envelope.addProperty("canonical_json", result.canonicalJson);
+        envelope.addProperty("c2_base64", result.c2Base64);
+        envelope.add("warnings", encodeWarnings(result.warnings));
+        envelope.add("report", result.report);
+        envelope.add("metadata", metadata);
+
+        File directory = context.getFilesDir();
+        File staging = createStagingFile(directory);
+        boolean prepared = false;
+        try {
+            try(FileOutputStream output = new FileOutputStream(staging);
+                Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
+                GSON.toJson(envelope, writer);
+                writer.flush();
+                output.getFD().sync();
+            }
+            JsonObject stored = readEnvelope(staging);
+            if(!envelope.equals(stored))
+                throw new IOException("automatic capture changed during staging");
+            VerifiedArtifacts verified = verifyArtifacts(
+                    requiredString(stored, "canonical_json"),
+                    requiredString(stored, "c2_base64"), decodeWarnings(stored.get("warnings")),
+                    stored.getAsJsonObject("metadata"), capturePair.catalog());
+            PreparedArtifacts artifacts = new PreparedArtifacts(staging,
+                    new File(directory, FILE_COMMITTED), verified);
+            prepared = true;
+            return artifacts;
+        } finally {
+            if(!prepared) staging.delete();
+        }
     }
 
-    public static void markSuccess(Context context, String captureName) throws IOException {
+    private static synchronized File createStagingFile(File directory) throws IOException {
+        if(!directory.equals(sCleanedStagingDirectory)) {
+            // The service and Activity share a process. Entries present at its first
+            // write could only be left over from a previous interrupted prepare.
+            File[] leftovers = directory.listFiles((parent, name) ->
+                    name.startsWith(STAGING_PREFIX) && name.endsWith(STAGING_SUFFIX));
+            if(leftovers != null) {
+                for(File file : leftovers) file.delete();
+            }
+            sCleanedStagingDirectory = directory;
+        }
+        return File.createTempFile(STAGING_PREFIX, STAGING_SUFFIX, directory);
+    }
+
+    public static final class PreparedArtifacts implements AutoCloseable {
+        private final File destination;
+        private final VerifiedArtifacts verified;
+        private File staging;
+
+        private PreparedArtifacts(File staging, File destination, VerifiedArtifacts verified) {
+            this.staging = staging;
+            this.destination = destination;
+            this.verified = verified;
+        }
+
+        /** Publishes the result after the caller has checked the current capture generation. */
+        public synchronized VerifiedArtifacts commit() throws IOException {
+            if(staging == null) throw new IOException("automatic capture staging is closed");
+            try {
+                // Rename within one private directory: the previous result stays in place
+                // until the OS replaces it with the complete, verified staging file.
+                Os.rename(staging.getAbsolutePath(), destination.getAbsolutePath());
+            } catch(ErrnoException error) {
+                throw new IOException("could not commit automatic capture result", error);
+            }
+            staging = null;
+            return verified;
+        }
+
+        @Override public synchronized void close() {
+            if(staging != null) {
+                staging.delete();
+                staging = null;
+            }
+        }
+    }
+
+    /**
+     * Records that {@code result} is waiting to be shown as a new success. The prompt is
+     * tied to that result's export binding: the result file and these preferences reach
+     * storage separately, and after a power cut the file may still be the previous one.
+     */
+    public static void markSuccess(Context context, String captureName,
+                                   VerifiedArtifacts result) throws IOException {
+        if(result == null)
+            throw new IOException("automatic capture result is missing");
         boolean committed = prefs(context).edit()
                 .putBoolean(PREF_PENDING, true)
                 .putBoolean(PREF_SUPPRESS_PCAP_DIALOG, true)
                 .putString(PREF_CAPTURE_NAME, captureName == null ? "" : captureName)
                 .putLong(PREF_COMPLETED_AT, System.currentTimeMillis())
+                .putString(PREF_PENDING_BINDING, result.accountBindingSha256)
                 .commit();
         if(!committed)
             throw new IOException("could not commit automatic capture state");
     }
 
+    /**
+     * Whether the pending success prompt was recorded for exactly this result. A prompt
+     * recorded by a release that did not store a binding is accepted as it is.
+     */
+    public static boolean isPendingFor(Context context, VerifiedArtifacts result) {
+        SharedPreferences preferences = prefs(context);
+        if(result == null || !preferences.getBoolean(PREF_PENDING, false))
+            return false;
+        String binding = preferences.getString(PREF_PENDING_BINDING, null);
+        return binding == null || binding.equals(result.accountBindingSha256);
+    }
+
     public static boolean isPending(Context context) {
         return prefs(context).getBoolean(PREF_PENDING, false);
+    }
+
+    public static long completedAt(Context context) {
+        return prefs(context).getLong(PREF_COMPLETED_AT, 0);
     }
 
     public static void acknowledge(Context context) {
@@ -106,44 +232,49 @@ public final class YkaAutoCaptureStore {
         return suppress;
     }
 
-    public static String readCanonical(Context context) throws IOException {
-        return read(context, FILE_CANONICAL);
-    }
-
-    public static ArrayList<String> readWarnings(Context context) throws IOException {
-        return decodeWarnings(read(context, FILE_WARNINGS));
-    }
-
-    public static JsonObject readMetadata(Context context) throws IOException {
+    /** Returns verified JSON. C2 is exposed only when its exact signed catalog still exists. */
+    public static VerifiedArtifacts readVerifiedArtifacts(Context context) throws IOException {
+        File file = new File(context.getFilesDir(), FILE_COMMITTED);
         try {
-            return JsonParser.parseString(read(context, FILE_METADATA)).getAsJsonObject();
+            JsonObject envelope = readEnvelope(file);
+            return verifySavedArtifacts(context, requiredString(envelope, "canonical_json"),
+                    requiredString(envelope, "c2_base64"),
+                    decodeWarnings(envelope.get("warnings")), envelope.getAsJsonObject("metadata"));
+        } catch(FileNotFoundException missing) {
+            if(file.exists()) throw missing;
+            try {
+                return verifySavedArtifacts(context, read(context, FILE_CANONICAL),
+                        read(context, FILE_C2_BASE64),
+                        decodeWarnings(JsonParser.parseString(read(context, FILE_WARNINGS))),
+                        JsonParser.parseString(read(context, FILE_METADATA)).getAsJsonObject());
+            } catch(RuntimeException error) {
+                throw new IOException("legacy automatic capture artifacts are invalid", error);
+            }
         } catch(RuntimeException error) {
-            throw new IOException("automatic capture metadata is invalid", error);
+            throw new IOException("automatic capture artifacts are invalid", error);
         }
     }
 
-    /** Read and fail-closed verify the complete private handoff before showing success. */
-    public static VerifiedArtifacts readVerifiedArtifacts(Context context) throws IOException {
-        String canonical = readCanonical(context);
-        String c2Base64 = read(context, FILE_C2_BASE64);
-        ArrayList<String> warnings = readWarnings(context);
-        JsonObject metadata = readMetadata(context);
+    private static VerifiedArtifacts verifySavedArtifacts(Context context, String canonical,
+            String c2Base64, ArrayList<String> warnings, JsonObject metadata) throws IOException {
+        String configId = requiredString(metadata, "config_id");
+        long configVersion = requiredPositiveLong(metadata.get("config_version"), "config_version");
+        String configSha = requiredString(metadata, "config_payload_sha256");
+        String dictionaryId = requiredString(metadata, "dictionary_id");
+        long dictionaryVersion = requiredPositiveLong(metadata.get("dictionary_version"),
+                "dictionary_version");
+        String dictionarySha = requiredString(metadata, "dictionary_payload_sha256");
         YkaConfigDictionaryPairStore.Snapshot pair;
         try {
-            pair = YkaConfigDictionaryPairStore.open(context).findExact(
-                    requiredString(metadata, "config_id"),
-                    requiredPositiveLong(metadata.get("config_version"), "config_version"),
-                    requiredString(metadata, "config_payload_sha256"),
-                    requiredString(metadata, "dictionary_id"),
-                    requiredPositiveLong(metadata.get("dictionary_version"),
-                            "dictionary_version"),
-                    requiredString(metadata, "dictionary_payload_sha256"));
-        } catch(RuntimeException error) {
-            throw new IOException("automatic capture generation is invalid", error);
+            pair = YkaConfigDictionaryPairStore.open(context).findExact(configId, configVersion,
+                    configSha, dictionaryId, dictionaryVersion, dictionarySha);
+        } catch(IllegalArgumentException | IllegalStateException unavailable) {
+            // The selected game can be outside the bundled pair's installed-version range.
+            // JSON is verified independently below and C2 stays unavailable.
+            pair = null;
         }
-        if(pair == null)
-            throw new IOException("automatic capture generation is no longer available");
-        return verifyArtifacts(canonical, c2Base64, warnings, metadata, pair.catalog());
+        return verifyArtifacts(canonical, c2Base64, warnings, metadata,
+                pair == null ? null : pair.catalog());
     }
 
     static VerifiedArtifacts verifyArtifacts(String canonical, String c2Base64,
@@ -153,6 +284,7 @@ public final class YkaAutoCaptureStore {
         try {
             if(!canonical.equals(YkaExportCodec.canonicalizeJsonText(canonical)))
                 throw new IllegalArgumentException("canonical JSON changed during verification");
+            YkaWechatImport.validateImportCode(canonical);
 
             String canonicalSha256 = YkaExportCodec.sha256Utf8(canonical);
             String c2Base64Sha256 = c2Base64.isEmpty() ? ""
@@ -167,16 +299,9 @@ public final class YkaAutoCaptureStore {
             int catalogId = requiredPositiveInt(metadata, "catalog_id");
             String catalogContentSha256 = requiredString(metadata,
                     "catalog_content_sha256");
-            if(catalog == null || catalog.catalogIdValue() != catalogId
-                    || !catalog.contentSha256().equals(catalogContentSha256))
+            if(catalog != null && (catalog.catalogIdValue() != catalogId
+                    || !catalog.contentSha256().equals(catalogContentSha256)))
                 throw new IllegalArgumentException("C2 catalog metadata mismatch");
-            if(!c2Base64.isEmpty()) {
-                byte[] wire = YkaExportCodec.decodeBase64(c2Base64);
-                String projected = YkaCompactCodec.projectCanonicalJson(canonical, catalog);
-                if(!projected.equals(YkaCompactCodec.decode(wire, catalog)))
-                    throw new IllegalArgumentException(
-                            "C2 Base64 does not decode to the projected canonical JSON");
-            }
 
             long schema = requiredPositiveLong(metadata.get("schema_version"),
                     "schema_version");
@@ -252,8 +377,16 @@ public final class YkaAutoCaptureStore {
                     || !dictionaryPayloadSha.matches("[0-9A-F]{64}")
                     || !catalogContentSha256.matches("[0-9A-Fa-f]{64}"))
                 throw new IllegalArgumentException("generation payload SHA is invalid");
-            return new VerifiedArtifacts(canonical, c2Base64, warnings, accountId,
-                    canonicalSha256, c2Base64Sha256, expectedBinding, configId,
+            boolean exposeC2 = catalog != null && !c2Base64.isEmpty();
+            if(exposeC2) {
+                byte[] wire = YkaExportCodec.decodeBase64(c2Base64);
+                String projected = YkaCompactCodec.projectCanonicalJson(canonical, catalog);
+                if(!projected.equals(YkaCompactCodec.decode(wire, catalog)))
+                    throw new IllegalArgumentException(
+                            "C2 Base64 does not decode to the projected canonical JSON");
+            }
+            return new VerifiedArtifacts(canonical, exposeC2 ? c2Base64 : "", warnings, accountId,
+                    canonicalSha256, exposeC2 ? c2Base64Sha256 : "", expectedBinding, configId,
                     configVersion, configPayloadSha, dictionaryId, dictionaryVersion,
                     dictionaryPayloadSha, parserMode, assetProvenance, bindingMode,
                     catalogId, catalogContentSha256);
@@ -267,6 +400,7 @@ public final class YkaAutoCaptureStore {
         prefs(context).edit()
                 .putBoolean(PREF_PENDING, false)
                 .putBoolean(PREF_SUPPRESS_PCAP_DIALOG, false)
+                .remove(PREF_PENDING_BINDING)
                 .apply();
     }
 
@@ -274,9 +408,13 @@ public final class YkaAutoCaptureStore {
         return PreferenceManager.getDefaultSharedPreferences(context);
     }
 
-    private static void write(Context context, String name, String value) throws IOException {
-        try(FileOutputStream output = context.openFileOutput(name, Context.MODE_PRIVATE)) {
-            output.write(value.getBytes(StandardCharsets.UTF_8));
+    private static JsonObject readEnvelope(File file) throws IOException {
+        try(Reader reader = new InputStreamReader(new FileInputStream(file),
+                StandardCharsets.UTF_8)) {
+            JsonObject envelope = JsonParser.parseReader(reader).getAsJsonObject();
+            if(!envelope.has("report") || !envelope.get("report").isJsonObject())
+                throw new IOException("automatic capture report is missing");
+            return envelope;
         }
     }
 
@@ -291,7 +429,7 @@ public final class YkaAutoCaptureStore {
         }
     }
 
-    static String encodeWarnings(List<String> warnings) {
+    private static JsonArray encodeWarnings(List<String> warnings) {
         if(warnings == null)
             throw new IllegalArgumentException("warnings are missing");
         JsonArray encoded = new JsonArray();
@@ -300,13 +438,12 @@ public final class YkaAutoCaptureStore {
                 throw new IllegalArgumentException("warning is null");
             encoded.add(warning);
         }
-        return encoded.toString();
+        return encoded;
     }
 
-    static ArrayList<String> decodeWarnings(String json) throws IOException {
+    private static ArrayList<String> decodeWarnings(JsonElement root) throws IOException {
         try {
-            JsonElement root = JsonParser.parseString(json);
-            if(!root.isJsonArray())
+            if(root == null || !root.isJsonArray())
                 throw new IllegalArgumentException("warnings must be a JSON array");
             ArrayList<String> warnings = new ArrayList<>();
             for(JsonElement element : root.getAsJsonArray()) {

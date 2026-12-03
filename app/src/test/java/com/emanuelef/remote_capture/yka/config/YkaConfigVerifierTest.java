@@ -41,7 +41,7 @@ public class YkaConfigVerifierTest {
     private static final long VALID_NOW =
             Instant.parse("2026-07-24T00:00:00Z").toEpochMilli();
     private static final long REAL_BUILTIN_NOW =
-            Instant.parse("2026-10-20T00:00:00Z").toEpochMilli();
+            Instant.parse("2026-11-28T00:00:00Z").toEpochMilli();
     private static byte[] realBuiltin;
     private static byte[] realDictionary;
     private static byte[] realTrust;
@@ -69,10 +69,14 @@ public class YkaConfigVerifierTest {
     @Test public void acceptsRealBuiltinSignatureAndBindings() {
         YkaConfigBundle bundle = YkaConfigVerifier.verify(realBuiltin, realTrust,
                 REAL_BUILTIN_NOW, 10003, 1072, false);
-        Assert.assertEquals(9, bundle.configVersion());
+        Assert.assertEquals(13, bundle.configVersion());
         Assert.assertEquals("com.zulong.yslzm", bundle.targetPackage());
-        Assert.assertEquals("00000003",
+        Assert.assertEquals("00000007",
                 bundle.compatibilityProfile().catalogBundleId);
+        YkaC1Dictionary dictionary = YkaC1Dictionary.load(realDictionary, realTrust);
+        Assert.assertEquals(10, dictionary.dictionaryVersion());
+        Assert.assertEquals(7, dictionary.activeCatalog().catalogIdValue());
+        YkaConfigStore.validatePairing(bundle, dictionary);
     }
 
     @Test public void remoteConfigMustMatchStandaloneC1Dictionary()
@@ -118,6 +122,28 @@ public class YkaConfigVerifierTest {
         } catch(IllegalArgumentException expected) {
             Assert.assertTrue(expected.getMessage().contains(
                     "does not match C1 dictionary"));
+        }
+    }
+
+    @Test public void rejectsSignedConfigWhosePoolCatalogMissesCompactKey()
+            throws Exception {
+        JsonObject root = builtinRoot.deepCopy();
+        JsonObject pools = root.getAsJsonObject("pool_catalog");
+        String unexpectedKey = "different-signed-pool-key";
+        pools.getAsJsonArray("pools").get(0).getAsJsonObject()
+                .addProperty("key", unexpectedKey);
+        root.getAsJsonObject("content_sha256").addProperty(
+                "pool_catalog", sha256(YkaConfigVerifier.canonicalBytes(pools)));
+
+        try {
+            YkaConfigVerifier.verify(signRoot(root), testTrust, REAL_BUILTIN_NOW,
+                    YkaConfigVerifier.SHELL_VERSION, 1072, false);
+            Assert.fail("expected signed catalog relationship rejection");
+        } catch(IllegalArgumentException expected) {
+            Assert.assertEquals(
+                    "pool catalog entry is absent from compact catalog without c2_excluded_reason: "
+                            + unexpectedKey,
+                    expected.getMessage());
         }
     }
 

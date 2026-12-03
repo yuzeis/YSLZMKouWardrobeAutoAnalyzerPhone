@@ -20,8 +20,8 @@ public class YkaCompatibilityProfileTest {
         Assert.assertEquals("yslzm-cn-compact-mppc-v1", profile.profileId);
         Assert.assertTrue(profile.isKnownServicePort(9227));
         Assert.assertFalse(profile.isKnownServicePort(44333));
-        Assert.assertEquals("00000003", profile.catalogBundleId);
-        Assert.assertEquals(3, profile.catalogBundleIdValue);
+        Assert.assertEquals("00000007", profile.catalogBundleId);
+        Assert.assertEquals(7, profile.catalogBundleIdValue);
         Assert.assertEquals(1, profile.parserVersion);
     }
 
@@ -35,12 +35,10 @@ public class YkaCompatibilityProfileTest {
 
     @Test(expected = IllegalArgumentException.class)
     public void loadedProfileCannotClaimTheUnboundCatalogId() throws Exception {
-        String json = new String(Files.readAllBytes(
-                Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
-                StandardCharsets.UTF_8)
-                .replace("\"catalog_bundle_id\":\"00000003\"",
-                        "\"catalog_bundle_id\":\"00000000\"");
-        YkaCompatibilityProfile.load(json);
+        JsonObject document = bundledProfileDocument();
+        document.getAsJsonArray("profiles").get(0).getAsJsonObject()
+                .addProperty("catalog_bundle_id", "00000000");
+        YkaCompatibilityProfile.load(document.toString());
     }
 
     @Test(expected = IllegalArgumentException.class)

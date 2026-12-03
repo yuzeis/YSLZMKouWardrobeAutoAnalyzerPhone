@@ -26,7 +26,6 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -60,6 +59,11 @@ public final class YkaProtocol {
     static final long MAX_MPPC_BOUNDARY_INPUT =
             (long)MPPC_BOUNDARY_WORK_MULTIPLIER * MAX_MPPC_OUTPUT;
     public static final int MAX_FRAME_SIZE = 64 * 1024 * 1024;
+    // A byte ceiling alone does not bound the object count for short or empty frames.
+    private static final int MAX_COMPACT_FRAMES = 256 * 1024;
+    private static final String FRAME_COUNT_LIMIT_ERROR =
+            "compact frame count exceeds limit: " + MAX_COMPACT_FRAMES;
+    private static final byte[] EMPTY_FRAME_PAYLOAD = new byte[0];
     public static final int MPPC_HISTORY_SIZE = 8192;
 
     private static final BigInteger BIG_INTEGER_SEVEN = BigInteger.valueOf(7);
@@ -223,25 +227,32 @@ public final class YkaProtocol {
 
     public static CompactUIntRead readCompactUInt(byte[] data, int offset) {
         Objects.requireNonNull(data, "data");
+        long field = readCompactUIntField(data, offset, data.length);
+        return new CompactUIntRead(field >>> 32, (int)field);
+    }
+
+    /** Upper 32 bits are the unsigned value, lower 32 bits are the next byte offset. */
+    private static long readCompactUIntField(byte[] data, int offset, int endOffset) {
         if (offset < 0) {
             throw new ProtocolDecodeException("compact uint offset is negative");
         }
-        if (offset >= data.length) {
+        if (offset >= endOffset) {
             throw new ProtocolEndOfInputException("missing compact uint");
         }
         int first = data[offset] & 0xFF;
         if (first < 0x80) {
-            return new CompactUIntRead(first, offset + 1);
+            return compactUIntField(first, offset + 1);
         }
         if (first < 0xC0) {
-            if (data.length - offset < 2) {
+            if (endOffset - offset < 2) {
                 throw new ProtocolEndOfInputException("truncated two-byte compact uint");
             }
             int end = offset + 2;
-            return new CompactUIntRead(((first & 0x3F) << 8) | (data[offset + 1] & 0xFF), end);
+            long value = ((first & 0x3F) << 8) | (data[offset + 1] & 0xFF);
+            return compactUIntField(value, end);
         }
         if (first < 0xE0) {
-            if (data.length - offset < 4) {
+            if (endOffset - offset < 4) {
                 throw new ProtocolEndOfInputException("truncated four-byte compact uint");
             }
             int end = offset + 4;
@@ -249,10 +260,10 @@ public final class YkaProtocol {
                     | ((long) (data[offset + 1] & 0xFF) << 16)
                     | ((long) (data[offset + 2] & 0xFF) << 8)
                     | (data[offset + 3] & 0xFFL);
-            return new CompactUIntRead(value, end);
+            return compactUIntField(value, end);
         }
         if (first == 0xE0) {
-            if (data.length - offset < 5) {
+            if (endOffset - offset < 5) {
                 throw new ProtocolEndOfInputException("truncated five-byte compact uint");
             }
             int end = offset + 5;
@@ -260,58 +271,95 @@ public final class YkaProtocol {
                     | ((long) (data[offset + 2] & 0xFF) << 16)
                     | ((long) (data[offset + 3] & 0xFF) << 8)
                     | (data[offset + 4] & 0xFFL);
-            return new CompactUIntRead(value, end);
+            return compactUIntField(value, end);
         }
         throw new ProtocolDecodeException(
                 String.format(java.util.Locale.ROOT, "invalid compact uint prefix 0x%02x", first));
     }
 
+    private static long compactUIntField(long value, int nextOffset) {
+        return (value << 32) | nextOffset;
+    }
+
     public static FrameParseResult parseCompactFrames(byte[] data, String transport) {
         Objects.requireNonNull(data, "data");
         Objects.requireNonNull(transport, "transport");
-        if(data.length > MAX_TCP_SPAN) {
+        return parseCompactFrames(data, data.length, transport);
+    }
+
+    private static FrameParseResult parseCompactFrames(byte[] data, int end, String transport) {
+        if(end > MAX_TCP_SPAN) {
             throw new ProtocolDecodeException("compact frame input exceeds the 64 MiB limit");
         }
+        CompactFrameReader reader = new CompactFrameReader(data, end);
         List<CompactFrame> frames = new ArrayList<>();
-        int position = 0;
-        while (position < data.length) {
+        while (reader.readNext()) {
+            if (frames.size() == MAX_COMPACT_FRAMES) {
+                return new FrameParseResult(Collections.emptyList(), null,
+                        reader.frameOffset, FRAME_COUNT_LIMIT_ERROR);
+            }
+            byte[] body = reader.declaredLength == 0 ? EMPTY_FRAME_PAYLOAD
+                    : Arrays.copyOfRange(data, reader.payloadOffset, reader.frameEnd);
+            frames.add(new CompactFrame(reader.frameOffset, reader.typeId,
+                    reader.declaredLength, body, transport, false));
+        }
+        PartialCompactFrame partial = null;
+        if (reader.partial) {
+            partial = new PartialCompactFrame(reader.frameOffset, reader.typeId,
+                    reader.declaredLength, Arrays.copyOfRange(data, reader.payloadOffset, end),
+                    transport, false);
+        }
+        return new FrameParseResult(frames, partial, reader.consumed(), reader.error);
+    }
+
+    /** Compact frame cursor shared by transport probing and result materialization. */
+    private static final class CompactFrameReader {
+        final byte[] data;
+        final int end;
+        int frameOffset;
+        int frameEnd;
+        int payloadOffset;
+        long typeId;
+        long declaredLength;
+        boolean partial;
+        String error;
+
+        CompactFrameReader(byte[] data, int end) {
+            this.data = data;
+            this.end = end;
+        }
+
+        boolean readNext() {
+            if (frameEnd == end) {
+                return false;
+            }
             checkInterrupted();
-            int frameOffset = position;
-            long typeId;
-            long declaredLength;
+            frameOffset = frameEnd;
             try {
-                CompactUIntRead type = readCompactUInt(data, position);
-                typeId = type.getValue();
-                position = type.getNextOffset();
-                CompactUIntRead length = readCompactUInt(data, position);
-                declaredLength = length.getValue();
-                position = length.getNextOffset();
-            } catch (ProtocolEndOfInputException | ProtocolDecodeException error) {
-                return new FrameParseResult(frames, null, frameOffset, error.getMessage());
+                long type = readCompactUIntField(data, frameOffset, end);
+                typeId = type >>> 32;
+                long length = readCompactUIntField(data, (int)type, end);
+                declaredLength = length >>> 32;
+                payloadOffset = (int)length;
+            } catch (ProtocolEndOfInputException | ProtocolDecodeException failure) {
+                error = failure.getMessage();
+                return false;
             }
             if (declaredLength > MAX_FRAME_SIZE) {
-                return new FrameParseResult(
-                        frames, null, frameOffset,
-                        "frame length exceeds limit: " + declaredLength);
+                error = "frame length exceeds limit: " + declaredLength;
+                return false;
             }
-            long payloadEndLong = (long) position + declaredLength;
-            if (payloadEndLong > data.length) {
-                return new FrameParseResult(
-                        frames,
-                        new PartialCompactFrame(
-                                frameOffset, typeId, declaredLength,
-                                Arrays.copyOfRange(data, position, data.length), transport,
-                                false),
-                        position,
-                        null);
+            if (declaredLength > end - payloadOffset) {
+                partial = true;
+                return false;
             }
-            int payloadEnd = (int) payloadEndLong;
-            frames.add(new CompactFrame(
-                    frameOffset, typeId, declaredLength,
-                    Arrays.copyOfRange(data, position, payloadEnd), transport, false));
-            position = payloadEnd;
+            frameEnd = payloadOffset + (int)declaredLength;
+            return true;
         }
-        return new FrameParseResult(frames, null, position, null);
+
+        int consumed() {
+            return partial ? payloadOffset : frameEnd;
+        }
     }
 
     /** Unwrap outer game-data frame type 34 into its little-endian command id and payload. */
@@ -387,40 +435,37 @@ public final class YkaProtocol {
         }
 
         byte[] payload = reassembly.payload;
-        FrameParseResult wholePlaintext = parseCompactFrames(payload, "plaintext");
-        boolean confidentWholePlaintext = !wholePlaintext.frames.isEmpty()
-                && isPlaintextHandshake(wholePlaintext.frames.get(0).typeId, profile)
-                && wholePlaintext.error == null
-                && wholePlaintext.partial == null
-                && wholePlaintext.consumed == payload.length;
-        if (confidentWholePlaintext) {
-            return new DecodedServerStream(
-                    reassembly, "plaintext", payload.length, 0, 0, 0,
-                    wholePlaintext.frames, null, null);
-        }
-
-        List<Boundary> plaintextBoundaries = plaintextBoundaries(payload);
-        Map<Integer, Integer> prefixFrameCounts = new HashMap<>();
-        prefixFrameCounts.put(0, 0);
-        int firstKeyExchange = -1;
-        for (int index = 0; index < plaintextBoundaries.size(); index++) {
-            Boundary boundary = plaintextBoundaries.get(index);
-            prefixFrameCounts.put(boundary.end, index + 1);
-            if (firstKeyExchange < 0 && isKeyExchange(boundary.typeId, profile)) {
-                firstKeyExchange = index;
+        // Classify the plaintext prefix without retaining speculative frame payloads or
+        // per-frame metadata. Only the offsets eligible for actual probes are needed.
+        CompactFrameReader plaintextScan = new CompactFrameReader(payload, payload.length);
+        int[] boundaries = new int[MAX_MPPC_BOUNDARY_CANDIDATES];
+        int boundaryCount = payload.length == 0 ? 0 : 1;
+        int firstPrefixFrameCount = 0;
+        int plaintextFrameCount = 0;
+        boolean handshake = false;
+        boolean keyExchangeSeen = false;
+        while (plaintextScan.readNext()) {
+            plaintextFrameCount++;
+            if (plaintextFrameCount == 1) {
+                handshake = isPlaintextHandshake(plaintextScan.typeId, profile);
+            }
+            if (!keyExchangeSeen && isKeyExchange(plaintextScan.typeId, profile)) {
+                keyExchangeSeen = true;
+                boundaryCount = 0;
+                firstPrefixFrameCount = plaintextFrameCount;
+            }
+            if (plaintextScan.frameEnd < payload.length && boundaryCount <= boundaries.length) {
+                if (boundaryCount < boundaries.length) {
+                    boundaries[boundaryCount] = plaintextScan.frameEnd;
+                }
+                boundaryCount++;
             }
         }
-
-        List<Integer> candidateBoundaries = new ArrayList<>();
-        if (firstKeyExchange < 0) {
-            candidateBoundaries.add(0);
-            for (Boundary boundary : plaintextBoundaries)
-                candidateBoundaries.add(boundary.end);
-        } else {
-            for (int index = firstKeyExchange;
-                 index < plaintextBoundaries.size(); index++) {
-                candidateBoundaries.add(plaintextBoundaries.get(index).end);
-            }
+        if (handshake && plaintextScan.frameEnd == payload.length) {
+            return decodePlaintextServerStream(reassembly, plaintextFrameCount);
+        }
+        if (boundaryCount > boundaries.length) {
+            return unresolvedServerStream(reassembly, "MPPC boundary candidate budget exceeded");
         }
 
         Candidate best = null;
@@ -428,19 +473,14 @@ public final class YkaProtocol {
         long boundaryInputBudget = Math.min(
                 MAX_MPPC_BOUNDARY_INPUT * 8L,
                 (long)payload.length * MPPC_BOUNDARY_WORK_MULTIPLIER * 8L);
-        int boundaryAttempts = 0;
         boolean boundaryBudgetExceeded = false;
-        for (int boundary : candidateBoundaries) {
+        for (int index = 0; index < boundaryCount; index++) {
             checkInterrupted();
-            if (boundary >= payload.length) {
-                continue;
-            }
-            if (boundaryAttempts >= MAX_MPPC_BOUNDARY_CANDIDATES
-                    || boundaryInputBits >= boundaryInputBudget) {
+            if (boundaryInputBits >= boundaryInputBudget) {
                 boundaryBudgetExceeded = true;
                 break;
             }
-            boundaryAttempts++;
+            int boundary = boundaries[index];
             MppcResult mppc = decompressMppc(payload, boundary,
                     payload.length - boundary, MAX_MPPC_OUTPUT,
                     boundaryInputBudget - boundaryInputBits);
@@ -453,45 +493,42 @@ public final class YkaProtocol {
                 }
                 continue;
             }
-            FrameParseResult parsed = parseCompactFrames(mppc.data, "mppc");
-            if (parsed.error != null || parsed.frames.isEmpty()) {
+            CompactFrameReader probe = new CompactFrameReader(mppc.data, mppc.data.length);
+            int probeFrameCount = 0;
+            while (probe.readNext()) {
+                probeFrameCount++;
+            }
+            if (probe.error != null || probeFrameCount == 0) {
                 continue;
             }
             Candidate candidate = new Candidate(
-                    prefixFrameCounts.get(boundary) + parsed.frames.size(),
-                    mppc.blockCount, boundary, parsed.consumed);
+                    firstPrefixFrameCount + index + probeFrameCount,
+                    mppc.blockCount, boundary, probe.consumed());
             if (best == null || candidate.compareTo(best) > 0) {
                 best = candidate;
             }
         }
 
         if (boundaryBudgetExceeded) {
-            return new DecodedServerStream(
-                    reassembly, "unresolved", 0, 0, 0, 0,
-                    Collections.emptyList(), null,
-                    "MPPC boundary candidate budget exceeded");
+            return unresolvedServerStream(reassembly, "MPPC boundary candidate budget exceeded");
         }
 
         if (best == null) {
-            boolean confidentPlaintext = !wholePlaintext.frames.isEmpty()
-                    && isPlaintextHandshake(wholePlaintext.frames.get(0).typeId, profile);
-            if (payload.length != 0 && !confidentPlaintext) {
-                return new DecodedServerStream(
-                        reassembly, "unresolved", 0, 0, 0, 0,
-                        Collections.emptyList(), null,
+            if (payload.length != 0 && !handshake) {
+                return unresolvedServerStream(reassembly,
                         "unable to establish a plaintext or MPPC boundary");
             }
-            return new DecodedServerStream(
-                    reassembly, "plaintext", payload.length, 0, 0, 0,
-                    wholePlaintext.frames, wholePlaintext.partial, wholePlaintext.error);
+            return decodePlaintextServerStream(reassembly, plaintextFrameCount);
+        }
+        if (best.explainedFrames > MAX_COMPACT_FRAMES) {
+            return unresolvedServerStream(reassembly, FRAME_COUNT_LIMIT_ERROR);
         }
 
         MppcResult selectedMppc = decompressMppc(payload, best.boundary,
                 payload.length - best.boundary, MAX_MPPC_OUTPUT);
         FrameParseResult selectedParsed = parseCompactFrames(selectedMppc.data, "mppc");
 
-        FrameParseResult plaintext = parseCompactFrames(
-                Arrays.copyOfRange(payload, 0, best.boundary), "plaintext");
+        FrameParseResult plaintext = parseCompactFrames(payload, best.boundary, "plaintext");
         String decodeError = plaintext.error;
         if (plaintext.partial != null) {
             decodeError = "security boundary interrupts a plaintext frame";
@@ -520,6 +557,22 @@ public final class YkaProtocol {
                 selectedParsed.partial,
                 decodeError,
                 recoverableTrailingTruncation);
+    }
+
+    private static DecodedServerStream decodePlaintextServerStream(TcpReassembly reassembly,
+                                                                   int frameCount) {
+        if (frameCount > MAX_COMPACT_FRAMES) {
+            return unresolvedServerStream(reassembly, FRAME_COUNT_LIMIT_ERROR);
+        }
+        FrameParseResult parsed = parseCompactFrames(reassembly.payload, "plaintext");
+        return new DecodedServerStream(reassembly, "plaintext", reassembly.payload.length,
+                0, 0, 0, parsed.frames, parsed.partial, parsed.error);
+    }
+
+    private static DecodedServerStream unresolvedServerStream(TcpReassembly reassembly,
+                                                               String error) {
+        return new DecodedServerStream(reassembly, "unresolved", 0, 0, 0, 0,
+                Collections.emptyList(), null, error);
     }
 
     /**
@@ -598,30 +651,6 @@ public final class YkaProtocol {
     private static boolean isKeyExchange(long typeId,
                                          YkaCompatibilityProfile profile) {
         return profile == null ? typeId == 2 : profile.keyExchangeTypeIds.contains(typeId);
-    }
-
-    private static List<Boundary> plaintextBoundaries(byte[] data) {
-        List<Boundary> boundaries = new ArrayList<>();
-        int position = 0;
-        while (position < data.length) {
-            checkInterrupted();
-            try {
-                CompactUIntRead type = readCompactUInt(data, position);
-                CompactUIntRead length = readCompactUInt(data, type.nextOffset);
-                if (length.value > MAX_FRAME_SIZE) {
-                    break;
-                }
-                long frameEnd = (long) length.nextOffset + length.value;
-                if (frameEnd > data.length) {
-                    break;
-                }
-                boundaries.add(new Boundary((int) frameEnd, type.value));
-                position = (int) frameEnd;
-            } catch (ProtocolEndOfInputException | ProtocolDecodeException ignored) {
-                break;
-            }
-        }
-        return boundaries;
     }
 
     public static VarintRead readProtobufVarint(byte[] data, int offset) {
@@ -1498,16 +1527,6 @@ public final class YkaProtocol {
 
         public int getVarintReadCount() {
             return varintReadCount;
-        }
-    }
-
-    private static final class Boundary {
-        private final int end;
-        private final long typeId;
-
-        private Boundary(int end, long typeId) {
-            this.end = end;
-            this.typeId = typeId;
         }
     }
 

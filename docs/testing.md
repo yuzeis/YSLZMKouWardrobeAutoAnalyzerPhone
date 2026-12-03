@@ -27,12 +27,13 @@ packaging checks are not presented as a substitute:
 YKAPhone release verification runs the Standard debug and release Android
 unit-test variants, the Standard release lint/build, the Python
 codec/dictionary suites, and the HTTPS collector suite. Private PCAP fixtures
-stay outside the source tree and are exposed only for the integration gate:
+stay outside the source tree. Fixture-dependent cases skip when the private
+samples are absent. Record those skips separately when running the release gate.
 
 ```powershell
 .\gradlew.bat testStandardDebugUnitTest testStandardReleaseUnitTest
 .\gradlew.bat lintStandardRelease assembleStandardRelease
-python -m unittest tools.test_yka_c1_dictionary tools.test_yka_c1_codec4
+python -m unittest discover -s tests -p "test_c2*.py"
 python -m unittest discover -s deployment\ykaphone-pcap-collector\tests -p "test_*.py"
 ```
 

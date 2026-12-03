@@ -15,6 +15,7 @@ dist/
 .cxx/
 .yka-build/
 .yka-gradle-cache/
+.yka-test-gradle-cache/
 app/release/
 app/debug/
 app/standard/

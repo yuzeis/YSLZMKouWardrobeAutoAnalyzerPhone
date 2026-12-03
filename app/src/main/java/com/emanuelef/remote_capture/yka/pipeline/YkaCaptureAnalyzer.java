@@ -657,6 +657,73 @@ public final class YkaCaptureAnalyzer {
         }
     }
 
+    private static final class CandidateFlow {
+        final YkaTcpFlow flow;
+        final DecodedPair decoded;
+        final JsonObject evidence;
+        final boolean partial;
+        final boolean decodeFailed;
+        final boolean recoverableTrailingTruncation;
+        final boolean carriesAccountIdentity;
+        boolean fatalDecodeFailure;
+
+        CandidateFlow(YkaTcpFlow flow, DecodedPair decoded, JsonObject evidence,
+                      boolean partial, boolean decodeFailed,
+                      boolean recoverableTrailingTruncation, boolean carriesAccountIdentity) {
+            this.flow = flow;
+            this.decoded = decoded;
+            this.evidence = evidence;
+            this.partial = partial;
+            this.decodeFailed = decodeFailed;
+            this.recoverableTrailingTruncation = recoverableTrailingTruncation;
+            this.carriesAccountIdentity = carriesAccountIdentity;
+        }
+    }
+
+    private static final class WardrobeFlowSelection {
+        final int index;
+        final int packetIndex;
+        final int quality;
+
+        WardrobeFlowSelection(int index, int packetIndex, int quality) {
+            this.index = index;
+            this.packetIndex = packetIndex;
+            this.quality = quality;
+        }
+    }
+
+    // Keep exactly one TCP flow whenever wardrobe content is available. Captures often
+    // start after login, so an older connection may contain an account frame while a
+    // reconnect contains the wardrobe. Never bind or combine those separate sessions.
+    private static WardrobeFlowSelection selectWardrobeFlow(List<CandidateFlow> candidateFlows,
+                                                            PreparedCapture prepared,
+                                                            YkaCompatibilityProfile profile) {
+        int selectedIndex = -1;
+        int selectedPacketIndex = -1;
+        int selectedQuality = -1;
+        for(int index = 0; index < candidateFlows.size(); index++) {
+            checkCancelled();
+            CandidateFlow candidate = candidateFlows.get(index);
+            int wardrobeQuality = resolvedWardrobeQuality(
+                    candidate.decoded.server.getFrames(), candidate.decoded.client.getFrames(),
+                    profile, prepared.protobufParseCache(), candidate.partial,
+                    candidate.decodeFailed);
+            candidate.evidence.addProperty("wardrobe_selection_quality", wardrobeQuality);
+            int lastPacket = candidate.flow.lastPayloadPacketIndex;
+            boolean newerTie = lastPacket > selectedPacketIndex
+                    || (lastPacket == selectedPacketIndex
+                    && (selectedIndex < 0 || candidate.flow.connectionIndex
+                    > candidateFlows.get(selectedIndex).flow.connectionIndex));
+            if(wardrobeQuality >= 0 && (wardrobeQuality > selectedQuality
+                    || (wardrobeQuality == selectedQuality && newerTie))) {
+                selectedIndex = index;
+                selectedPacketIndex = lastPacket;
+                selectedQuality = wardrobeQuality;
+            }
+        }
+        return new WardrobeFlowSelection(selectedIndex, selectedPacketIndex, selectedQuality);
+    }
+
     private static JsonObject analyzePreparedInternal(PreparedCapture prepared,
                                               String poolCatalogJson,
                                               String compactCatalogJson,
@@ -668,7 +735,7 @@ public final class YkaCaptureAnalyzer {
         checkCancelled();
         prepared.requireCompatible(profile);
         List<YkaTcpFlow> observedFlows = prepared.observedFlows;
-        ArrayList<YkaTcpFlow> flows = new ArrayList<>();
+        ArrayList<CandidateFlow> candidateFlows = new ArrayList<>();
         ArrayList<YkaProtocol.CompactFrame> serverFrames = new ArrayList<>();
         ArrayList<YkaProtocol.CompactFrame> clientFrames = new ArrayList<>();
         ArrayList<List<YkaProtocol.CompactFrame>> serverFrameGroups = new ArrayList<>();
@@ -682,13 +749,7 @@ public final class YkaCaptureAnalyzer {
             checkCancelled();
             addError(decodeErrors, -1, "packet", "packet_skipped", packetError);
         }
-        ArrayList<YkaProtocol.DecodedClientStream> decodedClients = new ArrayList<>();
-        ArrayList<YkaProtocol.DecodedServerStream> decodedServers = new ArrayList<>();
-        ArrayList<Boolean> flowPartial = new ArrayList<>();
-        ArrayList<Boolean> flowDecodeFailed = new ArrayList<>();
-        ArrayList<Boolean> flowRecoverableTrailingTruncation = new ArrayList<>();
-        ArrayList<Boolean> flowCarriesAccountIdentity = new ArrayList<>();
-        ArrayList<Boolean> flowCarriesWardrobeEvidence = new ArrayList<>();
+        boolean hasIdentityBearingFlow = false;
         Set<Integer> unknownPortProbeFlows = selectUnknownPortProbeFlows(
                 observedFlows, profile);
 
@@ -711,9 +772,7 @@ public final class YkaCaptureAnalyzer {
             if(!isCandidate(observed, client, server, profile,
                     carriesWardrobeEvidence))
                 continue;
-            int index = flows.size();
             YkaTcpFlow flow = observed;
-            flows.add(flow);
             JsonObject evidence = new JsonObject();
             evidence.addProperty("stream_id", flow.connectionIndex);
             evidence.addProperty("connection_index", flow.connectionIndex);
@@ -737,8 +796,6 @@ public final class YkaCaptureAnalyzer {
             evidence.addProperty("last_payload_packet_index", flow.lastPayloadPacketIndex);
             evidence.addProperty("gap_bytes", flow.gapBytes());
             evidence.addProperty("conflict_bytes", flow.conflictBytes());
-            decodedClients.add(client);
-            decodedServers.add(server);
             boolean recoverableTrailingTruncation =
                     server.hasRecoverableTrailingTruncation();
             // PCAP capture can begin after the TCP handshake. Complete, gap-free compact
@@ -750,13 +807,9 @@ public final class YkaCaptureAnalyzer {
                     || client.getDecodeError() != null
                     || (server.getDecodeError() != null
                     && !recoverableTrailingTruncation);
-            flowPartial.add(partial);
-            flowDecodeFailed.add(failed);
-            flowRecoverableTrailingTruncation.add(recoverableTrailingTruncation);
-            flowCarriesAccountIdentity.add(
-                    hasUniqueClientAuthenticationIdentity(client.getFrames(),
-                            profile.clientAuthenticationTypeIds));
-            flowCarriesWardrobeEvidence.add(carriesWardrobeEvidence);
+            boolean carriesAccountIdentity = hasUniqueClientAuthenticationIdentity(
+                    client.getFrames(), profile.clientAuthenticationTypeIds);
+            hasIdentityBearingFlow |= carriesAccountIdentity;
             evidence.addProperty("client_frames", client.getFrames().size());
             evidence.addProperty("server_frames", server.getFrames().size());
             evidence.addProperty("client_transport", client.getTransportMode());
@@ -791,95 +844,66 @@ public final class YkaCaptureAnalyzer {
                 addError(decodeErrors, flow.connectionIndex, "server", "decode_error",
                         server.getDecodeError());
             }
+            candidateFlows.add(new CandidateFlow(flow, decoded, evidence, partial, failed,
+                    recoverableTrailingTruncation, carriesAccountIdentity));
             flowEvidence.add(evidence);
         }
 
-        // Keep exactly one TCP flow whenever wardrobe content is available. Captures often
-        // start after login, so an older connection may contain an account frame while a
-        // reconnect contains the wardrobe. Never bind or combine those separate sessions.
-        boolean hasIdentityBearingFlow = flowCarriesAccountIdentity.contains(true);
-        int selectedWardrobeFlowIndex = -1;
-        int selectedWardrobePacketIndex = -1;
-        int selectedWardrobeQuality = -1;
-        for(int index = 0; index < flows.size(); index++) {
-            checkCancelled();
-            int wardrobeQuality = resolvedWardrobeQuality(
-                    decodedServers.get(index).getFrames(),
-                    decodedClients.get(index).getFrames(), profile,
-                    prepared.protobufParseCache(), flowPartial.get(index),
-                    flowDecodeFailed.get(index));
-            boolean carriesWardrobe = wardrobeQuality >= 0;
-            flowCarriesWardrobeEvidence.set(index, carriesWardrobe);
-            flowEvidence.get(index).getAsJsonObject().addProperty(
-                    "wardrobe_selection_quality", wardrobeQuality);
-            int lastPacket = flows.get(index).lastPayloadPacketIndex;
-            boolean newerTie = lastPacket > selectedWardrobePacketIndex
-                    || (lastPacket == selectedWardrobePacketIndex
-                    && (selectedWardrobeFlowIndex < 0
-                    || flows.get(index).connectionIndex
-                    > flows.get(selectedWardrobeFlowIndex).connectionIndex));
-            if(carriesWardrobe && (wardrobeQuality > selectedWardrobeQuality
-                    || (wardrobeQuality == selectedWardrobeQuality
-                    && newerTie))) {
-                selectedWardrobeFlowIndex = index;
-                selectedWardrobePacketIndex = lastPacket;
-                selectedWardrobeQuality = wardrobeQuality;
-            }
-        }
-        boolean singleWardrobeSelection = selectedWardrobeFlowIndex >= 0;
+        WardrobeFlowSelection wardrobeSelection = selectWardrobeFlow(candidateFlows,
+                prepared, profile);
+        boolean singleWardrobeSelection = wardrobeSelection.index >= 0;
         boolean selectedWardrobeHasIdentity = singleWardrobeSelection
-                && flowCarriesAccountIdentity.get(selectedWardrobeFlowIndex);
+                && candidateFlows.get(wardrobeSelection.index).carriesAccountIdentity;
         int selectionStart = 0;
         int lastClosedDecodeError = -1;
         boolean unclosedDecodeError = false;
-        ArrayList<Boolean> fatalDecodeFailure = new ArrayList<>(flows.size());
-        for(int index = 0; index < flows.size(); index++) {
+        for(int index = 0; index < candidateFlows.size(); index++) {
             checkCancelled();
-            boolean fatal = flowDecodeFailed.get(index) && (singleWardrobeSelection
-                    ? index == selectedWardrobeFlowIndex
-                    : (flowCarriesAccountIdentity.get(index) || !hasIdentityBearingFlow));
-            fatalDecodeFailure.add(fatal);
-            if(!fatal)
+            CandidateFlow candidate = candidateFlows.get(index);
+            candidate.fatalDecodeFailure = candidate.decodeFailed && (singleWardrobeSelection
+                    ? index == wardrobeSelection.index
+                    : (candidate.carriesAccountIdentity || !hasIdentityBearingFlow));
+            if(!candidate.fatalDecodeFailure)
                 continue;
-            if(flows.get(index).finOrResetSeen)
+            if(candidate.flow.finOrResetSeen)
                 lastClosedDecodeError = index;
             else
                 unclosedDecodeError = true;
         }
         if(singleWardrobeSelection)
-            selectionStart = selectedWardrobeFlowIndex;
+            selectionStart = wardrobeSelection.index;
         else if(lastClosedDecodeError >= 0)
             selectionStart = lastClosedDecodeError + 1;
         boolean decoderFailed = unclosedDecodeError;
         boolean transportPartial = false;
         boolean selectedRecoverableTrailingTruncation = false;
         boolean selectedEvidence = false;
-        for(int index = 0; index < flows.size(); index++) {
+        for(int index = 0; index < candidateFlows.size(); index++) {
             checkCancelled();
-            JsonObject evidence = flowEvidence.get(index).getAsJsonObject();
+            CandidateFlow candidate = candidateFlows.get(index);
             boolean unusableNonIdentityFlow = hasIdentityBearingFlow
-                    && !flowCarriesAccountIdentity.get(index)
-                    && (flowDecodeFailed.get(index) || flowPartial.get(index));
+                    && !candidate.carriesAccountIdentity
+                    && (candidate.decodeFailed || candidate.partial);
             boolean selected = singleWardrobeSelection
-                    ? index == selectedWardrobeFlowIndex
+                    ? index == wardrobeSelection.index
                     : index >= selectionStart && !unusableNonIdentityFlow;
-            evidence.addProperty("selected_for_analysis", selected);
+            candidate.evidence.addProperty("selected_for_analysis", selected);
             if(!selected)
                 continue;
-            if(fatalDecodeFailure.get(index))
+            if(candidate.fatalDecodeFailure)
                 decoderFailed = true;
-            if(flowPartial.get(index))
+            if(candidate.partial)
                 transportPartial = true;
-            if(flowRecoverableTrailingTruncation.get(index))
+            if(candidate.recoverableTrailingTruncation)
                 selectedRecoverableTrailingTruncation = true;
-            YkaProtocol.DecodedClientStream client = decodedClients.get(index);
-            YkaProtocol.DecodedServerStream server = decodedServers.get(index);
+            YkaProtocol.DecodedClientStream client = candidate.decoded.client;
+            YkaProtocol.DecodedServerStream server = candidate.decoded.server;
             clientFrames.addAll(client.getFrames());
             serverFrames.addAll(server.getFrames());
             frameEvidenceTotalCount += addFrameEvidence(frameEvidence,
-                    flows.get(index).connectionIndex, "client_to_server", client.getFrames());
+                    candidate.flow.connectionIndex, "client_to_server", client.getFrames());
             frameEvidenceTotalCount += addFrameEvidence(frameEvidence,
-                    flows.get(index).connectionIndex, "server_to_client", server.getFrames());
+                    candidate.flow.connectionIndex, "server_to_client", server.getFrames());
             clientFrameGroups.add(client.getFrames());
             serverFrameGroups.add(server.getFrames());
             selectedEvidence |= !client.getFrames().isEmpty() || !server.getFrames().isEmpty();
@@ -889,7 +913,7 @@ public final class YkaCaptureAnalyzer {
         JsonObject selection = new JsonObject();
         selection.addProperty("stream_start_index", selectionStart);
         selection.addProperty("discarded_stream_count", singleWardrobeSelection
-                ? Math.max(0, flows.size() - 1) : selectionStart);
+                ? Math.max(0, candidateFlows.size() - 1) : selectionStart);
         selection.addProperty("recovered_after_closed_decode_error", lastClosedDecodeError >= 0);
         selection.addProperty("selected_evidence_present", selectedEvidence);
         selection.addProperty("selection_basis", singleWardrobeSelection
@@ -900,13 +924,13 @@ public final class YkaCaptureAnalyzer {
         selection.addProperty("selected_flow_count",
                 countSelectedFlows(flowEvidence));
         selection.addProperty("selected_last_payload_packet_index",
-                selectedWardrobePacketIndex);
-        selection.addProperty("selected_wardrobe_quality", selectedWardrobeQuality);
+                wardrobeSelection.packetIndex);
+        selection.addProperty("selected_wardrobe_quality", wardrobeSelection.quality);
         selection.addProperty("selection_order", singleWardrobeSelection
                 ? "quality_then_last_payload_packet_index"
                 : "connection_recovery_boundary");
         selection.addProperty("ignored_non_identity_decode_error_count",
-                countIgnoredDecodeFailures(flowDecodeFailed, fatalDecodeFailure));
+                countIgnoredDecodeFailures(candidateFlows));
         selection.addProperty("recoverable_trailing_truncation",
                 selectedRecoverableTrailingTruncation);
         selection.addProperty("boundary_rule",
@@ -961,7 +985,7 @@ public final class YkaCaptureAnalyzer {
                 Math.max(0, resolved.resolutions.size() - opcodeMap.size()));
         report.addProperty("observed_opcode_map_truncated",
                 resolved.resolutions.size() > opcodeMap.size());
-        JsonObject captureEvidence = captureEvidence(prepared, observedFlows, flows,
+        JsonObject captureEvidence = captureEvidence(prepared, observedFlows, candidateFlows,
                 serverFrames, clientFrames, flowEvidence, decodeErrors,
                 decodeErrorTotalCount, frameEvidence, frameEvidenceTotalCount);
         captureEvidence.addProperty("compatibility_profile_id", profile.profileId);
@@ -991,7 +1015,7 @@ public final class YkaCaptureAnalyzer {
                 profile.clientAuthenticationTypeIds);
         report.add("account_identity", accountIdentity);
 
-        if(flows.isEmpty()) {
+        if(candidateFlows.isEmpty()) {
             String reason = observedFlows.isEmpty()
                     ? "no directionally identifiable TCP flow was observed"
                     : "target protocol signature was not observed";
@@ -1247,7 +1271,7 @@ public final class YkaCaptureAnalyzer {
 
     private static JsonObject captureEvidence(PreparedCapture prepared,
                                               List<YkaTcpFlow> observedFlows,
-                                              List<YkaTcpFlow> candidateFlows,
+                                              List<CandidateFlow> candidateFlows,
                                               List<YkaProtocol.CompactFrame> serverFrames,
                                               List<YkaProtocol.CompactFrame> clientFrames,
                                                JsonArray flowEvidence,
@@ -1262,9 +1286,9 @@ public final class YkaCaptureAnalyzer {
         evidence.addProperty("sha256", prepared.captureSha256);
         evidence.addProperty("packet_count", prepared.packetCount);
         int legacyPortFlows = 0;
-        for(YkaTcpFlow flow : candidateFlows) {
+        for(CandidateFlow candidate : candidateFlows) {
             checkCancelled();
-            if(flow.serverPort == YkaProtocol.GAME_SERVICE_PORT)
+            if(candidate.flow.serverPort == YkaProtocol.GAME_SERVICE_PORT)
                 legacyPortFlows++;
         }
         evidence.addProperty("observed_tcp_flow_count", observedFlows.size());
@@ -1455,12 +1479,11 @@ public final class YkaCaptureAnalyzer {
         return count;
     }
 
-    private static int countIgnoredDecodeFailures(List<Boolean> failures,
-                                                  List<Boolean> fatalFailures) {
+    private static int countIgnoredDecodeFailures(List<CandidateFlow> candidateFlows) {
         int count = 0;
-        for(int index = 0; index < failures.size(); index++) {
+        for(CandidateFlow candidate : candidateFlows) {
             checkCancelled();
-            if(failures.get(index) && !fatalFailures.get(index))
+            if(candidate.decodeFailed && !candidate.fatalDecodeFailure)
                 count++;
         }
         return count;

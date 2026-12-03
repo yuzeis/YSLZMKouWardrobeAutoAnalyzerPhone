@@ -6,8 +6,6 @@ import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.util.Arrays;
 
 public class YkaAutoCaptureControllerTest {
     @Test public void fullSessionLimitAllows512MibOfDownloadNoise() {
@@ -49,47 +47,12 @@ public class YkaAutoCaptureControllerTest {
                 "profile", YkaAutoCaptureProcessor.SOURCE_BUILT_IN));
     }
 
-    @Test public void captureLimitCheckFailsClosedBeforeIntegerOverflow() {
-        Assert.assertFalse(YkaAutoCaptureController.wouldExceedCaptureLimit(1024, 2048));
-        Assert.assertFalse(YkaAutoCaptureController.wouldExceedCaptureLimit(
-                8 * 1024 * 1024 - 1, 1));
-        Assert.assertTrue(YkaAutoCaptureController.wouldExceedCaptureLimit(
-                8 * 1024 * 1024, 1));
-        Assert.assertTrue(YkaAutoCaptureController.wouldExceedCaptureLimit(
-                Integer.MAX_VALUE, Integer.MAX_VALUE));
-        Assert.assertTrue(YkaAutoCaptureController.wouldExceedCaptureLimit(-1, 1));
-    }
-
     @Test public void activeProfileSelectsTheCaptureLocatorPort() throws Exception {
         String profiles = new String(Files.readAllBytes(
                 Path.of("src/main/assets/yka/YKACompatibilityProfiles.json")),
                 StandardCharsets.UTF_8);
         Assert.assertEquals(9227,
                 YkaAutoCaptureController.primaryServicePort(profiles));
-    }
-
-    @Test public void captureBufferAppendsOnlyNewChunksInOrder() {
-        byte[] buffer = new byte[4];
-        int used = YkaAutoCaptureController.appendCaptureBytes(
-                buffer, 0, new byte[]{1, 2});
-        used = YkaAutoCaptureController.appendCaptureBytes(
-                buffer, used, new byte[]{3});
-        used = YkaAutoCaptureController.appendCaptureBytes(
-                buffer, used, new byte[]{4});
-        Assert.assertEquals(4, used);
-        Assert.assertArrayEquals(new byte[]{1, 2, 3, 4}, buffer);
-    }
-
-    @Test public void lateHeaderIsPrependedBeforeBufferedCaptureChunks() {
-        byte[] buffer = new byte[5];
-        int used = YkaAutoCaptureController.appendCaptureBytes(
-                buffer, 0, new byte[]{1, 2});
-        used = YkaAutoCaptureController.appendCaptureBytes(
-                buffer, used, new byte[]{3});
-        used = YkaAutoCaptureController.prependCaptureBytes(
-                buffer, used, new byte[]{9, 8});
-        Assert.assertEquals(5, used);
-        Assert.assertArrayEquals(new byte[]{9, 8, 1, 2, 3}, buffer);
     }
 
     @Test public void candidateNeedsPresenceTwoConfirmationsAndStableWindow() {
@@ -247,43 +210,5 @@ public class YkaAutoCaptureControllerTest {
                 true, true));
         Assert.assertFalse(YkaAutoCaptureController.shouldScheduleLimitAnalysis(
                 false, false));
-    }
-
-    @Test public void publishedCapturePrefixStaysStableWhileSuffixIsAppended()
-            throws Exception {
-        int prefixLength = 64 * 1024;
-        byte[] buffer = new byte[512 * 1024];
-        for(int index = 0; index < prefixLength; index++)
-            buffer[index] = (byte)(index & 0xff);
-        byte[] expectedHash = sha256(buffer, prefixLength);
-        Thread writer = new Thread(() -> {
-            int used = prefixLength;
-            byte[] chunk = new byte[1024];
-            Arrays.fill(chunk, (byte)0x5a);
-            while(used < buffer.length)
-                used = YkaAutoCaptureController.appendCaptureBytes(
-                        buffer, used, chunk);
-        });
-        writer.start();
-        while(writer.isAlive())
-            Assert.assertArrayEquals(expectedHash, sha256(buffer, prefixLength));
-        writer.join();
-        Assert.assertArrayEquals(expectedHash, sha256(buffer, prefixLength));
-    }
-
-    @Test(expected = IllegalArgumentException.class)
-    public void captureBufferRejectsOverflow() {
-        YkaAutoCaptureController.appendCaptureBytes(
-                new byte[2], 1, new byte[]{2, 3});
-    }
-
-    private static byte[] sha256(byte[] value, int length) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            digest.update(value, 0, length);
-            return digest.digest();
-        } catch(Exception error) {
-            throw new AssertionError(error);
-        }
     }
 }

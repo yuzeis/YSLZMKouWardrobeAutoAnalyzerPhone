@@ -6,7 +6,6 @@
 package com.emanuelef.remote_capture.yka.config;
 
 import android.content.Context;
-import android.util.AtomicFile;
 
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.google.gson.JsonElement;
@@ -14,9 +13,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -43,12 +39,12 @@ public final class YkaConfigDictionaryPairStore {
             "dictionary_payload_sha256"));
 
     /**
-     * Last verified pair per store directory, produced by {@link #snapshot()} or by a
-     * committed activation. Capture start reads it without taking FILE_LOCK, which the
+     * Last verified pair per store directory and the game target used to verify it.
+     * Capture start reads it without taking FILE_LOCK, which the
      * background update check and the drawer status refresh hold for long stretches
      * right after the app opens - exactly when the user taps Start.
      */
-    private static final ConcurrentHashMap<String, Snapshot> LATEST =
+    private static final ConcurrentHashMap<String, CachedSnapshot> LATEST =
             new ConcurrentHashMap<>();
 
     private final File directory;
@@ -63,17 +59,27 @@ public final class YkaConfigDictionaryPairStore {
     }
 
     public static YkaConfigDictionaryPairStore open(Context context) {
-        Context app = context.getApplicationContext();
-        return new YkaConfigDictionaryPairStore(new File(app.getFilesDir(),
-                PAIR_DIRECTORY), YkaConfigStore.open(app),
-                YkaC1DictionaryStore.open(app));
+        return open(context, YkaConfigStore.selectedPackages(context));
     }
 
-    /** Whether this process already holds a verified pair for {@link #open} stores. */
-    public static boolean hasLatest(Context context) {
-        File directory = new File(context.getApplicationContext().getFilesDir(),
-                PAIR_DIRECTORY);
-        return LATEST.containsKey(directory.getAbsolutePath());
+    public static YkaConfigDictionaryPairStore open(Context context, Set<String> selectedPackages) {
+        Context app = context.getApplicationContext();
+        YkaConfigStore.GameTarget target = YkaConfigStore.gameTarget(app, selectedPackages);
+        return new YkaConfigDictionaryPairStore(pairDirectory(app),
+                YkaConfigStore.open(app, target), YkaC1DictionaryStore.open(app));
+    }
+
+    /** Whether capture startup already has a usable snapshot for the selected target. */
+    public static boolean hasLatest(Context context, Set<String> selectedPackages) {
+        Context app = context.getApplicationContext();
+        CachedSnapshot latest = LATEST.get(pairDirectory(app).getAbsolutePath());
+        if(latest == null) return false;
+        YkaConfigStore.GameTarget target = YkaConfigStore.gameTarget(app, selectedPackages);
+        return latest.matches(target.cacheKey(), System.currentTimeMillis());
+    }
+
+    private static File pairDirectory(Context context) {
+        return new File(context.getFilesDir(), PAIR_DIRECTORY);
     }
 
     static YkaConfigDictionaryPairStore forTests(File directory,
@@ -87,7 +93,7 @@ public final class YkaConfigDictionaryPairStore {
     public Snapshot snapshot() {
         synchronized(FILE_LOCK) {
             Snapshot result = computeSnapshotLocked();
-            LATEST.put(latestKey(), result);
+            remember(result);
             return result;
         }
     }
@@ -98,8 +104,14 @@ public final class YkaConfigDictionaryPairStore {
      * complete verified pair, and activation replaces it as soon as it commits.
      */
     public Snapshot latestOrSnapshot() {
-        Snapshot latest = LATEST.get(latestKey());
-        return latest != null ? latest : snapshot();
+        CachedSnapshot latest = LATEST.get(latestKey());
+        return latest != null && latest.matches(configStore.targetKey(),
+                configStore.currentTimeMillis())
+                ? latest.snapshot : snapshot();
+    }
+
+    private void remember(Snapshot snapshot) {
+        LATEST.put(latestKey(), new CachedSnapshot(configStore.targetKey(), snapshot));
     }
 
     private String latestKey() {
@@ -124,8 +136,7 @@ public final class YkaConfigDictionaryPairStore {
             // In particular, stores left independently updated by an older
             // shell are not evidence that the two documents formed one
             // generation.
-            Snapshot builtin = pair(configStore.builtinSnapshot(),
-                    dictionaryStore.builtinSnapshot());
+            Snapshot builtin = builtinPair();
             if(builtin != null) return builtin;
             throw new IllegalStateException("no verified YKA configuration/dictionary pair");
         }
@@ -146,8 +157,7 @@ public final class YkaConfigDictionaryPairStore {
                         && dictionaryPayloadSha.equalsIgnoreCase(m.dictionaryPayloadSha))
                     return resolveRetained(m);
             }
-            Snapshot builtin = pair(configStore.builtinSnapshot(),
-                    dictionaryStore.builtinSnapshot());
+            Snapshot builtin = builtinPair();
             return builtin != null
                     && configId.equals(builtin.config.configId())
                     && configVersion == builtin.config.configVersion()
@@ -200,37 +210,26 @@ public final class YkaConfigDictionaryPairStore {
             YkaConfigBundle config = configStore.validateCandidatePairing(configBytes,
                     dictionary);
             Snapshot before = snapshot();
-            if(samePair(before, config, dictionary)) {
-                // An HTTP 200 may be byte-identical to the pair already in effect (for
-                // example the bundled assets). Publish that exact pair whenever no
-                // committed manifest exists, so a later 304 has an identity to follow.
-                // Checking only for absent files left a stale or torn manifest in
-                // place, and every later 304 then failed until the server changed.
-                if(!hasCommittedManifest()) {
-                    Manifest initial = new Manifest(nextGeneration(), config, dictionary);
-                    writeManifest(HIGHEST, initial);
-                    writeManifest(CURRENT, initial);
-                    if(resolve(initial) == null)
-                        throw new IllegalStateException(
-                                "initial YKA pair manifest could not be read back");
-                }
-                return false;
-            }
-
-            boolean configChanged = !sameConfig(before.config, config);
-            boolean dictionaryChanged = !sameDictionary(before.dictionary, dictionary);
-            // Check both anti-rollback floors before writing anything. Activating the
-            // config first and only then rejecting a stale dictionary raised the config
-            // floor above the active manifest and dropped the app back to built-in data.
-            if(configChanged && config.configVersion() <= configStore.rollbackFloor())
+            long configVersion = config.configVersion();
+            long dictionaryVersion = dictionary.dictionaryVersion();
+            long configFloor = configStore.rollbackFloor();
+            long dictionaryFloor = dictionaryStore.rollbackFloor();
+            // One or both independent stores may have accepted their documents before
+            // an interruption. Only the same retained identity may reuse a version.
+            if(configVersion < configFloor || (configVersion == configFloor
+                    && !isRetainedConfig(config)))
                 throw new IllegalArgumentException(
                         "configuration version does not advance monotonically");
-            if(dictionaryChanged
-                    && dictionary.dictionaryVersion() <= dictionaryStore.rollbackFloor())
+            if(dictionaryVersion < dictionaryFloor || (dictionaryVersion == dictionaryFloor
+                    && !isRetainedDictionary(dictionary)))
                 throw new IllegalArgumentException(
                         "C1 dictionary version does not advance monotonically");
-            if(configChanged) configStore.activateRemote(configBytes);
-            if(dictionaryChanged) dictionaryStore.activateRemote(dictionaryBytes);
+
+            boolean changed = !samePair(before, config, dictionary);
+            // An unchanged response still needs a durable active manifest for future 304s.
+            if(!changed && hasCommittedManifest()) return false;
+            if(configVersion > configFloor) configStore.activateRemote(configBytes);
+            if(dictionaryVersion > dictionaryFloor) dictionaryStore.activateRemote(dictionaryBytes);
 
             Manifest candidate = new Manifest(nextGeneration(), config, dictionary);
             // Record the anti-rollback floor before exposing the generation. If
@@ -243,9 +242,23 @@ public final class YkaConfigDictionaryPairStore {
             Snapshot activated = resolve(candidate);
             if(activated == null || !samePair(activated, config, dictionary))
                 throw new IllegalStateException("activated YKA pair could not be read back");
-            LATEST.put(latestKey(), activated);
-            return true;
+            remember(activated);
+            return changed;
         }
+    }
+
+    private boolean isRetainedConfig(YkaConfigBundle candidate) {
+        YkaConfigBundle current = configStore.remoteCurrentSnapshot();
+        if(current != null && current.configVersion() == candidate.configVersion())
+            return sameConfig(current, candidate);
+        return sameConfig(configStore.builtinSnapshot(), candidate);
+    }
+
+    private boolean isRetainedDictionary(YkaC1Dictionary candidate) {
+        YkaC1Dictionary current = dictionaryStore.remoteCurrentSnapshot();
+        if(current != null && current.dictionaryVersion() == candidate.dictionaryVersion())
+            return sameDictionary(current, candidate);
+        return sameDictionary(dictionaryStore.builtinSnapshot(), candidate);
     }
 
     /** Record success only after a complete verified pair has been accepted. */
@@ -284,11 +297,10 @@ public final class YkaConfigDictionaryPairStore {
         if(manifest == null) return null;
         // A capture may legitimately refer to the signed previous generation.
         // Anti-rollback floors apply only when selecting the active generation.
-        YkaConfigBundle config = configStore.findByIdentity(manifest.configId,
+        YkaConfigStore.ConfigMatch match = configStore.findByIdentity(manifest.configId,
                 manifest.configVersion, manifest.configPayloadSha);
-        if(config == null || config.configVersion() != manifest.configVersion
-                || !manifest.configPayloadSha.equals(config.signedPayloadSha256()))
-            return null;
+        if(match == null) return null;
+        YkaConfigBundle config = match.config;
         YkaCompactCodec.Catalog catalog = config.compactCatalog();
         if(catalog == null || manifest.catalogId != catalog.catalogIdValue()
                 || !manifest.catalogContentSha.equals(catalog.contentSha256()))
@@ -296,13 +308,18 @@ public final class YkaConfigDictionaryPairStore {
         YkaC1Dictionary dictionary = dictionaryStore.findByIdentity(
                 manifest.dictionaryId, manifest.dictionaryVersion,
                 manifest.dictionaryPayloadSha);
-        return dictionary == null ? null : pair(config, dictionary);
+        return dictionary == null ? null : pair(config, dictionary, match.bundled);
     }
 
-    private static Snapshot pair(YkaConfigBundle config, YkaC1Dictionary dictionary) {
+    private Snapshot builtinPair() {
+        return pair(configStore.builtinSnapshot(), dictionaryStore.builtinSnapshot(), true);
+    }
+
+    private static Snapshot pair(YkaConfigBundle config, YkaC1Dictionary dictionary,
+                                 boolean bundledConfig) {
         try {
             YkaConfigStore.validatePairing(config, dictionary);
-            return new Snapshot(config, dictionary);
+            return new Snapshot(config, dictionary, bundledConfig);
         } catch(RuntimeException ignored) {
             return null;
         }
@@ -314,10 +331,8 @@ public final class YkaConfigDictionaryPairStore {
     }
 
     private Manifest readManifest(String name) {
-        // AtomicFile.openRead() recovers an interrupted write on Android 5-10, where
-        // the base file can be truncated while the backup still holds the old bytes.
-        try(FileInputStream input = new AtomicFile(file(name)).openRead()) {
-            byte[] bytes = YkaConfigStore.readBounded(input, MAX_MANIFEST_BYTES);
+        try {
+            byte[] bytes = YkaConfigFiles.readAtomic(file(name), MAX_MANIFEST_BYTES);
             JsonElement parsed = JsonParser.parseString(new String(bytes,
                     StandardCharsets.UTF_8));
             if(!parsed.isJsonObject()) return null;
@@ -340,18 +355,7 @@ public final class YkaConfigDictionaryPairStore {
     private void writeManifest(String name, Manifest manifest) {
         ensureDirectory();
         byte[] bytes = manifest.toJson().getBytes(StandardCharsets.UTF_8);
-        AtomicFile atomic = new AtomicFile(file(name));
-        FileOutputStream output = null;
-        try {
-            output = atomic.startWrite();
-            output.write(bytes);
-            output.flush();
-            output.getFD().sync();
-            atomic.finishWrite(output);
-        } catch(IOException error) {
-            if(output != null) atomic.failWrite(output);
-            throw new IllegalStateException("could not atomically store YKA pair", error);
-        }
+        YkaConfigFiles.writeAtomic(file(name), bytes, "could not atomically store YKA pair");
     }
 
     private File file(String name) {
@@ -419,9 +423,7 @@ public final class YkaConfigDictionaryPairStore {
 
     private static boolean sameDictionary(YkaC1Dictionary left,
                                           YkaC1Dictionary right) {
-        return left.dictionaryVersion() == right.dictionaryVersion()
-                && left.dictionaryId().equals(right.dictionaryId())
-                && left.payloadSha().equals(right.payloadSha());
+        return left.signedPayloadSha256().equals(right.signedPayloadSha256());
     }
 
     private static boolean samePair(Snapshot left, YkaConfigBundle config,
@@ -430,15 +432,33 @@ public final class YkaConfigDictionaryPairStore {
                 && sameDictionary(left.dictionary, dictionary);
     }
 
+    private static final class CachedSnapshot {
+        private final String targetKey;
+        private final Snapshot snapshot;
+
+        private CachedSnapshot(String targetKey, Snapshot snapshot) {
+            this.targetKey = targetKey;
+            this.snapshot = snapshot;
+        }
+
+        private boolean matches(String key, long nowMillis) {
+            return targetKey.equals(key) && (snapshot.bundledConfig
+                    || YkaConfigVerifier.isCurrent(snapshot.config, nowMillis));
+        }
+    }
+
     public static final class Snapshot {
         private final YkaConfigBundle config;
         private final YkaC1Dictionary dictionary;
         private final YkaCompactCodec.Catalog catalog;
+        private final boolean bundledConfig;
 
-        private Snapshot(YkaConfigBundle config, YkaC1Dictionary dictionary) {
+        private Snapshot(YkaConfigBundle config, YkaC1Dictionary dictionary,
+                         boolean bundledConfig) {
             this.config = config;
             this.dictionary = dictionary;
             this.catalog = config.compactCatalog();
+            this.bundledConfig = bundledConfig;
         }
 
         public YkaConfigBundle config() { return config; }

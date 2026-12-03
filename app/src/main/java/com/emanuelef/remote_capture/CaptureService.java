@@ -116,6 +116,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -138,6 +140,7 @@ public class CaptureService extends VpnService implements Runnable {
     private static final long YKA_AUTO_STOP_TIMEOUT_MS = 10_000;
     private static final long YKA_ZERO_BYTE_SOFT_TIMEOUT_MS = 10_000;
     private static final long YKA_ZERO_BYTE_HARD_TIMEOUT_MS = 120_000;
+    private static final long YKA_WARDROBE_HINT_DELAY_MS = 60_000;
     private static final long[] YKA_BACKGROUND_CLIPBOARD_RETRY_DELAYS_MS = {
             150L, 350L, 750L
     };
@@ -179,6 +182,7 @@ public class CaptureService extends VpnService implements Runnable {
     private volatile boolean mYkaUploadPreparationStarted;
     private volatile AtomicBoolean mYkaPcapSealFailed = new AtomicBoolean();
     private final Object mYkaDumpBoundaryLock = new Object();
+    private final ExecutorService mYkaExportWorker = Executors.newSingleThreadExecutor();
     private volatile boolean mYkaSoundEnabledForSession;
     private volatile boolean mYkaSoundSessionActive;
     private volatile boolean mYkaFirstPacketSeen;
@@ -289,6 +293,16 @@ public class CaptureService extends VpnService implements Runnable {
             failYkaAutoCapture(failureMessage, mYkaAutoCaptureGeneration);
         else
             CaptureService.stopService();
+    };
+
+    /** Game traffic is being decoded, but no wardrobe result followed. Capture goes on. */
+    private final Runnable mYkaWardrobeHint = () -> {
+        if(mSettings == null || !mSettings.yka_capture || mYkaCaptureCompleted
+                || mYkaAutoCapture == null)
+            return;
+        YkaDiagnosticManager.putForSession(this, currentYkaDiagnosticSessionId(),
+                "traffic", "wardrobe_hint_shown", true);
+        Utils.showToastLong(this, R.string.yka_auto_capture_wardrobe_hint_message);
     };
 
     private void scheduleYkaZeroByteHardTimeout() {
@@ -586,9 +600,12 @@ public class CaptureService extends VpnService implements Runnable {
 
             String compatibilityWarning = YkaTargetApps.inspectCompatibility(this,
                     mSettings.app_filter);
-            if(compatibilityWarning != null)
+            if(compatibilityWarning != null) {
                 Log.w(CaptureService.TAG, "Continuing with target compatibility warning: "
                         + compatibilityWarning);
+                YkaDiagnosticManager.putForSession(this, currentYkaDiagnosticSessionId(),
+                        "target", "compatibility_warning", compatibilityWarning);
+            }
 
             // Enforce the privacy boundary again inside the service, not only in the UI.
             if(mSettings.dump_mode != Prefs.DumpMode.NONE
@@ -691,7 +708,7 @@ public class CaptureService extends VpnService implements Runnable {
                 // and the update check produce it right after the app opens) instead of
                 // re-verifying under FILE_LOCK, which those background tasks may hold.
                 YkaConfigDictionaryPairStore pairStore =
-                        YkaConfigDictionaryPairStore.open(this);
+                        YkaConfigDictionaryPairStore.open(this, mSettings.app_filter);
                 mYkaConfigPair = pairStore.latestOrSnapshot();
                 Map<String, Object> startup = new LinkedHashMap<>();
                 startup.put("config_snapshot_ms",
@@ -788,6 +805,11 @@ public class CaptureService extends VpnService implements Runnable {
                             @Override
                             public void onFirstYkaFrame() {
                                 observeFirstYkaFrame(generation);
+                            }
+
+                            @Override
+                            public void onDecodableRangeExceeded() {
+                                noteYkaDecodableRangeExceeded(generation);
                             }
 
                             @Override
@@ -1115,6 +1137,8 @@ public class CaptureService extends VpnService implements Runnable {
             mHandler.removeCallbacks(mYkaStopAfterCompletion);
         if(mHandler != null)
             mHandler.removeCallbacks(mYkaZeroByteWatchdog);
+        if(mHandler != null)
+            mHandler.removeCallbacks(mYkaWardrobeHint);
         mYkaBackgroundClipboardGeneration++;
         mYkaClipboardStopNotBeforeElapsedRealtime = 0L;
         mYkaAutoCaptureGeneration++;
@@ -1126,6 +1150,7 @@ public class CaptureService extends VpnService implements Runnable {
             mYkaAutoCapture = null;
         }
         mYkaConfigPair = null;
+        mYkaExportWorker.shutdown();
         // The dumper-stop worker is bounded and holds the evidence hand-off. Let it finish even
         // after the Android Service lifecycle has ended.
 
@@ -2236,6 +2261,8 @@ public class CaptureService extends VpnService implements Runnable {
             mYkaTrafficWatchdog.onYkaFrame();
         }
         mHandler.removeCallbacks(mYkaZeroByteWatchdog);
+        mHandler.removeCallbacks(mYkaWardrobeHint);
+        mHandler.postDelayed(mYkaWardrobeHint, YKA_WARDROBE_HINT_DELAY_MS);
         String diagnosticSessionId = currentYkaDiagnosticSessionId();
         mHandler.post(() -> {
             if(!mYkaFirstTargetPacketSeen) {
@@ -2248,6 +2275,18 @@ public class CaptureService extends VpnService implements Runnable {
             YkaDiagnosticManager.transitionForSession(this, diagnosticSessionId,
                     YkaDiagnosticState.FIRST_YKA_FRAME,
                     "first_complete_decoded_compact_frame");
+        });
+    }
+
+    private void noteYkaDecodableRangeExceeded(long generation) {
+        String diagnosticSessionId = currentYkaDiagnosticSessionId();
+        mHandler.post(() -> {
+            if(generation != mYkaAutoCaptureGeneration || mYkaCaptureCompleted)
+                return;
+            mHandler.removeCallbacks(mYkaWardrobeHint);
+            YkaDiagnosticManager.putForSession(this, diagnosticSessionId,
+                    "traffic", "decodable_range_exceeded", true);
+            Utils.showToastLong(this, R.string.yka_auto_capture_range_exceeded_message);
         });
     }
 
@@ -2325,29 +2364,40 @@ public class CaptureService extends VpnService implements Runnable {
 
     private void completeYkaAutoCapture(YkaAutoCaptureProcessor.Result result,
                                         long generation) {
+        final YkaConfigDictionaryPairStore.Snapshot pair;
         synchronized(mYkaDumpBoundaryLock) {
             if(generation != mYkaAutoCaptureGeneration
                     || mYkaAutoCapture == null || mYkaCaptureCompleted)
                 return;
             // Seal before clipboard/UI work: each chunk is either queued and analyzed or rejected.
             mYkaCaptureCompleted = true;
+            pair = mYkaConfigPair;
         }
         mHandler.removeCallbacks(mYkaZeroByteWatchdog);
-        if(mSettings.dump_mode == Prefs.DumpMode.TCP_EXPORTER
-                && mSettings.yka_capture) {
-            YkaUploadPreparation upload = snapshotYkaUploadPreparation();
-            YkaLocalHandoff handoff = new YkaLocalHandoff();
-            requestYkaDumperStop();
+        mHandler.removeCallbacks(mYkaWardrobeHint);
+        final String diagnosticSessionId = currentYkaDiagnosticSessionId();
+        final YkaUploadPreparation upload = mSettings.dump_mode == Prefs.DumpMode.TCP_EXPORTER
+                && mSettings.yka_capture ? snapshotYkaUploadPreparation() : null;
+        final YkaLocalHandoff handoff = upload == null ? null : new YkaLocalHandoff();
+        requestYkaDumperStop();
+        if(upload != null)
             startOnlineUploadAfterLocalHandoff(upload, result, handoff);
-            if(!mHandler.post(() -> completeYkaAutoCaptureOnMain(result, generation,
-                    upload.diagnosticSessionId, handoff)))
-                handoff.fail("LOCAL_HANDOFF_POST_FAILED: main-thread export could not start");
-        } else {
-            String diagnosticSessionId = currentYkaDiagnosticSessionId();
-            requestYkaDumperStop();
-            mHandler.post(() -> completeYkaAutoCaptureOnMain(result, generation,
-                    diagnosticSessionId, null));
-        }
+        mYkaExportWorker.execute(() -> {
+            try {
+                YkaAutoCaptureStore.PreparedArtifacts prepared =
+                        YkaAutoCaptureStore.prepareArtifacts(this, result, pair);
+                if(!mHandler.post(() -> completeYkaAutoCaptureOnMain(result, prepared,
+                        generation, diagnosticSessionId, handoff))) {
+                    prepared.close();
+                    if(handoff != null)
+                        handoff.fail("LOCAL_HANDOFF_POST_FAILED: export could not be committed");
+                }
+            } catch(IOException | RuntimeException error) {
+                if(handoff != null)
+                    handoff.fail("EXPORT_HANDOFF_FAILED: could not prepare verified result");
+                mHandler.post(() -> reportYkaExportFailure(generation, diagnosticSessionId, error));
+            }
+        });
     }
 
     private YkaUploadPreparation snapshotYkaUploadPreparation() {
@@ -2554,6 +2604,7 @@ public class CaptureService extends VpnService implements Runnable {
             mYkaCaptureCompleted = true;
         }
         mHandler.removeCallbacks(mYkaZeroByteWatchdog);
+        mHandler.removeCallbacks(mYkaWardrobeHint);
         String diagnosticSessionId = currentYkaDiagnosticSessionId();
         YkaDiagnosticManager.failForSession(this, diagnosticSessionId,
                 "AUTO_ANALYSIS_FAILED", reason, null);
@@ -2582,6 +2633,8 @@ public class CaptureService extends VpnService implements Runnable {
     }
 
     private static int ykaCaptureFailureMessage(String reason) {
+        if(reason != null && reason.startsWith(YkaAutoCaptureController.FAILURE_ANALYSIS_INPUT_LOST))
+            return R.string.yka_auto_capture_input_lost_message;
         if(reason != null && reason.startsWith(
                 YkaAutoCaptureController.FAILURE_ACCOUNT_IDENTITY_MISSING))
             return R.string.yka_auto_capture_identity_missing_message;
@@ -2592,20 +2645,40 @@ public class CaptureService extends VpnService implements Runnable {
     }
 
     private void completeYkaAutoCaptureOnMain(YkaAutoCaptureProcessor.Result result,
+                                              YkaAutoCaptureStore.PreparedArtifacts prepared,
                                               long generation,
                                               String diagnosticSessionId,
                                               @Nullable YkaLocalHandoff handoff) {
         if(generation != mYkaAutoCaptureGeneration || mYkaAutoCapture == null) {
+            prepared.close();
             if(handoff != null)
                 handoff.fail("LOCAL_HANDOFF_CANCELLED: capture service ended before export");
+            reportYkaExportCancelled(diagnosticSessionId);
+            return;
+        }
+
+        final YkaAutoCaptureStore.VerifiedArtifacts persisted;
+        try (YkaAutoCaptureStore.PreparedArtifacts ignored = prepared) {
+            persisted = prepared.commit();
+        } catch(Exception error) {
+            // Nothing was published: the previous result is still the latest one.
+            if(handoff != null)
+                handoff.fail("EXPORT_HANDOFF_FAILED: Could not persist or verify the canonical JSON");
+            reportYkaExportFailure(generation, diagnosticSessionId, error);
             return;
         }
 
         try {
-            YkaAutoCaptureStore.saveArtifacts(this, result);
-            YkaAutoCaptureStore.VerifiedArtifacts persisted =
-                    YkaAutoCaptureStore.readVerifiedArtifacts(this);
-            YkaAutoCaptureStore.markSuccess(this, mPcapFname);
+            YkaAutoCaptureStore.markSuccess(this, mPcapFname, persisted);
+        } catch(IOException error) {
+            // The verified result is already the latest one. Only the reminder shown the
+            // next time the app opens could not be recorded, so this stays a success.
+            Log.w(TAG, "Could not record the automatic capture success prompt: " + error);
+            YkaDiagnosticManager.putForSession(this, diagnosticSessionId,
+                    "analysis", "success_prompt_not_recorded", true);
+        }
+
+        try {
             if(!startYkaBackgroundClipboardHandoff(persisted.canonicalJson))
                 Log.w(TAG, "Background clipboard write was unavailable; "
                         + "MainActivity will retry in the foreground");
@@ -2619,20 +2692,9 @@ public class CaptureService extends VpnService implements Runnable {
             YkaDiagnosticManager.transitionForSession(this, diagnosticSessionId,
                     YkaDiagnosticState.EXPORTED,
                     "canonical_json_persisted_and_verified");
-        } catch(Exception error) {
-            YkaAutoCaptureStore.clearSessionFlags(this);
-            Log.e(TAG, "Could not finish automatic capture handoff: " + error);
-            YkaDiagnosticManager.failForSession(this, diagnosticSessionId,
-                    "EXPORT_HANDOFF_FAILED",
-                    "Could not persist or verify the canonical JSON", error);
-            if(handoff != null)
-                handoff.fail("EXPORT_HANDOFF_FAILED: Could not persist or verify the canonical JSON");
-            finishYkaAutoAnalysis(generation);
-            Utils.showToastLong(this, R.string.yka_auto_capture_failure_message);
-            showYkaCaptureFailureNotification(
-                    R.string.yka_auto_capture_failure_message);
-            mYkaStopAfterCompletion.run();
-            return;
+        } catch(RuntimeException error) {
+            // Clipboard and diagnostics are conveniences around a result that is saved.
+            Log.w(TAG, "Automatic capture follow-up step failed: " + error);
         }
 
         if(handoff != null && !handoff.succeed()) {
@@ -2655,6 +2717,29 @@ public class CaptureService extends VpnService implements Runnable {
             mHandler.postDelayed(mYkaStopAfterCompletion, YKA_AUTO_STOP_TIMEOUT_MS);
         else
             mYkaStopAfterCompletion.run();
+    }
+
+    /**
+     * A verified result was ready, but this capture had already been stopped or replaced.
+     * The result is not published. When no newer capture owns the screen, say so instead
+     * of ending without any message.
+     */
+    private void reportYkaExportCancelled(String diagnosticSessionId) {
+        YkaDiagnosticManager.failForSession(this, diagnosticSessionId, "EXPORT_CANCELLED",
+                "Capture stopped before the verified result was published", null);
+        if(mYkaAutoCapture != null)
+            return;
+        Utils.showToastLong(this, R.string.yka_auto_capture_cancelled_message);
+        showYkaCaptureFailureNotification(R.string.yka_auto_capture_cancelled_message);
+    }
+
+    private void reportYkaExportFailure(long generation, String diagnosticSessionId, Exception error) {
+        if(generation != mYkaAutoCaptureGeneration || mYkaAutoCapture == null)
+            return;
+        Log.e(TAG, "Could not finish automatic capture handoff: " + error);
+        YkaDiagnosticManager.failForSession(this, diagnosticSessionId, "EXPORT_HANDOFF_FAILED",
+                "Could not persist or verify the canonical JSON", error);
+        completeYkaAutoCaptureFailureOnMain("EXPORT_HANDOFF_FAILED", generation);
     }
 
     private void finishYkaAutoAnalysis(long generation) {

@@ -394,6 +394,30 @@ public class YkaProtocolTest {
         assertNull(mixed.getDecodeError());
     }
 
+    @Test
+    public void lateKeyExchangeStartsCandidateSearchAfterThePlaintextPrefix() {
+        int prefixFrames = YkaProtocol.MAX_MPPC_BOUNDARY_CANDIDATES + 4;
+        byte[] keyExchangeAndBody = hex("020022017af000");
+        int keyExchangeOffset = prefixFrames * 2;
+        byte[] payload = new byte[keyExchangeOffset + keyExchangeAndBody.length];
+        payload[0] = 1;
+        for (int index = 1; index < prefixFrames; index++) {
+            payload[index * 2] = 3;
+        }
+        System.arraycopy(keyExchangeAndBody, 0, payload, keyExchangeOffset,
+                keyExchangeAndBody.length);
+
+        DecodedServerStream result = YkaProtocol.decodeServerStream(stream(payload, 0, 0));
+
+        assertEquals("plaintext+mppc", result.getTransportMode());
+        assertEquals(keyExchangeOffset + 2, result.getPlaintextBytes());
+        assertEquals(prefixFrames + 2, result.getFrames().size());
+        assertFrame(result.getFrames().get(prefixFrames), keyExchangeOffset, 2, 0,
+                "", "plaintext");
+        assertFrame(result.getFrames().get(prefixFrames + 1), 0, 34, 1, "7a", "mppc");
+        assertNull(result.getDecodeError());
+    }
+
     private static long referenceBits(byte[] data, int offset, int count) {
         long value = 0;
         for(int index = 0; index < count; index++) {

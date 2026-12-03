@@ -1,5 +1,7 @@
 package com.emanuelef.remote_capture.yka.compat;
 
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticState;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -31,9 +33,9 @@ public final class YkaCompatSnapshot {
     public final int targetUid;
     public final long availableMemoryBytes;
     public final long availableStorageBytes;
-    public final YkaCompatStage stage;
+    public final YkaDiagnosticState stage;
     public final String failureType;
-    public final YkaCompatStage failureFromStage;
+    public final YkaDiagnosticState failureFromStage;
 
     private YkaCompatSnapshot(Builder b) {
         sdkInt = b.sdkInt;
@@ -117,9 +119,9 @@ public final class YkaCompatSnapshot {
         private int targetUid = -1;
         private long availableMemoryBytes = -1L;
         private long availableStorageBytes = -1L;
-        private YkaCompatStage stage = YkaCompatStage.START_REQUESTED;
+        private YkaDiagnosticState stage = YkaDiagnosticState.START_REQUESTED;
         private String failureType = "";
-        private YkaCompatStage failureFromStage;
+        private YkaDiagnosticState failureFromStage;
 
         public Builder() { }
 
@@ -173,11 +175,11 @@ public final class YkaCompatSnapshot {
         public Builder targetUid(int value) { targetUid = value; return this; }
         public Builder availableMemoryBytes(long value) { availableMemoryBytes = value; return this; }
         public Builder availableStorageBytes(long value) { availableStorageBytes = value; return this; }
-        public Builder stage(YkaCompatStage value) { stage = value == null ? YkaCompatStage.START_REQUESTED : value; return this; }
-        public Builder failure(String type, YkaCompatStage fromStage) {
+        public Builder stage(YkaDiagnosticState value) { stage = value == null ? YkaDiagnosticState.START_REQUESTED : value; return this; }
+        public Builder failure(String type, YkaDiagnosticState fromStage) {
             failureType = type == null ? "" : type;
             failureFromStage = fromStage;
-            stage = YkaCompatStage.FAILED;
+            stage = YkaDiagnosticState.FAILED;
             return this;
         }
         public YkaCompatSnapshot build() { return new YkaCompatSnapshot(this); }

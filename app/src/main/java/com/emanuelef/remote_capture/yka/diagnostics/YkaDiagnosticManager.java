@@ -20,7 +20,6 @@ import com.emanuelef.remote_capture.model.CaptureSettings;
 import com.emanuelef.remote_capture.yka.compat.YkaCompatDiagnosis;
 import com.emanuelef.remote_capture.yka.compat.YkaCompatFailure;
 import com.emanuelef.remote_capture.yka.compat.YkaCompatSnapshot;
-import com.emanuelef.remote_capture.yka.compat.YkaCompatStage;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -92,7 +91,7 @@ public final class YkaDiagnosticManager {
             }
             updateCompatForStateLocked(state);
             persistCompatibilityLocked(detail);
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -106,7 +105,7 @@ public final class YkaDiagnosticManager {
                     .build();
             persistCompatibilityLocked(prepareFailed
                     ? "vpn_prepare_failed" : (prepared ? "vpn_prepared" : "vpn_permission_pending"));
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -118,7 +117,7 @@ public final class YkaDiagnosticManager {
                     .alwaysOn(enabled, lockdown)
                     .build();
             persistCompatibilityLocked(enabled ? "always_on_detected" : "always_on_disabled");
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -130,7 +129,7 @@ public final class YkaDiagnosticManager {
                     .nativeLoaded(loaded)
                     .build();
             persistCompatibilityLocked(loaded ? "native_library_loaded" : "native_library_missing");
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -145,7 +144,7 @@ public final class YkaDiagnosticManager {
             current.put("capture", "packages_for_selected_uid",
                     packagesForUid == null ? new String[0] : packagesForUid);
             persistCompatibilityLocked(uid >= 0 ? "target_uid_resolved" : "target_uid_missing");
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -158,7 +157,7 @@ public final class YkaDiagnosticManager {
             current.put("target", "package", packageName == null ? "" : packageName);
             current.put("target", "label", label == null ? "" : label);
             current.put("target", "version_code", versionCode);
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -167,7 +166,7 @@ public final class YkaDiagnosticManager {
             ensure(context);
             if(current == null || currentCompat == null) return;
             persistCompatibilityLocked(detail);
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -180,7 +179,7 @@ public final class YkaDiagnosticManager {
                     || currentCompat == null)
                 return false;
             persistCompatibilityLocked(detail);
-            repository.add(current);
+            repository.update(current);
             return true;
         }
     }
@@ -213,7 +212,7 @@ public final class YkaDiagnosticManager {
             ensure(context);
             if(current == null) return;
             current.put(section, field, value);
-            repository.add(current);
+            repository.update(current);
         }
     }
 
@@ -224,7 +223,7 @@ public final class YkaDiagnosticManager {
             YkaDiagnosticSession target = findSessionLocked(sessionId);
             if(target == null) return false;
             target.put(section, field, value);
-            persistSessionLocked(target);
+            repository.update(target);
             return true;
         }
     }
@@ -238,7 +237,7 @@ public final class YkaDiagnosticManager {
             if(target == null) return false;
             for(Map.Entry<String, ?> entry : values.entrySet())
                 target.put(section, entry.getKey(), entry.getValue());
-            persistSessionLocked(target);
+            repository.update(target);
             return true;
         }
     }
@@ -259,7 +258,7 @@ public final class YkaDiagnosticManager {
                 updateCompatForStateLocked(state);
                 persistCompatibilityLocked(detail);
             }
-            persistSessionLocked(target);
+            repository.update(target);
             return true;
         }
     }
@@ -313,7 +312,7 @@ public final class YkaDiagnosticManager {
                                             String message, Throwable error) {
         if(target == current && target.getState() != YkaDiagnosticState.EXPORTED
                 && currentCompat != null
-                && currentCompat.stage != YkaCompatStage.FAILED) {
+                && currentCompat.stage != YkaDiagnosticState.FAILED) {
             currentCompat = markFailedSnapshot(currentCompat, type);
         }
         String stack = error == null ? "" : stackTrace(error);
@@ -330,7 +329,7 @@ public final class YkaDiagnosticManager {
         }
         if(target == current) persistCompatibilityLocked(type);
         target.put("runtime", "app_log_tail", readLogTail(application));
-        persistSessionLocked(target);
+        repository.update(target);
     }
 
     private static void recordTrafficStatsLocked(YkaDiagnosticSession target,
@@ -345,12 +344,7 @@ public final class YkaDiagnosticManager {
         target.put("traffic", "connections_total", stats.tot_conns);
         target.put("traffic", "connections_active", stats.active_conns);
         target.put("traffic", "final_sample", finalSample);
-        persistSessionLocked(target);
-    }
-
-    private static void persistSessionLocked(YkaDiagnosticSession target) {
-        if(target == current) repository.add(target);
-        else repository.update(target);
+        repository.update(target);
     }
 
     private static void ensure(Context context) {
@@ -377,7 +371,7 @@ public final class YkaDiagnosticManager {
         if(currentCompat == null || state == YkaDiagnosticState.FAILED)
             return;
         YkaCompatSnapshot.Builder builder = new YkaCompatSnapshot.Builder(currentCompat)
-                .stage(YkaCompatStage.valueOf(state.name()));
+                .stage(state);
         switch(state) {
             case TUN_ESTABLISHED:
                 builder.tunEstablished(true);
@@ -403,7 +397,7 @@ public final class YkaDiagnosticManager {
     static YkaCompatSnapshot markFailedSnapshot(YkaCompatSnapshot snapshot, String type) {
         if(snapshot == null)
             return null;
-        YkaCompatStage fromStage = snapshot.stage == YkaCompatStage.FAILED
+        YkaDiagnosticState fromStage = snapshot.stage == YkaDiagnosticState.FAILED
                 ? snapshot.failureFromStage : snapshot.stage;
         return new YkaCompatSnapshot.Builder(snapshot)
                 .failure(type, fromStage)
@@ -443,7 +437,7 @@ public final class YkaDiagnosticManager {
                 .batteryOptimizationIgnored(batteryOptimizationIgnored)
                 .availableMemoryBytes(availableMemory)
                 .availableStorageBytes(safeAvailableStorage(context))
-                .stage(YkaCompatStage.START_REQUESTED)
+                .stage(YkaDiagnosticState.START_REQUESTED)
                 .build();
     }
 
@@ -456,7 +450,7 @@ public final class YkaDiagnosticManager {
                 .model(Build.MODEL)
                 .buildFingerprint(Build.FINGERPRINT)
                 .primaryAbi(primaryAbi)
-                .stage(YkaCompatStage.START_REQUESTED)
+                .stage(YkaDiagnosticState.START_REQUESTED)
                 .build();
     }
 

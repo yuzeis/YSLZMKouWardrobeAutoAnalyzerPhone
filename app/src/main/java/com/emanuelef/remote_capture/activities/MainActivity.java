@@ -136,6 +136,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private AlertDialog mYkaAutoSuccessDialog;
     private AlertDialog mYkaUploadReceiptDialog;
     private boolean mYkaAutoClipboardConfirmed;
+    private boolean mYkaResultUiActive;
+    private boolean mYkaPendingRead;
+    private long mYkaResultRequest;
     private TextView mYkaDictionaryStatus;
     private final YkaConfigUpdater.Listener mYkaUpdateListener = this::refreshYkaDictionaryStatus;
     // Verifying the config/dictionary pair takes hundreds of ms and shares a file lock
@@ -383,6 +386,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     @Override
     protected void onResume() {
         super.onResume();
+        mYkaResultUiActive = true;
 
         if(mNavView != null) {
             Menu navMenu = mNavView.getMenu();
@@ -404,6 +408,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
     @Override
     protected void onPause() {
+        mYkaResultUiActive = false;
+        mYkaResultRequest++;
+        mYkaPendingRead = false;
         YkaConfigUpdater.clearListener(mYkaUpdateListener);
         super.onPause();
     }
@@ -1038,11 +1045,14 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         if (PCAPdroid.getInstance().isDecryptingPcap())
             settings.full_payload = true;
 
-        if(input_pcap_path == null)
+        if(input_pcap_path == null) {
+            mYkaResultRequest++;
+            mYkaPendingRead = false;
             YkaAutoCaptureStore.clearSessionFlags(this);
+        }
         if(input_pcap_path == null)
             settings.yka_diagnostic_session_id = YkaDiagnosticManager.start(this, settings);
-        if(input_pcap_path == null && !YkaConfigDictionaryPairStore.hasLatest(this)) {
+        if(input_pcap_path == null && !YkaConfigDictionaryPairStore.hasLatest(this, settings.app_filter)) {
             // CaptureService needs a verified config pair in onStartCommand (main thread).
             // If this process has not verified one yet, verify it on the worker while the
             // UI shows "starting", instead of freezing the UI for seconds in the service.
@@ -1051,7 +1061,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             try {
                 mYkaStatusExecutor.execute(() -> {
                     try {
-                        YkaConfigDictionaryPairStore.open(appContext).latestOrSnapshot();
+                        YkaConfigDictionaryPairStore.open(appContext, settings.app_filter).latestOrSnapshot();
                     } catch(RuntimeException ignored) {
                         // CaptureService reports the failure when it retries.
                     }
@@ -1069,79 +1079,80 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         mCapHelper.startCapture(settings);
     }
 
-    static boolean isYkaUploadConsentValid(Prefs.DumpMode dumpMode,
-                                            long acceptedAtEpochMs,
-                                            String consentedPrimaryHost,
-                                            int consentedPrimaryPort,
-                                            String consentedFallbackHost,
-                                            int consentedFallbackPort,
-                                            int disclosureVersion,
-                                            String actualPrimaryHost,
-                                            int actualPrimaryPort,
-                                            String actualFallbackHost,
-                                            int actualFallbackPort) {
-        return YkaUploadConsent.isGrantValid(dumpMode, acceptedAtEpochMs,
-                consentedPrimaryHost, consentedPrimaryPort,
-                consentedFallbackHost, consentedFallbackPort,
-                disclosureVersion, actualPrimaryHost, actualPrimaryPort,
-                actualFallbackHost, actualFallbackPort);
-    }
-
     private void openLatestYkaExport() {
-        Intent intent;
-        try {
-            YkaAutoCaptureStore.VerifiedArtifacts verified =
-                    YkaAutoCaptureStore.readVerifiedArtifacts(this);
-            intent = YkaExportActivity.createIntent(this, verified.canonicalJson,
-                    getString(R.string.yka_auto_capture_source), verified.warnings,
-                    verified.accountId, verified.configId,
-                    verified.configVersion, verified.configPayloadSha256,
-                    verified.dictionaryId, verified.dictionaryVersion,
-                    verified.dictionaryPayloadSha256);
-        } catch(IOException error) {
-            Log.d(TAG, "No verified automatic capture available for export: " + error);
-            intent = new Intent(this, YkaExportActivity.class);
-        }
-        startActivity(intent);
+        readYkaResult(false);
     }
 
     private void showPendingYkaAutoCaptureSuccess() {
-        if(!YkaAutoCaptureStore.isPending(this)
+        if(!mYkaResultUiActive || mYkaPendingRead || !YkaAutoCaptureStore.isPending(this)
                 || (mYkaAutoSuccessDialog != null
                 && mYkaAutoSuccessDialog.isShowing()))
             return;
+        readYkaResult(true);
+    }
 
-        YkaAutoCaptureStore.VerifiedArtifacts verified;
-        try {
-            verified = YkaAutoCaptureStore.readVerifiedArtifacts(this);
-        } catch(IOException error) {
-            Log.e(TAG, "Automatic capture handoff verification failed: " + error);
-            YkaAutoCaptureStore.clearSessionFlags(this);
-            Utils.showToastLong(this, R.string.yka_auto_capture_failure_message);
-            return;
-        }
-        String canonical = verified.canonicalJson;
-        ArrayList<String> warnings = verified.warnings;
-        String accountId = verified.accountId;
+    private void readYkaResult(boolean pendingDialog) {
+        long request = ++mYkaResultRequest;
+        mYkaPendingRead = pendingDialog;
+        long completedAt = YkaAutoCaptureStore.completedAt(this);
+        mYkaStatusExecutor.execute(() -> {
+            YkaAutoCaptureStore.VerifiedArtifacts result = null;
+            try {
+                result = YkaAutoCaptureStore.readVerifiedArtifacts(this);
+            } catch(IOException error) {
+                Log.d(TAG, "Automatic capture result unavailable: " + error);
+            }
+            final YkaAutoCaptureStore.VerifiedArtifacts verified = result;
+            runOnUiThread(() -> {
+                if(request != mYkaResultRequest || !mYkaResultUiActive || isFinishing() || isDestroyed())
+                    return;
+                mYkaPendingRead = false;
+                if(completedAt != YkaAutoCaptureStore.completedAt(this)) {
+                    if(pendingDialog) showPendingYkaAutoCaptureSuccess();
+                    else openLatestYkaExport();
+                    return;
+                }
+                if(!pendingDialog) {
+                    startActivity(verified == null ? new Intent(this, YkaExportActivity.class)
+                            : intentForYkaExport(verified));
+                } else if(YkaAutoCaptureStore.isPending(this)) {
+                    // The prompt names the result it was recorded for. A different
+                    // result on disk means that one was lost; never show it as new.
+                    if(YkaAutoCaptureStore.isPendingFor(this, verified))
+                        showVerifiedYkaAutoCapture(verified, completedAt);
+                    else {
+                        YkaAutoCaptureStore.clearSessionFlags(this);
+                        Utils.showToastLong(this, R.string.yka_auto_capture_failure_message);
+                        showPendingYkaUploadReceipt();
+                    }
+                }
+            });
+        });
+    }
+
+    private Intent intentForYkaExport(YkaAutoCaptureStore.VerifiedArtifacts result) {
+        return YkaExportActivity.createIntent(this, result.canonicalJson,
+                getString(R.string.yka_auto_capture_source), result.warnings, result.accountId,
+                result.configId, result.configVersion, result.configPayloadSha256,
+                result.dictionaryId, result.dictionaryVersion, result.dictionaryPayloadSha256);
+    }
+
+    private void acknowledgeYkaResult(long completedAt) {
+        if(completedAt == YkaAutoCaptureStore.completedAt(this))
+            YkaAutoCaptureStore.acknowledge(this);
+    }
+
+    private void showVerifiedYkaAutoCapture(YkaAutoCaptureStore.VerifiedArtifacts verified,
+                                            long completedAt) {
         mYkaAutoClipboardConfirmed = false;
-        String message = buildYkaAutoCaptureSuccessMessage(
-                verified, false);
-        final String exportJson = canonical;
-        final ArrayList<String> exportWarnings = warnings;
-        final String exportAccountId = accountId;
-        final String exportConfigId = verified.configId;
-        final long exportConfigVersion = verified.configVersion;
-        final String exportConfigSha = verified.configPayloadSha256;
-        final String exportDictionaryId = verified.dictionaryId;
-        final long exportDictionaryVersion = verified.dictionaryVersion;
-        final String exportDictionarySha = verified.dictionaryPayloadSha256;
+        String message = buildYkaAutoCaptureSuccessMessage(verified, false);
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
                 .setTitle(R.string.yka_auto_capture_success_title)
                 .setMessage(message)
                 .setNegativeButton(R.string.ok, (dialog, whichButton) -> {
                     if(shouldAcknowledgeYkaDialogOnCancel(
                             mYkaAutoClipboardConfirmed))
-                        YkaAutoCaptureStore.acknowledge(this);
+                        acknowledgeYkaResult(completedAt);
                     else
                         Log.w(TAG, "Keeping automatic capture pending after "
                                 + "an unconfirmed clipboard dialog was closed");
@@ -1150,29 +1161,24 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 .setOnCancelListener(dialog -> {
                     if(shouldAcknowledgeYkaDialogOnCancel(
                             mYkaAutoClipboardConfirmed))
-                        YkaAutoCaptureStore.acknowledge(this);
+                        acknowledgeYkaResult(completedAt);
                     else
                         Log.w(TAG, "Keeping automatic capture pending after "
                                 + "an unconfirmed clipboard dialog was cancelled");
                 });
-        if(exportJson != null) {
-            builder.setPositiveButton(R.string.yka_auto_capture_view_code,
-                    (dialog, whichButton) -> {
-                        YkaAutoCaptureStore.acknowledge(this);
-                        startActivity(YkaExportActivity.createIntent(this, exportJson,
-                                getString(R.string.yka_auto_capture_source), exportWarnings,
-                                exportAccountId, exportConfigId,
-                                exportConfigVersion, exportConfigSha,
-                                exportDictionaryId, exportDictionaryVersion,
-                                exportDictionarySha));
-                    });
-        }
+        builder.setPositiveButton(R.string.yka_auto_capture_view_code, (dialog, whichButton) -> {
+            acknowledgeYkaResult(completedAt);
+            startActivity(intentForYkaExport(verified));
+        });
         mYkaAutoSuccessDialog = builder.create();
         mYkaAutoSuccessDialog.setOnDismissListener(dialog -> {
             cancelYkaClipboardHandoff();
             detachYkaClipboardFocusListener();
             mYkaAutoSuccessDialog = null;
-            showPendingYkaUploadReceipt();
+            if(mYkaResultUiActive && completedAt != YkaAutoCaptureStore.completedAt(this))
+                showPendingYkaAutoCaptureSuccess();
+            else if(mYkaResultUiActive)
+                showPendingYkaUploadReceipt();
         });
         mYkaAutoSuccessDialog.show();
         mYkaAutoSuccessDialog.getButton(AlertDialog.BUTTON_NEUTRAL)
@@ -1182,7 +1188,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void showPendingYkaUploadReceipt() {
-        if(isFinishing() || isDestroyed()
+        if(isFinishing() || isDestroyed() || mYkaPendingRead
                 || (mYkaAutoSuccessDialog != null
                 && mYkaAutoSuccessDialog.isShowing())
                 || (mYkaUploadReceiptDialog != null

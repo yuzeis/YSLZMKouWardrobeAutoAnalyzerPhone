@@ -5,11 +5,13 @@
  */
 package com.emanuelef.remote_capture.yka.export;
 
+import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.AtomicFile;
 import android.widget.ImageView;
 import android.widget.EditText;
 import android.widget.TextView;
@@ -19,17 +21,25 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.lifecycle.AndroidViewModel;
+import androidx.lifecycle.MutableLiveData;
+import androidx.lifecycle.ViewModelProvider;
 
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
+import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
 import com.google.android.material.button.MaterialButtonToggleGroup;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonArray;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -38,6 +48,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -95,6 +106,11 @@ public final class YkaExportActivity extends AppCompatActivity {
     }
 
     private static final int MAX_QR_UTF8_BYTES = 2800;
+    private static final String STATE_IMPORT_KEY = "export.import_key";
+    private static final String STATE_IMPORT_URI = "export.import_uri";
+    private static final String STATE_FORMAT = "export.format";
+    private static final String STATE_SAVE_FORMAT = "export.save_format";
+    private static final String STATE_SAVE_URI = "export.save_uri";
     private final ExecutorService mWorker = Executors.newSingleThreadExecutor();
     private final ActivityResultLauncher<String[]> mOpenJson = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), this::loadJson);
@@ -111,9 +127,11 @@ public final class YkaExportActivity extends AppCompatActivity {
     private String mReadyStatus = "";
     private ArrayList<String> mWarnings = new ArrayList<>();
     private String mAccountId = "";
-    private String mC1UnavailableReason = "";
-    private YkaCompactCodec.Catalog mCatalog;
-    private YkaC1Dictionary mDictionary;
+    private String mDisplayedInput = "";
+    private InputSession mInputSession;
+    private int mImportGeneration;
+    private String mSaveFormat;
+    private Uri mSaveUri;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
@@ -127,6 +145,12 @@ public final class YkaExportActivity extends AppCompatActivity {
         mInput = findViewById(R.id.yka_export_input);
         MaterialButtonToggleGroup formats = findViewById(R.id.yka_export_format);
         formats.check(R.id.yka_export_format_json);
+        if(savedInstanceState != null) {
+            mSelectedFormat = savedInstanceState.getString(STATE_FORMAT, "JSON");
+            mSaveFormat = savedInstanceState.getString(STATE_SAVE_FORMAT);
+            String saveUri = savedInstanceState.getString(STATE_SAVE_URI);
+            mSaveUri = saveUri == null ? null : Uri.parse(saveUri);
+        }
         formats.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
             if(!isChecked)
                 return;
@@ -139,38 +163,59 @@ public final class YkaExportActivity extends AppCompatActivity {
         findViewById(R.id.yka_export_paste).setOnClickListener(view -> importClipboard());
         findViewById(R.id.yka_export_copy).setOnClickListener(view -> copyCode());
         findViewById(R.id.yka_export_save).setOnClickListener(view -> {
-            if(requireCode())
-                mSaveCode.launch("YKAPhone-" + mSelectedFormat + ".txt");
+            if(requireCode()) {
+                mSaveFormat = mSelectedFormat;
+                mSaveCode.launch("YKAPhone-" + mSaveFormat + ".txt");
+            }
         });
         findViewById(R.id.yka_export_share).setOnClickListener(view -> shareCode());
         findViewById(R.id.yka_export_qr).setOnClickListener(view -> showQr());
 
-        findViewById(R.id.yka_export_open).setEnabled(false);
+        setImportEnabled(false);
         setC2FormatEnabled(false);
         setActionsEnabled(false);
         mStatus.setText(R.string.yka_export_initializing);
 
-        String initialJson = getIntent().getStringExtra(EXTRA_CANONICAL_JSON);
-        String initialSource = getIntent().getStringExtra(EXTRA_SOURCE_NAME);
-        ArrayList<String> initialWarnings =
-                getIntent().getStringArrayListExtra(EXTRA_WARNINGS);
-        if(initialWarnings != null)
-            mWarnings = initialWarnings;
-        String initialAccountId = getIntent().getStringExtra(EXTRA_ACCOUNT_ID);
-        String initialConfigId = getIntent().getStringExtra(EXTRA_CONFIG_ID);
-        long initialConfigVersion = getIntent().getLongExtra(
-                EXTRA_CONFIG_VERSION, 0);
-        String initialConfigSha = getIntent().getStringExtra(EXTRA_CONFIG_PAYLOAD_SHA256);
-        String initialDictionaryId = getIntent().getStringExtra(EXTRA_DICTIONARY_ID);
-        long initialDictionaryVersion = getIntent().getLongExtra(EXTRA_DICTIONARY_VERSION, 0);
-        String initialDictionarySha = getIntent().getStringExtra(EXTRA_DICTIONARY_PAYLOAD_SHA256);
-        if(initialAccountId != null)
-            mAccountId = initialAccountId;
-        if(initialJson != null && !initialJson.isBlank())
-            mInput.setText(initialJson);
-        mWorker.execute(() -> initializeCatalog(initialJson, initialSource,
-                initialConfigId, initialConfigVersion, initialConfigSha,
-                initialDictionaryId, initialDictionaryVersion, initialDictionarySha));
+        mInputSession = new ViewModelProvider(this).get(InputSession.class);
+        if(savedInstanceState != null) {
+            String inputUri = savedInstanceState.getString(STATE_IMPORT_URI);
+            mInputSession.restore(savedInstanceState.getString(STATE_IMPORT_KEY),
+                    inputUri == null ? null : Uri.parse(inputUri));
+        }
+        mInputSession.selection.observe(this, this::showManualInput);
+        if(mInputSession.key != null)
+            return;
+        Intent capture = getIntent();
+        String initialJson = capture.getStringExtra(EXTRA_CANONICAL_JSON);
+        if(initialJson != null && !initialJson.isBlank()) {
+            String source = capture.getStringExtra(EXTRA_SOURCE_NAME);
+            ArrayList<String> warnings = capture.getStringArrayListExtra(EXTRA_WARNINGS);
+            if(warnings != null)
+                mWarnings = new ArrayList<>(warnings);
+            String accountId = capture.getStringExtra(EXTRA_ACCOUNT_ID);
+            if(accountId != null)
+                mAccountId = accountId;
+            showInput(initialJson);
+            processInput(initialJson, displaySource(source), capture, null);
+        } else {
+            showInput("");
+            setImportEnabled(true);
+            mStatus.setText(R.string.yka_export_waiting);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        String entered = mInput.getText().toString();
+        mInputSession.draft = mDisplayedInput.equals(entered) ? null : entered;
+        outState.putString(STATE_IMPORT_KEY, mInputSession.key);
+        if(mInputSession.pendingUri != null)
+            outState.putString(STATE_IMPORT_URI, mInputSession.pendingUri.toString());
+        outState.putString(STATE_FORMAT, mSelectedFormat);
+        outState.putString(STATE_SAVE_FORMAT, mSaveFormat);
+        if(mSaveUri != null)
+            outState.putString(STATE_SAVE_URI, mSaveUri.toString());
     }
 
     @Override
@@ -179,135 +224,104 @@ public final class YkaExportActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-    private void initializeCatalog(String initialJson, String initialSource,
-                                   String configId, long configVersion,
-                                   String configSha, String dictionaryId,
-                                   long dictionaryVersion, String dictionarySha) {
-        try {
-            boolean captureBound = configId != null && !configId.isBlank();
-            boolean exactIdentity = captureBound && configVersion > 0
-                    && configSha != null && !configSha.isBlank()
-                    && dictionaryId != null && !dictionaryId.isBlank()
-                    && dictionaryVersion > 0
-                    && dictionarySha != null && !dictionarySha.isBlank();
-            YkaC1Dictionary dictionary = null;
-            String c1UnavailableReason = "";
-            YkaConfigDictionaryPairStore.Snapshot pair = null;
-            try {
-                YkaConfigDictionaryPairStore pairStore =
-                        YkaConfigDictionaryPairStore.open(this);
-                pair = !captureBound
-                        ? pairStore.snapshot()
-                        : exactIdentity
-                        ? pairStore.findExact(configId, configVersion, configSha,
-                        dictionaryId, dictionaryVersion, dictionarySha)
-                        : null;
-                if(pair != null) {
-                    dictionary = pair.dictionary();
-                } else if(captureBound) {
-                    c1UnavailableReason =
-                            "the matching C2 configuration/dictionary generation is unavailable";
-                }
-            } catch(RuntimeException error) {
-                c1UnavailableReason = safeMessage(error);
-            }
-
-            YkaCompactCodec.Catalog configuredCatalog = pair == null
-                    ? null : pair.catalog();
-            YkaC1Dictionary finalDictionary = dictionary;
-            YkaCompactCodec.Catalog finalCatalog = configuredCatalog;
-            boolean compactReady = finalDictionary != null && finalCatalog != null;
-            if(!compactReady && c1UnavailableReason.isBlank())
-                c1UnavailableReason = finalDictionary == null
-                        ? "verified C2 dictionary is unavailable"
-                        : "verified compact catalog is unavailable";
-            String finalC1UnavailableReason = c1UnavailableReason;
-            postToUi(() -> {
-                mDictionary = finalDictionary;
-                mCatalog = finalCatalog;
-                mC1UnavailableReason = finalC1UnavailableReason;
-                setC2FormatEnabled(compactReady);
-                findViewById(R.id.yka_export_open).setEnabled(true);
-                if(initialJson != null && !initialJson.isBlank())
-                    processInput(initialJson, initialSource == null || initialSource.isBlank()
-                            ? getString(R.string.yka_export_generated_source) : initialSource);
-                else
-                    mStatus.setText(compactReady
-                            ? R.string.yka_export_waiting
-                            : R.string.yka_export_waiting_json_only);
-            });
-        } catch(Exception error) {
-            String unavailableReason = safeMessage(error);
-            postToUi(() -> {
-                mCatalog = null;
-                mDictionary = null;
-                mC1UnavailableReason = unavailableReason;
-                setC2FormatEnabled(false);
-                findViewById(R.id.yka_export_open).setEnabled(true);
-                if(initialJson != null && !initialJson.isBlank())
-                    processInput(initialJson, initialSource == null
-                            || initialSource.isBlank()
-                            ? getString(R.string.yka_export_generated_source)
-                            : initialSource);
-                else
-                    mStatus.setText(R.string.yka_export_waiting_json_only);
-            });
-        }
+    @Nullable
+    private YkaConfigDictionaryPairStore.Snapshot catalogPair(@Nullable Intent capture) {
+        YkaConfigDictionaryPairStore store = YkaConfigDictionaryPairStore.open(this);
+        String configId = capture == null ? null : capture.getStringExtra(EXTRA_CONFIG_ID);
+        if(configId == null || configId.isBlank())
+            return store.snapshot();
+        return store.findExact(configId, capture.getLongExtra(EXTRA_CONFIG_VERSION, 0),
+                capture.getStringExtra(EXTRA_CONFIG_PAYLOAD_SHA256),
+                capture.getStringExtra(EXTRA_DICTIONARY_ID),
+                capture.getLongExtra(EXTRA_DICTIONARY_VERSION, 0),
+                capture.getStringExtra(EXTRA_DICTIONARY_PAYLOAD_SHA256));
     }
 
     private void loadJson(Uri uri) {
-        if(uri == null)
-            return;
-
-        Utils.UriStat stat = Utils.getUriStat(this, uri);
-        String source = stat != null && stat.name != null ? stat.name : uri.getLastPathSegment();
-        if(source == null || source.isBlank())
-            source = getString(R.string.yka_export_generated_source);
-        String finalSource = source;
-
-        beginProcessing(finalSource);
-        mWorker.execute(() -> {
-            try(InputStream input = getContentResolver().openInputStream(uri)) {
-                if(input == null)
-                    throw new IOException("content provider returned no stream");
-                String value = decodeUtf8(readBounded(input, YkaExportCodec.MAX_JSON_BYTES));
-                postToUi(() -> {
-                    mWarnings.clear();
-                    mAccountId = "";
-                    processInput(value, finalSource);
-                });
-            } catch(Exception error) {
-                showProcessingError(finalSource, error);
-            }
-        });
+        if(uri != null)
+            mInputSession.chooseFile(uri);
     }
 
     private void importClipboard() {
-        String value = YkaClipboard.readText(this);
+        String value = mInput.getText().toString();
+        if(value.isBlank() || value.equals(mDisplayedInput))
+            value = YkaClipboard.readText(this);
         if(value == null || value.isBlank()) {
             Utils.showToastLong(this, R.string.yka_export_clipboard_empty);
             return;
         }
-        mInput.setText(value);
-        mWarnings.clear();
-        mAccountId = "";
-        processInput(value, getString(R.string.yka_export_pasted_source));
+        mInputSession.paste(value, getString(R.string.yka_export_pasted_source));
     }
 
-    private void processInput(String input, String source) {
+    private void showManualInput(InputSelection input) {
+        mWarnings.clear();
+        mAccountId = "";
+        if(input.text != null || input.error != null)
+            mInputSession.pendingUri = null;
+        String source = displaySource(input.source);
+        if(input.error != null) {
+            showInput("");
+            showProcessingError(++mImportGeneration, source, input.error);
+        } else if(input.text == null) {
+            ++mImportGeneration;
+            beginProcessing(source);
+        } else {
+            showInput(input.showInEditor ? input.text : "");
+            processInput(input.text, source, null, input.pair);
+        }
+    }
+
+    private String displaySource(@Nullable String source) {
+        return source == null || source.isBlank()
+                ? getString(R.string.yka_export_generated_source) : source;
+    }
+
+    private void showInput(String text) {
+        mDisplayedInput = text;
+        mInput.setText(mInputSession.draft == null ? text : mInputSession.draft);
+    }
+
+    private void processInput(String input, String source, @Nullable Intent capture,
+                              @Nullable YkaConfigDictionaryPairStore.Snapshot manualPair) {
+        int generation = ++mImportGeneration;
         beginProcessing(source);
         mWorker.execute(() -> {
             try {
-                computeCodes(decodeInput(input), source);
+                YkaConfigDictionaryPairStore.Snapshot pair = manualPair;
+                String catalogError = capture == null
+                        ? "verified C2 configuration is unavailable"
+                        : "the matching C2 configuration/dictionary generation is unavailable";
+                try {
+                    if(capture != null)
+                        pair = catalogPair(capture);
+                } catch(RuntimeException error) {
+                    catalogError = safeMessage(error);
+                }
+                YkaC1Dictionary dictionary = pair == null ? null : pair.dictionary();
+                YkaCompactCodec.Catalog catalog = pair == null ? null : pair.catalog();
+                if(dictionary == null && capture == null && !YkaExportCodec.isRawJsonInput(input)) {
+                    // A retained C2 wire may still be readable via its embedded catalog ID.
+                    // Keep its raw JSON available without encoding against a different catalog.
+                    try {
+                        dictionary = YkaConfigDictionaryPairStore.open(this).snapshot().dictionary();
+                    } catch(RuntimeException ignored) {
+                        // The decoder reports that this C2 input requires a dictionary.
+                    }
+                }
+                String decoded = YkaExportCodec.decodeTransportWithDictionary(input, dictionary);
+                CodeSet codes = buildCodes(decoded, catalog);
+                String c2UnavailableReason = catalog == null ? catalogError : codes.c2Error;
+                int canonicalBytes = codes.canonical.getBytes(StandardCharsets.UTF_8).length;
+                String canonicalSha256 = YkaExportCodec.sha256Utf8(codes.canonical);
+                postToUi(() -> {
+                    if(generation == mImportGeneration)
+                        renderCodes(codes, source, canonicalBytes, canonicalSha256,
+                                c2UnavailableReason);
+                });
             } catch(Exception error) {
-                showProcessingError(source, error);
+                showProcessingError(generation, source, error);
             }
         });
-    }
-
-    /** Detect and decode canonical JSON or Base64 carrying a C2 wire. */
-    private String decodeInput(String input) {
-        return YkaExportCodec.decodeTransportWithDictionary(input, mDictionary);
     }
 
     private void beginProcessing(String source) {
@@ -315,58 +329,53 @@ public final class YkaExportActivity extends AppCompatActivity {
         mStatus.setText(R.string.yka_export_processing);
         mOutput.setText("");
         clearCodes();
-        findViewById(R.id.yka_export_open).setEnabled(false);
+        setC2FormatEnabled(false);
+        setImportEnabled(false);
         setActionsEnabled(false);
     }
 
-    private void computeCodes(String json, String source) {
-        CodeSet codes = buildCodes(json, mCatalog);
-        int canonicalBytes = codes.canonical.getBytes(StandardCharsets.UTF_8).length;
-        String canonicalSha256 = YkaExportCodec.sha256Utf8(codes.canonical);
-        String c2UnavailableReason = codes.c2Error;
-        if(c2UnavailableReason != null && !mC1UnavailableReason.isBlank())
-            c2UnavailableReason = mC1UnavailableReason;
-        String finalC2UnavailableReason = c2UnavailableReason;
-        postToUi(() -> {
-            mCanonical = codes.canonical;
-            mC2Base64 = codes.c2Base64;
-            setC2FormatEnabled(finalC2UnavailableReason == null);
-            mSource.setText(source);
-            if(finalC2UnavailableReason == null) {
-                mReadyStatus = getString(R.string.yka_export_ready,
-                        canonicalBytes, codes.c2Base64.length());
-            } else {
-                mReadyStatus = getString(R.string.yka_export_ready_json_only,
-                        canonicalBytes, finalC2UnavailableReason);
-            }
-            if(!mWarnings.isEmpty())
-                mReadyStatus += "\n" + getString(R.string.yka_export_warnings,
-                        String.join("\n", mWarnings));
-            String account = mAccountId.isBlank()
-                    ? getString(R.string.yka_export_account_unbound) : mAccountId;
-            mReadyStatus += "\n" + getString(R.string.yka_export_consistency,
-                    account, canonicalSha256);
-            mStatus.setText(mReadyStatus);
-            showSelectedCode();
-            findViewById(R.id.yka_export_open).setEnabled(true);
-            setActionsEnabled(true);
-        });
+    private void renderCodes(CodeSet codes, String source, int canonicalBytes,
+                             String canonicalSha256, String c2UnavailableReason) {
+        mCanonical = codes.canonical;
+        mC2Base64 = codes.c2Base64;
+        setC2FormatEnabled(c2UnavailableReason == null);
+        if(c2UnavailableReason != null)
+            mSelectedFormat = "JSON";
+        ((MaterialButtonToggleGroup)findViewById(R.id.yka_export_format)).check(
+                "C2".equals(mSelectedFormat)
+                        ? R.id.yka_export_format_c2 : R.id.yka_export_format_json);
+        mSource.setText(source);
+        if(c2UnavailableReason == null) {
+            mReadyStatus = getString(R.string.yka_export_ready,
+                    canonicalBytes, codes.c2Base64.length());
+        } else {
+            mReadyStatus = getString(R.string.yka_export_ready_json_only,
+                    canonicalBytes, c2UnavailableReason);
+        }
+        if(!mWarnings.isEmpty())
+            mReadyStatus += "\n" + getString(R.string.yka_export_warnings,
+                    String.join("\n", mWarnings));
+        String account = mAccountId.isBlank()
+                ? getString(R.string.yka_export_account_unbound) : mAccountId;
+        mReadyStatus += "\n" + getString(R.string.yka_export_consistency,
+                account, canonicalSha256);
+        showSelectedCode();
+        restoreReady();
+        if(mSaveUri != null)
+            saveCode(mSaveUri);
     }
 
     static CodeSet buildCodes(String json, YkaCompactCodec.Catalog catalog) {
         String canonical = YkaExportCodec.canonicalizeJsonText(json, false);
-        JsonElement root = JsonParser.parseString(canonical);
-        if(!root.isJsonArray())
-            throw new YkaTransportException("export JSON root must be an array");
+        JsonArray rows = YkaWechatImport.parseImportRows(canonical);
         if(catalog == null) {
-            YkaWechatImport.validateImportCode(canonical);
             return new CodeSet(canonical, "",
                     "verified C2 compact catalog is unavailable");
         }
         try {
-            String projected = YkaCompactCodec.projectCanonicalJson(canonical, catalog);
-            byte[] wire = YkaCompactCodec.encode(projected, catalog, null);
-            if(!projected.equals(YkaCompactCodec.decode(wire, catalog)))
+            YkaCompactCodec.Projection projected = YkaCompactCodec.projectRows(rows, catalog);
+            byte[] wire = projected.encode();
+            if(!projected.canonicalJson().equals(YkaCompactCodec.decode(wire, catalog)))
                 throw new YkaTransportException("C2 self-check failed");
             String c2Base64 = YkaExportCodec.encodeBase64(wire);
             if(!java.util.Arrays.equals(wire, YkaExportCodec.decodeBase64(c2Base64)))
@@ -377,13 +386,17 @@ public final class YkaExportActivity extends AppCompatActivity {
         }
     }
 
-    private void showProcessingError(String source, Throwable error) {
+    private void showProcessingError(int generation, String source, Throwable error) {
         postToUi(() -> {
+            if(generation != mImportGeneration)
+                return;
             clearCodes();
+            mSaveUri = null;
+            mSaveFormat = null;
             mSource.setText(source);
             mStatus.setText(getString(R.string.yka_export_failed, safeMessage(error)));
             mOutput.setText("");
-            findViewById(R.id.yka_export_open).setEnabled(true);
+            setImportEnabled(true);
             setActionsEnabled(false);
         });
     }
@@ -399,9 +412,22 @@ public final class YkaExportActivity extends AppCompatActivity {
     }
 
     private void saveCode(Uri uri) {
-        String code = selectedCode();
-        if(uri == null || code.isEmpty())
+        if(uri == null) {
+            mSaveFormat = null;
+            mSaveUri = null;
             return;
+        }
+        if(mCanonical.isEmpty()) {
+            mSaveUri = uri;
+            return;
+        }
+        String code = "C2".equals(mSaveFormat) ? mC2Base64 : mCanonical;
+        mSaveFormat = null;
+        mSaveUri = null;
+        if(code.isEmpty()) {
+            Utils.showToastLong(this, R.string.yka_export_choose_first);
+            return;
+        }
         setBusy(R.string.yka_export_saving);
         mWorker.execute(() -> {
             try(OutputStream output = getContentResolver().openOutputStream(uri, "rwt")) {
@@ -416,7 +442,7 @@ public final class YkaExportActivity extends AppCompatActivity {
             } catch(Exception error) {
                 postToUi(() -> {
                     mStatus.setText(getString(R.string.yka_export_failed, safeMessage(error)));
-                    findViewById(R.id.yka_export_open).setEnabled(true);
+                    setImportEnabled(true);
                     setActionsEnabled(true);
                 });
             }
@@ -453,7 +479,7 @@ public final class YkaExportActivity extends AppCompatActivity {
                 postToUi(() -> {
                     mStatus.setText(getString(R.string.yka_export_qr_failed,
                             safeMessage(error)));
-                    findViewById(R.id.yka_export_open).setEnabled(true);
+                    setImportEnabled(true);
                     setActionsEnabled(true);
                 });
             }
@@ -499,13 +525,13 @@ public final class YkaExportActivity extends AppCompatActivity {
 
     private void setBusy(int status) {
         mStatus.setText(status);
-        findViewById(R.id.yka_export_open).setEnabled(false);
+        setImportEnabled(false);
         setActionsEnabled(false);
     }
 
     private void restoreReady() {
         mStatus.setText(mReadyStatus);
-        findViewById(R.id.yka_export_open).setEnabled(true);
+        setImportEnabled(true);
         setActionsEnabled(true);
     }
 
@@ -516,13 +542,13 @@ public final class YkaExportActivity extends AppCompatActivity {
             findViewById(id).setEnabled(enabled);
     }
 
+    private void setImportEnabled(boolean enabled) {
+        findViewById(R.id.yka_export_open).setEnabled(enabled);
+        findViewById(R.id.yka_export_paste).setEnabled(enabled);
+    }
+
     private void setC2FormatEnabled(boolean enabled) {
         findViewById(R.id.yka_export_format_c2).setEnabled(enabled);
-        if(!enabled && !"JSON".equals(mSelectedFormat)) {
-            mSelectedFormat = "JSON";
-            ((MaterialButtonToggleGroup)findViewById(
-                    R.id.yka_export_format)).check(R.id.yka_export_format_json);
-        }
     }
 
     private void postToUi(Runnable action) {
@@ -542,7 +568,8 @@ public final class YkaExportActivity extends AppCompatActivity {
                 break;
             total += read;
             if(total > limit)
-                throw new IOException("JSON exceeds the 16 MiB safety limit");
+                throw new IOException(limit == YkaExportCodec.MAX_JSON_BYTES
+                        ? YkaExportCodec.RAW_JSON_SIZE_ERROR : "import text exceeds the size limit");
             output.write(buffer, 0, read);
         }
         return output.toByteArray();
@@ -558,6 +585,198 @@ public final class YkaExportActivity extends AppCompatActivity {
     private static String safeMessage(Throwable error) {
         String message = error.getMessage();
         return message == null || message.isBlank() ? error.getClass().getSimpleName() : message;
+    }
+
+    /**
+     * A manual selection survives Activity recreation in memory. Only its private cache
+     * reference is saved in the Activity state; successful inputs can also be read after
+     * process death. The store owns only the current manual selection for each open screen.
+     */
+    public static final class InputSession extends AndroidViewModel {
+        private final ExecutorService worker = Executors.newSingleThreadExecutor();
+        private final MutableLiveData<InputSelection> selection = new MutableLiveData<>();
+        private String key;
+        private Uri pendingUri;
+        private String draft;
+
+        public InputSession(Application application) {
+            super(application);
+        }
+
+        private void chooseFile(Uri uri) {
+            select(null, uri, null);
+        }
+
+        private void paste(String text, String source) {
+            select(text, null, source);
+        }
+
+        private void select(@Nullable String pasted, @Nullable Uri uri, @Nullable String source) {
+            String previous = key;
+            String next = UUID.randomUUID().toString();
+            key = next;
+            pendingUri = uri;
+            draft = null;
+            selection.setValue(InputSelection.pending(source));
+            worker.execute(() -> {
+                try {
+                    prepareSelection(next, pasted, uri, source);
+                } finally {
+                    if(previous != null)
+                        cacheFile(previous).delete();
+                }
+            });
+        }
+
+        private void prepareSelection(String id, @Nullable String pasted,
+                                      @Nullable Uri uri, @Nullable String source) {
+            String resolvedSource = source;
+            try {
+                String text = pasted;
+                if(uri != null) {
+                    Context app = getApplication();
+                    Utils.UriStat stat = Utils.getUriStat(app, uri);
+                    resolvedSource = stat != null && stat.name != null
+                            ? stat.name : uri.getLastPathSegment();
+                    try(InputStream stream = app.getContentResolver().openInputStream(uri)) {
+                        if(stream == null)
+                            throw new IOException("content provider returned no stream");
+                        text = decodeUtf8(readBounded(stream, YkaExportCodec.MAX_JSON_BYTES));
+                    }
+                }
+                YkaConfigDictionaryPairStore.Snapshot pair = null;
+                try {
+                    pair = YkaConfigDictionaryPairStore.open(getApplication()).snapshot();
+                } catch(RuntimeException ignored) {
+                    // Raw JSON conversion remains available without a verified pair.
+                }
+                InputSelection input = new InputSelection(text, resolvedSource, uri == null, pair, null);
+                writeSelection(id, input);
+                selection.postValue(input);
+            } catch(Exception error) {
+                selection.postValue(InputSelection.failed(resolvedSource, error));
+            }
+        }
+
+        private void restore(@Nullable String savedKey, @Nullable Uri uri) {
+            if(key != null || savedKey == null)
+                return;
+            key = UUID.fromString(savedKey).toString();
+            String current = key;
+            pendingUri = uri;
+            selection.setValue(InputSelection.pending(null));
+            worker.execute(() -> {
+                try(DataInputStream input = new DataInputStream(cacheFile(current).openRead())) {
+                    String source = input.readUTF();
+                    boolean showInEditor = input.readBoolean();
+                    YkaConfigDictionaryPairStore.Snapshot pair = readPair(input);
+                    String text = decodeUtf8(readBounded(input, YkaExportCodec.MAX_BASE64_CHARACTERS));
+                    selection.postValue(new InputSelection(text, source, showInEditor, pair, null));
+                } catch(FileNotFoundException missing) {
+                    if(uri != null)
+                        prepareSelection(current, null, uri, null);
+                    else
+                        selection.postValue(InputSelection.failed(null, missing));
+                } catch(Exception error) {
+                    selection.postValue(InputSelection.failed(null, error));
+                }
+            });
+        }
+
+        private YkaConfigDictionaryPairStore.Snapshot readPair(DataInputStream input)
+                throws IOException {
+            if(!input.readBoolean())
+                return null;
+            String configId = input.readUTF();
+            long configVersion = input.readLong();
+            String configSha = input.readUTF();
+            String dictionaryId = input.readUTF();
+            long dictionaryVersion = input.readLong();
+            String dictionarySha = input.readUTF();
+            try {
+                return YkaConfigDictionaryPairStore.open(getApplication()).findExact(
+                        configId, configVersion, configSha,
+                        dictionaryId, dictionaryVersion, dictionarySha);
+            } catch(RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        private static void writePair(DataOutputStream output,
+                                      @Nullable YkaConfigDictionaryPairStore.Snapshot pair)
+                throws IOException {
+            output.writeBoolean(pair != null);
+            if(pair == null)
+                return;
+            YkaConfigBundle config = pair.config();
+            YkaC1Dictionary dictionary = pair.dictionary();
+            output.writeUTF(config.configId());
+            output.writeLong(config.configVersion());
+            output.writeUTF(config.signedPayloadSha256());
+            output.writeUTF(dictionary.dictionaryId());
+            output.writeLong(dictionary.dictionaryVersion());
+            output.writeUTF(dictionary.payloadSha());
+        }
+
+        private AtomicFile cacheFile(String id) {
+            return new AtomicFile(new File(getApplication().getCacheDir(),
+                    "yka-import-" + id + ".tmp"));
+        }
+
+        private void writeSelection(String id, InputSelection input) throws IOException {
+            if(YkaExportCodec.isRawJsonInput(input.text))
+                YkaExportCodec.requireRawJsonSize(input.text);
+            byte[] payload = input.text.getBytes(StandardCharsets.UTF_8);
+            if(payload.length > YkaExportCodec.MAX_BASE64_CHARACTERS)
+                throw new IOException("import text exceeds the size limit");
+            AtomicFile file = cacheFile(id);
+            FileOutputStream stream = file.startWrite();
+            try {
+                DataOutputStream output = new DataOutputStream(stream);
+                String source = input.source == null ? "" : input.source;
+                output.writeUTF(source.substring(0, Math.min(source.length(), 1024)));
+                output.writeBoolean(input.showInEditor);
+                writePair(output, input.pair);
+                output.write(payload);
+                file.finishWrite(stream);
+            } catch(IOException | RuntimeException error) {
+                file.failWrite(stream);
+                throw error;
+            }
+        }
+
+        @Override
+        protected void onCleared() {
+            String current = key;
+            if(current != null)
+                worker.execute(() -> cacheFile(current).delete());
+            worker.shutdown();
+        }
+    }
+
+    private static final class InputSelection {
+        final String text;
+        final String source;
+        final boolean showInEditor;
+        final YkaConfigDictionaryPairStore.Snapshot pair;
+        final Throwable error;
+
+        InputSelection(String text, String source, boolean showInEditor,
+                       YkaConfigDictionaryPairStore.Snapshot pair, Throwable error) {
+            this.text = text;
+            this.source = source;
+            this.showInEditor = showInEditor;
+            this.pair = pair;
+            this.error = error;
+        }
+
+        static InputSelection pending(String source) {
+            return new InputSelection(null, source, false, null, null);
+        }
+
+        static InputSelection failed(String source, Throwable error) {
+            return new InputSelection(null, source, false, null, error);
+        }
     }
 
     static final class CodeSet {

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import sys
 import tempfile
 import unittest
+import zipfile
+from http import HTTPStatus
 from pathlib import Path
+from unittest import mock
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "server.py"
@@ -34,7 +39,8 @@ class WebViewerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             bundle = directory / "bundle.zip"
-            bundle.write_bytes(b"zip-placeholder")
+            with zipfile.ZipFile(bundle, "w") as archive:
+                archive.writestr("capture.pcapng", b"x" * 123)
             record = server.CaseRecord(
                 code="YKA-TEST",
                 directory=directory,
@@ -47,7 +53,6 @@ class WebViewerTests(unittest.TestCase):
                 },
                 bundle_size=bundle.stat().st_size,
                 modified_ns=bundle.stat().st_mtime_ns,
-                capture_size=123,
             )
             payload = server.case_payload(record)
 
@@ -63,6 +68,160 @@ class WebViewerTests(unittest.TestCase):
         self.assertIn("&amp;", server.PAGE)
         self.assertIn("window.setInterval(refreshDashboard,8000)", server.PAGE)
         self.assertIn("Received (UTC+8)", server.PAGE)
+
+
+class CaseLookupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        case_root = mock.patch.object(server, "CASE_ROOT", self.root)
+        case_root.start()
+        self.addCleanup(case_root.stop)
+
+    def make_case(
+        self, code: str, received_at: str, capture: bytes | None = b"pcapng"
+    ) -> Path:
+        directory = self.root / code
+        directory.mkdir()
+        (directory / "manifest.json").write_text(
+            json.dumps({"received_at": received_at}), encoding="utf-8",
+        )
+        bundle = directory / "bundle.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            if capture is not None:
+                archive.writestr("capture.pcapng", capture)
+        return bundle
+
+    def get(self, path: str) -> tuple[HTTPStatus, dict]:
+        handler = object.__new__(server.ApplicationHandler)
+        handler.path = path
+        with (
+            mock.patch.object(handler, "_authorized", return_value=True),
+            mock.patch.object(handler, "_send_json") as response,
+        ):
+            handler.do_GET()
+        response.assert_called_once()
+        return response.call_args.args
+
+    def test_single_case_only_reads_its_manifest_and_consumed_zip(self) -> None:
+        received_at = "2026-08-04T03:21:36Z"
+        target = self.make_case("YKA-TARGET", received_at, b"test capture")
+        self.make_case("YKA-OTHER", "2026-08-05T00:00:00Z")
+        manifest_path = target.parent / "manifest.json"
+        metadata_path = target.parent / "device.json"
+        metadata_path.write_text('{"model":"fixture"}', encoding="utf-8")
+
+        with (
+            mock.patch.object(Path, "iterdir") as scan,
+            mock.patch.object(server, "read_json", wraps=server.read_json) as read_json,
+            mock.patch.object(zipfile, "ZipFile", wraps=zipfile.ZipFile) as open_zip,
+        ):
+            status, detail = self.get("/api/cases/YKA-TARGET")
+            self.assertEqual(HTTPStatus.OK, status)
+            self.assertEqual({"received_at": received_at}, detail["manifest"])
+            self.assertEqual("YKA-TARGET", detail["case"]["code"])
+            self.assertEqual(12, detail["case"]["capture_size"])
+            self.assertEqual("12.0 B", detail["case"]["capture_size_human"])
+            self.assertTrue(detail["case"]["has_capture"])
+            read_json.assert_called_once_with(manifest_path)
+            open_zip.assert_called_once_with(target)
+            read_json.reset_mock()
+            open_zip.reset_mock()
+
+            self.assertEqual(
+                (HTTPStatus.OK, {"case_code": "YKA-TARGET", "metadata": {"model": "fixture"}}),
+                self.get("/api/cases/YKA-TARGET/metadata/device"),
+            )
+            self.assertEqual([mock.call(manifest_path), mock.call(metadata_path)], read_json.call_args_list)
+            scan.assert_not_called()
+            open_zip.assert_not_called()
+
+    def test_list_order_and_status_summary_only_open_zips_for_case_payloads(self) -> None:
+        latest = "2026-08-05T00:00:00Z"
+        older = self.make_case("YKA-OLDER", "2026-08-04T03:21:36Z")
+        latest_first = self.make_case("YKA-LATEST-FIRST", latest)
+        latest_last = self.make_case("YKA-LATEST-LAST", latest)
+        order = [latest_first, latest_last, older]
+        for bundle, mtime in ((older, 1_780_000_003), (latest_first, 1_780_000_002),
+                              (latest_last, 1_780_000_001)):
+            os.utime(bundle, (mtime, mtime))
+
+        host_stats = mock.Mock()
+        host_stats.cpu_percent.return_value = None
+        host_stats.network_rate.return_value = (None, None)
+        with (
+            mock.patch.object(zipfile, "ZipFile", wraps=zipfile.ZipFile) as open_zip,
+            mock.patch.object(server.os, "getloadavg", return_value=(1.0, 2.0, 3.0), create=True),
+            mock.patch.multiple(
+                server,
+                HOST_STATS=host_stats,
+                memory_payload=mock.Mock(return_value={}),
+                disk_payload=mock.Mock(return_value={}),
+                unit_state=mock.Mock(return_value="active"),
+            ),
+        ):
+            status, summary = self.get("/api/status")
+            self.assertEqual(HTTPStatus.OK, status)
+            self.assertEqual({
+                "count": 3,
+                "bundle_bytes_human": f"{sum(bundle.stat().st_size for bundle in order):.1f} B",
+                "latest_received_at": latest,
+                "latest_received_at_display": "2026-08-05 08:00:00 UTC+8",
+            }, summary["captures"])
+            open_zip.assert_not_called()
+
+            status, listing = self.get("/api/cases")
+            self.assertEqual(HTTPStatus.OK, status)
+            self.assertEqual([bundle.parent.name for bundle in order],
+                             [case["code"] for case in listing["cases"]])
+            self.assertEqual([mock.call(bundle) for bundle in order], open_zip.call_args_list)
+
+    def test_invalid_paths_and_missing_capture_preserve_api_responses(self) -> None:
+        no_capture = self.make_case("YKA-NOCAPTURE", "2026-08-04T03:21:36Z", capture=None)
+        bad_zip = self.make_case("YKA-BADZIP", "2026-08-04T03:21:36Z")
+        bad_zip.write_bytes(b"corrupt archive")
+        (self.root / "YKA-MISSING").mkdir()
+        (self.root / "YKA-DIRECTORY" / "bundle.zip").mkdir(parents=True)
+
+        for code in ("YKA-MISSING%2F..%2FYKA-NOCAPTURE", "YKA-nocapture",
+                     "YKA-MISSING", "YKA-DIRECTORY"):
+            with self.subTest(code=code):
+                self.assertEqual((HTTPStatus.NOT_FOUND, {"error": "case not found"}),
+                                 self.get(f"/api/cases/{code}"))
+
+        alias = self.root / "YKA-ALIAS"
+        alias.mkdir()
+        bundle_alias = self.make_case("YKA-BUNDLE-ALIAS", "2026-08-04T03:21:36Z")
+        escaped = self.root / "nested" / "YKA-ESCAPED"
+        escaped.mkdir(parents=True)
+        escaped_bundle = escaped / "bundle.zip"
+        escaped_bundle.write_bytes(no_capture.read_bytes())
+        destinations = {alias: escaped, bundle_alias: escaped_bundle}
+        resolve = Path.resolve
+
+        def resolve_alias(path: Path, strict: bool = False) -> Path:
+            return destinations[path] if path in destinations else resolve(path, strict=strict)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve_alias):
+            for code in ("YKA-ALIAS", "YKA-BUNDLE-ALIAS"):
+                with self.subTest(code=code):
+                    self.assertIsNone(server.find_case(code))
+            self.assertEqual({"YKA-NOCAPTURE", "YKA-BADZIP"},
+                             {record.code for record in server.case_records()})
+
+        for bundle in (no_capture, bad_zip):
+            path = f"/api/cases/{bundle.parent.name}"
+            with self.subTest(path=path):
+                status, detail = self.get(path)
+                self.assertEqual(HTTPStatus.OK, status)
+                self.assertIsNone(detail["case"]["capture_size"])
+                self.assertEqual("-", detail["case"]["capture_size_human"])
+                self.assertFalse(detail["case"]["has_capture"])
+                self.assertEqual(
+                    (HTTPStatus.NOT_FOUND, {"error": "capture artifact is unavailable"}),
+                    self.get(f"{path}/download/capture"),
+                )
 
 
 if __name__ == "__main__":

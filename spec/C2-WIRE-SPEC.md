@@ -1,8 +1,12 @@
-# YKA C2 wire format, catalog v2, and dictionary v4
+# YKA C2 wire format, catalog schema v2, and signed dictionaries
 
 This document is the self-contained C2-FREEZE v2 reference for the public
 format.  It replaces C1 codec paths, J1, T2, Base4096, and historical catalog
 IDs 00000100 through 00000103.  The only transport representation is Base64.
+
+YKAPhone Ver1.7.0-beta1 Gratwanderung ships wire format 1, configuration v13 and
+dictionary v10.  The bundled dictionary retains published catalog IDs 1–7
+and selects ID 7 for new exports.
 
 ## 1. Wire envelope
 
@@ -228,8 +232,8 @@ gamma unary prefix is 17 bits.
 
 State `0` means absent/default, `1` all zero, `2` all one, and `3` mixed.
 For state 3, first uniformly encode `k-1` over `0..B-2`, then encode the
-`k`-subset of the selected catalog's `B` background pools.  The current
-catalog 1 uses `B=126`.  The order is required because the subset chain needs
+`k`-subset of the selected catalog's `B` background pools.  Catalog ID 1
+uses `B=126`; IDs 2 and 3 use `B=132`.  The order is required because the subset chain needs
 `k`.
 
 ## 5. Catalog v2
@@ -240,24 +244,29 @@ deletes that unpublished draft and assigns ID 1 to the new table.  After this
 catalog is published, changing it requires a new ID and no published ID may be
 reused.
 
-Catalog ID 1 has `ordinary` length 209 and `background` length 126.  Loaders
-derive both dimensions from the catalog instead of binding an ID to a count.
-They accept `ordinary` length `1..65535`, `background` length `0..65535`,
+| Published catalog ID | Ordinary pools | Background pools |
+| ---: | ---: | ---: |
+| 1 | 209 | 126 |
+| 2 | 214 | 132 |
+| 3 | 218 | 132 |
+
+Loaders derive both dimensions from the catalog.  They accept `ordinary` length `1..65535`, `background` length `0..65535`,
 `status_count` `2..64`, and `max_n` `2..65536`; any violation rejects the
 entire catalog.  Every ordinary pool has `n <= max_n`.  This is the condition
-consistent with the current `max_n=14` and pools with `n=14`: F3 uses an
-alphabet of `max_n-1` because its symbol is `k-1` and every MIXED pool has
-`k<n`, not because pool `n` must be below `max_n-1`.  `status_schema` and
+that allows `n=14` for a catalog with `max_n=14`.  The F3 alphabet
+has `max_n-1` symbols.  Every MIXED pool has `k<n` and F3 encodes
+`k-1`.  `status_schema` and
 `coordinate_sha256` are not v2 fields and must not be emitted or accepted by
 the v2 loader.
 
 The compact key sequence is an ordered subset of the source mini-program pool
 sequence.  Every source entry is either present in C2 or has a non-empty
-`c2_excluded_reason`; an included entry may not carry that marker.  The current
-source table is 210 ordinary plus 126 background entries.  C2 excludes only
-`xmcl5`, whose reason is `无同名游戏数据，无法判定拥有状态`.  Therefore a wire
-states values only for the selected catalog's domain.  A source pool outside
-that domain is unreported/unknown, never status 0 or not-owned.
+`c2_excluded_reason`.  An included entry may not carry that marker.  The source
+table for catalog ID 1 has 210 ordinary and 126 background pools.  The
+source table for catalog ID 3 has 219 ordinary and 132 background pools.  Both
+compact catalogs exclude `xmcl5` with the reason
+`无同名游戏数据，无法判定拥有状态`.  A wire states values for its selected catalog.
+Consumers treat pools outside that catalog as unreported or unknown.
 
 ### 5.1 Catalog JSON Schema
 
@@ -369,13 +378,14 @@ Here `k` is the contributing pool's owned slot count: `n` for ALL, zero for
 NONE, and the actual selected count for MIXED.  The bucket function and all
 field order/context rules are syntax and are not changed by a catalog.
 
-## 6. Dictionary v4
+## 6. Signed dictionary schema v2
 
-The production dictionary contains one full immutable snapshot, catalog ID 1,
-and its active ID is 1.  A synthetic multi-catalog fixture may be used in tests
-without adding an unpublished historical snapshot to production.  Signature
-algorithm, trust-anchor semantics, and signature
-domain remain `RSA-3072-PKCS1-v1_5-SHA256` and ASCII
+Dictionary v4 was the first C2 production dictionary and contained only catalog
+ID 1, its active catalog.  The Ver1.6-beta2 dictionary is v6 and contains full
+immutable snapshots of IDs 1, 2, and 3, with ID 3 active.  A decoder resolves
+the ID written in the wire header.  The active ID guides new exports.
+
+Signature algorithm, trust-anchor semantics, and signature domain remain `RSA-3072-PKCS1-v1_5-SHA256` and ASCII
 `YKA-C1-DICTIONARY-V1` followed by one zero byte.
 
 ### 6.1 Dictionary JSON Schema
@@ -385,12 +395,12 @@ domain remain `RSA-3072-PKCS1-v1_5-SHA256` and ASCII
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://yslzm.example/schema/yka-dictionary-v4.json",
+  "$id": "https://yslzm.example/schema/yka-dictionary-v2.json",
   "type": "object", "additionalProperties": false,
   "required": ["schema_version", "dictionary_version", "dictionary_id", "issued_at", "payload_sha256", "payload", "signature"],
   "properties": {
     "schema_version": {"const": 2},
-    "dictionary_version": {"const": 4},
+    "dictionary_version": {"type": "integer", "minimum": 4, "maximum": 9007199254740991},
     "dictionary_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
     "issued_at": {"type": "string", "minLength": 1},
     "payload_sha256": {"type": "string", "pattern": "^[0-9A-F]{64}$"},
@@ -455,24 +465,21 @@ The private key, trust anchor, and final signature are outside this reference
 draft.  Unsigned materials are not a valid production configuration or
 dictionary until the owning signer has added the signature object.
 
-The v2 configuration registry contains only the current catalog mapping:
-
-```json
-{"schema_version":2,"catalogs":{"1":"<catalog content_sha256>"}}
-```
-
-Configuration `config_version` is monotonic and the current batch material is
-version 6 with ID `20260826T145506Z-v00000006`.  All four section hashes
+The v2 configuration registry maps published catalog IDs to their content
+hashes.  The initial catalog 1 release used a registry with one entry and
+configuration v6 (`20260826T145506Z-v00000006`).  Ver1.6-beta2 ships a registry
+for IDs 1–3 and configuration v9 (`20261019T060000Z-v00000009`).  Configuration
+`config_version` is monotonic.  All four section hashes
 (`compatibility_profiles`, `compact_catalog`, `compact_registry`, and
 `pool_catalog`) are recomputed over canonical compact section JSON.
 
 ## 8. Compatibility and evolution
 
 This public release has no compatibility path for old codec versions, J1, T2,
-Base4096, or unpublished pre-rebase C2 catalog generations.  Dictionary v4
-contains only active catalog ID 1.  A consumer treats a pool absent from the
-selected catalog as unknown, while an in-catalog value outside the declared
-domain is a failed decode/export rather than a truncation or guess.
+Base4096, or unpublished pre-rebase C2 catalog generations.  A dictionary
+containing the published catalog named by a wire can decode it.  A consumer
+treats a pool absent from that catalog as unknown and rejects an in-catalog
+value outside the declared domain.
 Adding a catalog is the supported evolution path.  If the wire grammar or its
 interpretation changes, publish a new `format_version` and retain the old
 decoder permanently.

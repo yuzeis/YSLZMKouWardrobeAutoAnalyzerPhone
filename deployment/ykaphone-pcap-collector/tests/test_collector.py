@@ -258,6 +258,40 @@ class CollectorTests(unittest.TestCase):
         finally:
             connection.close(); server.shutdown(); server.server_close(); worker.join(timeout=2)
 
+    def test_http_rate_limit_uses_json_response_headers(self) -> None:
+        with collector.Server(("127.0.0.1", 0), collector.Handler, self.settings) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                limit = collector.ApiError(429, "daily upload limit reached", 86400, 0)
+                with mock.patch.object(server.collector, "initialize", side_effect=limit):
+                    connection.request("POST", "/v1/uploads/init", b"{}")
+                    response = connection.getresponse()
+                    raw = response.read()
+                self.assertEqual(429, response.status)
+                self.assertEqual("86400", response.getheader("Retry-After"))
+                self.assertEqual("application/json", response.getheader("Content-Type"))
+                self.assertEqual(str(len(raw)), response.getheader("Content-Length"))
+                self.assertEqual("no-store", response.getheader("Cache-Control"))
+                self.assertEqual("close", response.getheader("Connection"))
+                self.assertTrue(response.will_close)
+                self.assertEqual({
+                    "error": "daily upload limit reached",
+                    "remaining_daily_uploads": 0,
+                    "retry_after_seconds": 86400,
+                }, json.loads(raw))
+
+                connection.request("GET", "/v1/uploads/init")
+                response = connection.getresponse()
+                self.assertEqual(404, response.status)
+                self.assertIsNone(response.getheader("Retry-After"))
+                self.assertEqual({"error": "not found"}, json.loads(response.read()))
+            finally:
+                connection.close()
+                server.shutdown()
+                worker.join(timeout=2)
+
     def test_manifest_must_be_json_object(self) -> None:
         files = self.sample_files()
         _, _, manifest_hash = self.pack(files, [])

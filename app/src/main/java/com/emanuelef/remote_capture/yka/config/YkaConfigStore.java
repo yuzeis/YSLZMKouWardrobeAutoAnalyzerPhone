@@ -11,15 +11,16 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.util.AtomicFile;
 
+import androidx.preference.PreferenceManager;
+
+import com.emanuelef.remote_capture.model.Prefs;
+import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Set;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
@@ -40,38 +41,43 @@ public final class YkaConfigStore {
     private final byte[] builtinBytes;
     private final byte[] trustBytes;
     private final int shellVersion;
-    private final long installedGameVersion;
+    private final GameTarget target;
     private final LongSupplier clock;
 
     private YkaConfigStore(File directory, byte[] builtinBytes, byte[] trustBytes,
-                           int shellVersion, long installedGameVersion,
+                           int shellVersion, GameTarget target,
                            LongSupplier clock) {
         this.directory = directory;
         this.builtinBytes = builtinBytes.clone();
         this.trustBytes = trustBytes.clone();
         this.shellVersion = shellVersion;
-        this.installedGameVersion = installedGameVersion;
+        this.target = target;
         this.clock = clock;
     }
 
     public static YkaConfigStore open(Context context) {
+        return open(context, gameTarget(context, selectedPackages(context)));
+    }
+
+    static YkaConfigStore open(Context context, GameTarget target) {
         Context app = context.getApplicationContext();
         try {
             byte[] builtin;
             byte[] trust;
             synchronized(YkaConfigStore.class) {
                 if(sBuiltinAsset == null)
-                    sBuiltinAsset = readBounded(app.getAssets().open(BUILTIN_ASSET),
+                    sBuiltinAsset = YkaConfigFiles.readBounded(
+                            app.getAssets().open(BUILTIN_ASSET),
                             YkaConfigVerifier.MAX_BUNDLE_BYTES);
                 if(sTrustAsset == null)
-                    sTrustAsset = readBounded(app.getAssets().open(TRUST_ASSET),
-                            64 * 1024);
+                    sTrustAsset = YkaConfigFiles.readBounded(
+                            app.getAssets().open(TRUST_ASSET), 64 * 1024);
                 builtin = sBuiltinAsset;
                 trust = sTrustAsset;
             }
             return new YkaConfigStore(new File(app.getFilesDir(), "yka-config"),
-                    builtin, trust, YkaConfigVerifier.SHELL_VERSION,
-                    installedGameVersion(app), System::currentTimeMillis);
+                    builtin, trust, YkaConfigVerifier.SHELL_VERSION, target,
+                    System::currentTimeMillis);
         } catch(IOException error) {
             throw new IllegalStateException("bundled YKA configuration is unavailable",
                     error);
@@ -81,7 +87,7 @@ public final class YkaConfigStore {
     static YkaConfigStore forTests(File directory, byte[] builtinBytes,
                                    byte[] trustBytes, int shellVersion,
                                    long installedGameVersion) {
-        return new YkaConfigStore(directory, builtinBytes, trustBytes, shellVersion,
+        return forTests(directory, builtinBytes, trustBytes, shellVersion,
                 installedGameVersion, System::currentTimeMillis);
     }
 
@@ -90,7 +96,8 @@ public final class YkaConfigStore {
                                    long installedGameVersion,
                                    LongSupplier clock) {
         return new YkaConfigStore(directory, builtinBytes, trustBytes, shellVersion,
-                installedGameVersion, clock);
+                new GameTarget(YkaConfigVerifier.TARGET_PACKAGE, installedGameVersion),
+                clock);
     }
 
     public YkaConfigBundle snapshot() {
@@ -128,7 +135,7 @@ public final class YkaConfigStore {
             ensureDirectory();
 
             File currentFile = file("current.json");
-            byte[] currentBytes = readFileBounded(currentFile,
+            byte[] currentBytes = YkaConfigFiles.readAtomicOrNull(currentFile,
                     YkaConfigVerifier.MAX_BUNDLE_BYTES);
             YkaConfigBundle current = verifyBytes(currentBytes, now, false);
             if(current != null
@@ -164,7 +171,7 @@ public final class YkaConfigStore {
         synchronized(FILE_LOCK) {
             long now = clock.getAsLong();
             for(String name : new String[]{"current.json", "previous.json"}) {
-                byte[] bytes = readFileBounded(file(name),
+                byte[] bytes = YkaConfigFiles.readAtomicOrNull(file(name),
                         YkaConfigVerifier.MAX_BUNDLE_BYTES);
                 YkaConfigBundle candidate = verifyBytes(bytes, now, false);
                 if(sameIdentity(candidate, configId, configVersion, payloadSha))
@@ -182,14 +189,19 @@ public final class YkaConfigStore {
         }
     }
 
+    YkaConfigBundle remoteCurrentSnapshot() {
+        synchronized(FILE_LOCK) {
+            return verifyFile(file("current.json"), clock.getAsLong(), false);
+        }
+    }
+
     long rollbackFloor() {
         synchronized(FILE_LOCK) {
             return highestKnownVersion(clock.getAsLong());
         }
     }
 
-    YkaConfigBundle findByIdentity(String configId, long configVersion,
-                                   String payloadSha) {
+    ConfigMatch findByIdentity(String configId, long configVersion, String payloadSha) {
         if(configId == null || configId.isEmpty() || configVersion < 1
                 || payloadSha == null || payloadSha.isEmpty())
             return null;
@@ -198,11 +210,21 @@ public final class YkaConfigStore {
             for(String name : new String[]{"current.json", "previous.json"}) {
                 YkaConfigBundle candidate = verifyFile(file(name), now, false);
                 if(sameIdentity(candidate, configId, configVersion, payloadSha))
-                    return candidate;
+                    return new ConfigMatch(candidate, false);
             }
             YkaConfigBundle builtin = verifyOrThrow(builtinBytes, now, true);
             return sameIdentity(builtin, configId, configVersion, payloadSha)
-                    ? builtin : null;
+                    ? new ConfigMatch(builtin, true) : null;
+        }
+    }
+
+    static final class ConfigMatch {
+        final YkaConfigBundle config;
+        final boolean bundled;
+
+        private ConfigMatch(YkaConfigBundle config, boolean bundled) {
+            this.config = config;
+            this.bundled = bundled;
         }
     }
 
@@ -234,7 +256,7 @@ public final class YkaConfigStore {
             if(verifyFile(file("current.json"), clock.getAsLong(),
                     false) == null)
                 return null;
-            byte[] value = readFileBounded(file("etag.txt"), 512);
+            byte[] value = YkaConfigFiles.readAtomicOrNull(file("etag.txt"), 512);
             return value == null ? null : normalizeEtag(
                     new String(value, StandardCharsets.UTF_8));
         }
@@ -248,7 +270,7 @@ public final class YkaConfigStore {
      */
     String storedEtag() {
         synchronized(FILE_LOCK) {
-            byte[] value = readFileBounded(file("etag.txt"), 512);
+            byte[] value = YkaConfigFiles.readAtomicOrNull(file("etag.txt"), 512);
             return value == null ? null : normalizeEtag(
                     new String(value, StandardCharsets.UTF_8));
         }
@@ -295,7 +317,7 @@ public final class YkaConfigStore {
             if(candidate != null)
                 highest = Math.max(highest, candidate.configVersion());
         }
-        byte[] stored = readFileBounded(file("highest-version.txt"), 64);
+        byte[] stored = YkaConfigFiles.readAtomicOrNull(file("highest-version.txt"), 64);
         if(stored != null) {
             String text = new String(stored, StandardCharsets.US_ASCII).trim();
             try {
@@ -312,7 +334,8 @@ public final class YkaConfigStore {
     }
 
     private YkaConfigBundle verifyFile(File source, long now, boolean allowExpired) {
-        byte[] bytes = readFileBounded(source, YkaConfigVerifier.MAX_BUNDLE_BYTES);
+        byte[] bytes = YkaConfigFiles.readAtomicOrNull(source,
+                YkaConfigVerifier.MAX_BUNDLE_BYTES);
         return verifyBytes(bytes, now, allowExpired);
     }
 
@@ -343,7 +366,15 @@ public final class YkaConfigStore {
     private YkaConfigBundle verifyOrThrow(byte[] bytes, long now,
                                           boolean allowExpired) {
         return YkaConfigVerifier.verify(bytes, trustBytes, now, shellVersion,
-                installedGameVersion, allowExpired);
+                target.versionForConfiguration(), allowExpired);
+    }
+
+    String targetKey() {
+        return target.cacheKey();
+    }
+
+    long currentTimeMillis() {
+        return clock.getAsLong();
     }
 
     private File file(String name) {
@@ -357,61 +388,48 @@ public final class YkaConfigStore {
     }
 
     private static void writeAtomic(File destination, byte[] bytes) {
-        AtomicFile atomic = new AtomicFile(destination);
-        FileOutputStream output = null;
-        try {
-            output = atomic.startWrite();
-            output.write(bytes);
-            output.flush();
-            output.getFD().sync();
-            atomic.finishWrite(output);
-        } catch(IOException error) {
-            if(output != null) atomic.failWrite(output);
-            throw new IllegalStateException("could not atomically store configuration",
-                    error);
-        }
+        YkaConfigFiles.writeAtomic(destination, bytes,
+                "could not atomically store configuration");
     }
 
-    private static byte[] readFileBounded(File source, int maximum) {
-        // Files here are written through AtomicFile. On Android 5-10 an interrupted
-        // write leaves a truncated base file plus a backup that only openRead()
-        // restores; a plain FileInputStream silently read the truncated bytes.
-        try(FileInputStream input = new AtomicFile(source).openRead()) {
-            return readBounded(input, maximum);
-        } catch(IOException error) {
-            return null;
-        }
-    }
-
-    static byte[] readBounded(InputStream input, int maximum) throws IOException {
-        try(InputStream source = input;
-            ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[16 * 1024];
-            int total = 0;
-            while(true) {
-                int read = source.read(buffer);
-                if(read < 0) break;
-                if(read == 0) continue;
-                total += read;
-                if(total > maximum)
-                    throw new IOException("input exceeds size limit");
-                output.write(buffer, 0, read);
-            }
-            if(total == 0)
-                throw new IOException("input is empty");
-            return output.toByteArray();
-        }
+    static Set<String> selectedPackages(Context context) {
+        return Prefs.getAppFilter(PreferenceManager.getDefaultSharedPreferences(
+                context.getApplicationContext()));
     }
 
     @SuppressWarnings("deprecation")
-    private static long installedGameVersion(Context context) {
+    static GameTarget gameTarget(Context context, Set<String> selectedPackages) {
+        if(selectedPackages == null || selectedPackages.size() != 1)
+            return new GameTarget("", -1);
+        String packageName = selectedPackages.iterator().next();
+        if(packageName == null || packageName.isEmpty())
+            return new GameTarget("", -1);
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(
-                    YkaConfigVerifier.TARGET_PACKAGE, 0);
-            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    packageName, 0);
+            long version = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                     ? info.getLongVersionCode() : info.versionCode;
+            return new GameTarget(packageName, version);
         } catch(PackageManager.NameNotFoundException ignored) {
-            return -1;
+            return new GameTarget(packageName, -1);
+        }
+    }
+
+    static final class GameTarget {
+        final String packageName;
+        final long versionCode;
+
+        GameTarget(String packageName, long versionCode) {
+            this.packageName = packageName;
+            this.versionCode = versionCode;
+        }
+
+        long versionForConfiguration() {
+            return YkaTargetApps.usesConfigurationVersionCodes(packageName) ? versionCode : -1;
+        }
+
+        String cacheKey() {
+            return packageName + ":" + versionCode;
         }
     }
 }

@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /** Validated binding between the frozen game/pool catalog and compact-code catalog. */
 public final class YkaCatalogBundle {
@@ -77,15 +78,18 @@ public final class YkaCatalogBundle {
             throw new IllegalArgumentException("bundled pool catalog is missing");
         if(compactCatalogJson == null || compactCatalogJson.trim().isEmpty())
             throw new IllegalArgumentException("bundled compact catalog is missing");
-        return load(poolCatalogJson, compactCatalogJson,
-                sha256(poolCatalogJson.getBytes(StandardCharsets.UTF_8)),
+        return load(poolCatalogJson, () -> {
+            // Keep the standalone JSON parse error before codec validation.
+            parseObject(compactCatalogJson, "compact catalog");
+            return YkaCompactCodec.loadCatalog(compactCatalogJson, null);
+        }, sha256(poolCatalogJson.getBytes(StandardCharsets.UTF_8)),
                 sha256(compactCatalogJson.getBytes(StandardCharsets.UTF_8)));
     }
 
     static YkaCatalogBundle load(YkaConfigBundle bundle) {
         if(bundle == null)
             throw new IllegalArgumentException("verified configuration is missing");
-        return load(bundle.poolCatalogJson(), bundle.compactCatalogJson(),
+        return load(bundle.poolCatalogJson(), bundle::compactCatalog,
                 bundle.poolCatalogSha256(), bundle.compactCatalogSha256());
     }
 
@@ -94,13 +98,11 @@ public final class YkaCatalogBundle {
     }
 
     private static YkaCatalogBundle load(String poolCatalogJson,
-                                         String compactCatalogJson,
+                                         Supplier<YkaCompactCodec.Catalog> compactLoader,
                                          String verifiedPoolCatalogSha256,
                                          String verifiedCompactCatalogSha256) {
         if(poolCatalogJson == null || poolCatalogJson.trim().isEmpty())
             throw new IllegalArgumentException("bundled pool catalog is missing");
-        if(compactCatalogJson == null || compactCatalogJson.trim().isEmpty())
-            throw new IllegalArgumentException("bundled compact catalog is missing");
 
         CacheKey cacheKey = new CacheKey(verifiedPoolCatalogSha256,
                 verifiedCompactCatalogSha256);
@@ -111,9 +113,7 @@ public final class YkaCatalogBundle {
                 return cached;
 
         JsonObject poolRoot = parseObject(poolCatalogJson, "pool catalog");
-        JsonObject compactRoot = parseObject(compactCatalogJson, "compact catalog");
-        YkaCompactCodec.Catalog compact = YkaCompactCodec.loadCatalog(
-                compactCatalogJson, null);
+        YkaCompactCodec.Catalog compact = compactLoader.get();
 
         int schemaVersion = requiredInt(poolRoot, "schema_version", 1, Integer.MAX_VALUE);
         JsonArray pools = requiredArray(poolRoot, "pools");
@@ -130,16 +130,9 @@ public final class YkaCatalogBundle {
         int fashionCount = requiredInt(gameCatalog, "fashion_catalog_count", 1,
                 Integer.MAX_VALUE);
 
-        JsonArray ordinary = requiredArray(compactRoot, "ordinary");
-        JsonArray background = requiredArray(compactRoot, "background");
-        if(ordinary.size() != compact.ordinaryCount()
-                || background.size() != compact.backgroundCount())
-            throw new IllegalArgumentException("compact catalog counts are inconsistent");
-
-        ArrayList<String> compactKeys = new ArrayList<>(ordinary.size()
-                + background.size());
-        addCompactKeys(compactKeys, ordinary, "ordinary");
-        addCompactKeys(compactKeys, background, "background");
+        int compactOrdinaryCount = compact.ordinaryCount();
+        int compactBackgroundCount = compact.backgroundCount();
+        int compactPoolCount = compactOrdinaryCount + compactBackgroundCount;
         Set<String> seenPoolKeys = new HashSet<>();
         LinkedHashMap<String, List<String>> keysByLotteryId = new LinkedHashMap<>();
         int mappedPoolKeys = 0;
@@ -159,11 +152,11 @@ public final class YkaCatalogBundle {
                 poolBackgroundCount++;
             else
                 poolOrdinaryCount++;
-            boolean included = compactIndex < compactKeys.size()
-                    && key.equals(compactKeys.get(compactIndex));
+            boolean included = compactIndex < compactPoolCount
+                    && key.equals(compact.poolKeyAt(compactIndex));
             String exclusion = c2ExclusionReason(pool);
             if(included) {
-                boolean compactBackground = compactIndex >= ordinary.size();
+                boolean compactBackground = compactIndex >= compactOrdinaryCount;
                 if(compactBackground != backgroundPool)
                     throw new IllegalArgumentException(
                             "pool and compact catalog categories differ: " + key);
@@ -188,7 +181,7 @@ public final class YkaCatalogBundle {
             keysByLotteryId.computeIfAbsent(id, ignored -> new ArrayList<>()).add(key);
             mappedPoolKeys++;
         }
-        if(compactIndex != compactKeys.size())
+        if(compactIndex != compactPoolCount)
             throw new IllegalArgumentException(
                     "compact catalog key is not an ordered subset of the pool catalog");
 
@@ -201,13 +194,12 @@ public final class YkaCatalogBundle {
                 != mappedPoolKeys)
             throw new IllegalArgumentException("declared pool category counts are inconsistent");
 
-        int statusCount = requiredInt(compactRoot, "status_count", 2, 64);
         YkaCatalogBundle loaded = new YkaCatalogBundle(schemaVersion, pools.size(), mappedPoolKeys,
                 fashionSha, fashionCount,
                 verifiedPoolCatalogSha256,
                 verifiedCompactCatalogSha256,
-                compact.catalogId(), compact.contentSha256(), ordinary.size(),
-                background.size(), statusCount, keysByLotteryId);
+                compact.catalogId(), compact.contentSha256(), compactOrdinaryCount,
+                compactBackgroundCount, compact.statusCount(), keysByLotteryId);
         CACHE.put(cacheKey, loaded);
         while(CACHE.size() > MAX_CACHE_ENTRIES) {
             CACHE.remove(CACHE.keySet().iterator().next());
@@ -333,18 +325,6 @@ public final class YkaCatalogBundle {
         catalog.addProperty("background_count", compactBackgroundCount);
         catalog.addProperty("status_count", compactStatusCount);
         return catalog;
-    }
-
-    private static void addCompactKeys(List<String> output, JsonArray entries,
-                                       String name) {
-        for(JsonElement element : entries) {
-            if(!element.isJsonObject())
-                throw new IllegalArgumentException(name + " compact entry must be an object");
-            String key = requiredString(element.getAsJsonObject(), "key");
-            if(key.isEmpty())
-                throw new IllegalArgumentException(name + " compact key is empty");
-            output.add(key);
-        }
     }
 
     private static boolean isBackgroundPool(JsonObject item) {

@@ -1,5 +1,7 @@
 package com.emanuelef.remote_capture.yka.capture;
 
+import com.emanuelef.remote_capture.yka.HistoricalCaptureGolden;
+
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -31,10 +33,7 @@ public class YkaAutoCaptureProcessorRaceIntegrationTest {
         }
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
 
-        Assert.assertNotNull(result);
-        Assert.assertEquals(
-                "0D5BA195F0D939D2E3C02625104C2AEEA75323F2CDFC17CBED9912B8C98EA3E7",
-                result.canonicalSha256);
+        HistoricalCaptureGolden.assertFinalLogin(result);
         Assert.assertTrue(YkaAutoCaptureProcessor.SOURCE_CONFIGURATION.equals(
                 result.analysisSource)
                 || YkaAutoCaptureProcessor.SOURCE_BUILT_IN.equals(

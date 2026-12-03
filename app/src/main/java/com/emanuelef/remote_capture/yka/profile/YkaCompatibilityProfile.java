@@ -52,7 +52,11 @@ public final class YkaCompatibilityProfile {
         this.serverBusinessWrapperTypeIds = Collections.unmodifiableSet(
                 serverBusinessWrapperTypeIds);
         this.keyExchangeTypeIds = Collections.unmodifiableSet(keyExchangeTypeIds);
-        this.businessOpcodes = Collections.unmodifiableMap(new LinkedHashMap<>(businessOpcodes));
+        Map<String, Set<Long>> frozenOpcodes = new LinkedHashMap<>();
+        for(Map.Entry<String, Set<Long>> entry : businessOpcodes.entrySet())
+            frozenOpcodes.put(entry.getKey(),
+                    Collections.unmodifiableSet(new LinkedHashSet<>(entry.getValue())));
+        this.businessOpcodes = Collections.unmodifiableMap(frozenOpcodes);
         this.catalogBundleId = catalogBundleId;
         this.catalogBundleIdValue = Integer.parseInt(catalogBundleId);
         this.parserVersion = parserVersion;

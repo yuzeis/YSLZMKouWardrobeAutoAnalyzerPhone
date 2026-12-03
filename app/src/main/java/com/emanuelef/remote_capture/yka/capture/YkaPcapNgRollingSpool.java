@@ -21,6 +21,10 @@ import java.util.List;
  * Splits complete PCAPNG blocks into valid, disk-backed analysis windows.
  * All methods are called while the capture controller lock is held, except
  * {@link #readInto(Segment, byte[])} and {@link #release(Segment)}.
+ *
+ * <p>An analysis pass reads a prefix of the window that is still being written. The
+ * window is sealed, and its overlap copied into a new file, only when it is full. A
+ * connection therefore stays analyzable from its first byte for a whole window.</p>
  */
 final class YkaPcapNgRollingSpool implements AutoCloseable {
     private static final int HEADER_RESERVE_BYTES = 64 * 1024;
@@ -32,10 +36,20 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
     static final class Segment {
         final File file;
         int length;
+        /** Session offset of the first target block that this window still holds. */
+        final long startOffset;
+        /** A prefix of the window still being written; the spool keeps owning its file. */
+        final boolean live;
 
         Segment(File file, int length) {
+            this(file, length, 0L, false);
+        }
+
+        Segment(File file, int length, long startOffset, boolean live) {
             this.file = file;
             this.length = length;
+            this.startOffset = startOffset;
+            this.live = live;
         }
     }
 
@@ -56,6 +70,10 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
     private OutputStream mCurrentOutput;
     private int mCurrentLength;
     private int mCurrentPayloadBytes;
+    /** Bytes of the current window already handed to an analysis pass. */
+    private int mCurrentAnalyzedLength;
+    private long mCurrentStartOffset;
+    private long mAppendedBytes;
     private int mMaxObservedWindowBytes;
     private File mContextFile;
     private OutputStream mContextOutput;
@@ -115,20 +133,46 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
             mCurrentOutput.write(blocks, offset, blockLength);
             mCurrentLength += blockLength;
             mCurrentPayloadBytes += blockLength;
+            mAppendedBytes += blockLength;
             appendContext(blocks, offset, blockLength);
             mMaxObservedWindowBytes = Math.max(mMaxObservedWindowBytes, mCurrentLength);
             offset += blockLength;
         }
     }
 
+    /**
+     * Returns the oldest window that holds data no analysis pass has read yet. A full
+     * window is handed over whole. Otherwise the caller gets the current window up to
+     * this moment, and later appends keep extending the same file.
+     */
     Segment takeForAnalysis() throws IOException {
-        if(mReady.isEmpty())
-            sealCurrent();
-        return mReady.pollFirst();
+        Segment sealed = mReady.pollFirst();
+        if(sealed != null)
+            return sealed;
+        if(mCurrentOutput == null || mCurrentLength <= mCurrentAnalyzedLength)
+            return null;
+        mCurrentOutput.flush();
+        mCurrentAnalyzedLength = mCurrentLength;
+        return new Segment(mCurrentFile, mCurrentLength, mCurrentStartOffset, true);
     }
 
     boolean hasPendingData() {
-        return !mReady.isEmpty() || mCurrentPayloadBytes > 0;
+        return !mReady.isEmpty()
+                || (mCurrentOutput != null && mCurrentLength > mCurrentAnalyzedLength);
+    }
+
+    /** Target bytes appended in this session, including blocks no longer in a window. */
+    long appendedBytes() {
+        return mAppendedBytes;
+    }
+
+    /**
+     * Session offset of the oldest target block that a pending or future analysis pass
+     * can still read. Data before this offset has left every window.
+     */
+    long analysisStartOffset() {
+        Segment oldest = mReady.peekFirst();
+        return oldest != null ? oldest.startOffset : mCurrentStartOffset;
     }
 
     int currentWindowBytes() {
@@ -158,13 +202,18 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
                     throw new IOException("automatic-capture segment ended early");
                 offset += read;
             }
-            if(input.read() != -1)
+            // A live window keeps growing behind the analyzed prefix.
+            if(!segment.live && input.read() != -1)
                 throw new IOException("automatic-capture segment grew unexpectedly");
         }
     }
 
     void release(Segment segment) {
-        if(segment != null && segment.file.exists() && !segment.file.delete())
+        // The file behind a live prefix is still the current window, or it was sealed
+        // into the ready queue and is deleted when that full window is released.
+        if(segment == null || segment.live)
+            return;
+        if(segment.file.exists() && !segment.file.delete())
             segment.file.deleteOnExit();
     }
 
@@ -193,12 +242,18 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
             mCurrentOutput = currentOutput;
             mCurrentLength = 0;
             mCurrentPayloadBytes = 0;
+            mCurrentAnalyzedLength = 0;
+            mCurrentStartOffset = mAppendedBytes;
             if(mHeader != null) {
                 mCurrentOutput.write(mHeader);
                 mCurrentLength = mHeader.length;
                 mMaxObservedWindowBytes = Math.max(mMaxObservedWindowBytes, mCurrentLength);
             }
+            int beforeContext = mCurrentLength;
             copyContextIntoCurrent();
+            // The header and the overlap were part of the window sealed before this one.
+            mCurrentStartOffset = mAppendedBytes - (mCurrentLength - beforeContext);
+            mCurrentAnalyzedLength = mCurrentLength;
         } catch(IOException error) {
             resetFailedCurrent(currentFile, currentOutput);
             throw error;
@@ -215,6 +270,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         mCurrentOutput = null;
         mCurrentLength = 0;
         mCurrentPayloadBytes = 0;
+        mCurrentAnalyzedLength = 0;
     }
 
     private void sealCurrent() throws IOException {
@@ -222,10 +278,14 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
             return;
         mCurrentOutput.close();
         mCurrentOutput = null;
-        mReady.addLast(new Segment(mCurrentFile, mCurrentLength));
+        // Queue the full window even when a live prefix already covered all of it: an
+        // analysis pass may still be reading that prefix from this file.
+        mReady.addLast(new Segment(mCurrentFile, mCurrentLength, mCurrentStartOffset,
+                false));
         mCurrentFile = null;
         mCurrentLength = 0;
         mCurrentPayloadBytes = 0;
+        mCurrentAnalyzedLength = 0;
     }
 
     private void prependHeaderToExistingSegments() throws IOException {
@@ -269,6 +329,8 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
             mCurrentFile = replacement;
             mCurrentLength = replacementLength;
             mCurrentOutput = replacementOutput;
+            if(mCurrentAnalyzedLength > 0)
+                mCurrentAnalyzedLength += mHeader.length;
         } else {
             // Ready segments retain their queue position while receiving a valid header.
             segment.length = replacementLength;
@@ -283,7 +345,8 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
         while(!mReady.isEmpty()) {
             Segment segment = mReady.removeFirst();
             replaced.addLast(segment == oldSegment
-                    ? new Segment(replacement, oldSegment.length) : segment);
+                    ? new Segment(replacement, oldSegment.length, oldSegment.startOffset,
+                    false) : segment);
         }
         mReady.addAll(replaced);
     }

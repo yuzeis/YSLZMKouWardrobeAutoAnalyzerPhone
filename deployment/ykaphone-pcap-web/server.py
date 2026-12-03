@@ -85,7 +85,6 @@ class CaseRecord:
     manifest: dict[str, Any]
     bundle_size: int
     modified_ns: int
-    capture_size: int | None
 
     @property
     def source_signature(self) -> dict[str, Any]:
@@ -105,37 +104,47 @@ def capture_size(bundle: Path) -> int | None:
         return None
 
 
+def _case_record(root: Path, code: str) -> CaseRecord | None:
+    candidate = root / code
+    if not candidate.is_dir():
+        return None
+
+    try:
+        directory = candidate.resolve(strict=True)
+        if directory.parent != root:
+            return None
+        # Keep case-code matching exact on case-insensitive filesystems.
+        if directory == candidate and directory.name != code:
+            return None
+        bundle = (directory / "bundle.zip").resolve(strict=True)
+        if bundle.parent != directory or not bundle.is_file():
+            return None
+        stat = bundle.stat()
+    except (FileNotFoundError, OSError):
+        return None
+
+    return CaseRecord(
+        code=code,
+        directory=directory,
+        bundle=bundle,
+        manifest=read_json(directory / "manifest.json"),
+        bundle_size=stat.st_size,
+        modified_ns=stat.st_mtime_ns,
+    )
+
+
 def case_records() -> list[CaseRecord]:
     if not CASE_ROOT.is_dir():
         return []
 
     root = CASE_ROOT.resolve()
     records: list[CaseRecord] = []
-    for candidate in CASE_ROOT.iterdir():
-        if not candidate.is_dir() or not CASE_CODE.fullmatch(candidate.name):
+    for candidate in root.iterdir():
+        if not CASE_CODE.fullmatch(candidate.name):
             continue
-        try:
-            directory = candidate.resolve(strict=True)
-            if directory.parent != root:
-                continue
-            bundle = (directory / "bundle.zip").resolve(strict=True)
-            if bundle.parent != directory or not bundle.is_file():
-                continue
-            stat = bundle.stat()
-        except (FileNotFoundError, OSError):
-            continue
-        manifest = read_json(directory / "manifest.json")
-        records.append(
-            CaseRecord(
-                code=candidate.name,
-                directory=directory,
-                bundle=bundle,
-                manifest=manifest,
-                bundle_size=stat.st_size,
-                modified_ns=stat.st_mtime_ns,
-                capture_size=capture_size(bundle),
-            )
-        )
+        record = _case_record(root, candidate.name)
+        if record is not None:
+            records.append(record)
     records.sort(
         key=lambda record: (
             str(record.manifest.get("received_at", "")),
@@ -149,14 +158,12 @@ def case_records() -> list[CaseRecord]:
 def find_case(code: str) -> CaseRecord | None:
     if not CASE_CODE.fullmatch(code):
         return None
-    for record in case_records():
-        if record.code == code:
-            return record
-    return None
+    return _case_record(CASE_ROOT.resolve(), code)
 
 
 def case_payload(record: CaseRecord) -> dict[str, Any]:
     received_at = record.manifest.get("received_at")
+    capture_bytes = capture_size(record.bundle)
     return {
         "code": record.code,
         "received_at": received_at,
@@ -166,9 +173,9 @@ def case_payload(record: CaseRecord) -> dict[str, Any]:
         "manifest_sha256": record.manifest.get("manifest_sha256"),
         "bundle_size": record.bundle_size,
         "bundle_size_human": human_bytes(record.bundle_size),
-        "capture_size": record.capture_size,
-        "capture_size_human": human_bytes(record.capture_size),
-        "has_capture": record.capture_size is not None,
+        "capture_size": capture_bytes,
+        "capture_size_human": human_bytes(capture_bytes),
+        "has_capture": capture_bytes is not None,
         "metadata": sorted(
             name for name, relative in METADATA_FILES.items() if (record.directory / relative).is_file()
         ),

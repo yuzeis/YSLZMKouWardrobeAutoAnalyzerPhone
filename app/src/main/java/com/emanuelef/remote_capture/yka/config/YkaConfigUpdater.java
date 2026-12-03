@@ -174,7 +174,7 @@ public final class YkaConfigUpdater {
                     throw new IOException("configuration response size is invalid");
                 byte[] document;
                 try(InputStream input = connection.getInputStream()) {
-                    document = YkaConfigStore.readBounded(input,
+                    document = YkaConfigFiles.readBounded(input,
                             YkaConfigVerifier.MAX_BUNDLE_BYTES);
                 }
                 if(source.dictionaryUrl == null || source.dictionaryUrl.isEmpty())
@@ -239,7 +239,7 @@ public final class YkaConfigUpdater {
                 if(declaredLength > YkaC1Dictionary.MAX_DICTIONARY_BYTES)
                     throw new IOException("C1 dictionary response size is invalid");
                 try(InputStream input = connection.getInputStream()) {
-                    return YkaConfigStore.readBounded(input,
+                    return YkaConfigFiles.readBounded(input,
                             YkaC1Dictionary.MAX_DICTIONARY_BYTES);
                 }
             } finally {
@@ -309,7 +309,7 @@ public final class YkaConfigUpdater {
         }
 
         static Source load(Context context) throws IOException {
-            byte[] bytes = YkaConfigStore.readBounded(
+            byte[] bytes = YkaConfigFiles.readBounded(
                     context.getAssets().open(SOURCE_ASSET), 16 * 1024);
             JsonElement parsed;
             try {

@@ -84,18 +84,18 @@ public class YkaCatalogBundleTest {
         JsonObject compact = JsonParser.parseString(asset("YKACompactCatalog.json"))
                 .getAsJsonObject().deepCopy();
         JsonArray sourcePools = source.getAsJsonArray("pools");
-        assertEquals(351, sourcePools.size());
-        assertEquals(219, source.getAsJsonObject("pool_counts")
+        assertEquals(368, sourcePools.size());
+        assertEquals(224, source.getAsJsonObject("pool_counts")
                 .get("ordinary").getAsInt());
-        assertEquals(132, source.getAsJsonObject("pool_counts")
+        assertEquals(144, source.getAsJsonObject("pool_counts")
                 .get("background").getAsInt());
-        assertEquals(218, compact.getAsJsonArray("ordinary").size());
-        assertEquals(132, compact.getAsJsonArray("background").size());
+        assertEquals(223, compact.getAsJsonArray("ordinary").size());
+        assertEquals(144, compact.getAsJsonArray("background").size());
         JsonObject excluded = poolByKey(sourcePools, "xmcl5");
         assertTrue(excluded.has("c2_excluded_reason"));
         assertTrue(excluded.get("c2_excluded_reason").isJsonPrimitive());
         assertTrue(!excluded.get("c2_excluded_reason").getAsString().trim().isEmpty());
-        assertEquals("3", YkaCatalogBundle.load(source.toString(), compact.toString()).catalogId());
+        assertEquals("7", YkaCatalogBundle.load(source.toString(), compact.toString()).catalogId());
 
         JsonObject shuffled = compact.deepCopy();
         JsonArray shuffledOrdinary = shuffled.getAsJsonArray("ordinary");

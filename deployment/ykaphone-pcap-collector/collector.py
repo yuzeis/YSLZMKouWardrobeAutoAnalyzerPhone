@@ -1464,10 +1464,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: Any) -> None: logging.info("%s %s", self.client_address[0], fmt % args)
 
-    def _json(self, status: int, value: dict[str, Any]) -> None:
+    def _json(self, status: int, value: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
         self.close_connection = True
-        self.send_response(status); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.send_header("Cache-Control", "no-store"); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(raw)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for name, header_value in extra_headers.items():
+                self.send_header(name, header_value)
+        self.end_headers()
+        self.wfile.write(raw)
 
     def _body(self, limit: int) -> bytes:
         try: length = int(self.headers.get("Content-Length", "-1"))
@@ -1522,9 +1531,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response: dict[str, Any] = {"error": str(error)}
             if error.remaining is not None:
                 response["remaining_daily_uploads"] = error.remaining
+            extra_headers = {}
             if error.retry_after is not None:
-                response["retry_after_seconds"] = error.retry_after; self.close_connection = True; self.send_response(error.status); self.send_header("Retry-After", str(error.retry_after)); raw = json.dumps(response).encode(); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.send_header("Connection", "close"); self.end_headers(); self.wfile.write(raw); return
-            self._json(error.status, response)
+                response["retry_after_seconds"] = error.retry_after
+                extra_headers["Retry-After"] = str(error.retry_after)
+            self._json(error.status, response, extra_headers)
 
     def do_POST(self) -> None: self._dispatch()
     def do_PUT(self) -> None: self._dispatch()

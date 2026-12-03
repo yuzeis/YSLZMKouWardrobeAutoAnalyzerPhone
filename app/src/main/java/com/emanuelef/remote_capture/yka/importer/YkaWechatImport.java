@@ -4,8 +4,6 @@ import com.google.gson.*;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.*;
 
 /** Strict producer/validator for the catalog-driven WeChat mini-program import format. */
@@ -17,6 +15,7 @@ public final class YkaWechatImport {
     private static final Set<String> DRAW_EVIDENCE_LEVELS = new HashSet<>(Arrays.asList("direct", "candidate", "mixed"));
     private static final String DRAW_SOURCE_FIELD = "gp_luckydraw_operate_re.pool_info.amount (protobuf field 5)";
     private static final int COORD_SCALE = 1_000_000;
+    private static final int RAW_JSON_WIDTH = 261;
     private YkaWechatImport() {}
 
     public static final class ImportDataError extends IllegalArgumentException {
@@ -84,9 +83,8 @@ public final class YkaWechatImport {
     }
     public static void validateImportCode(String code) { validateImportCode(code,null,true); }
     public static void validateImportCode(String code, Set<String> knownPoolKeys, Set<String> knownBackgroundKeys, boolean requireAllKnownKeys) {
-        validateImportCode(code, knownPoolKeys, requireAllKnownKeys);
+        JsonArray rows = parseImportRows(code, knownPoolKeys, requireAllKnownKeys);
         if (knownBackgroundKeys == null) return;
-        JsonArray rows = arr(JsonParser.parseString(code), "导入码根节点");
         for (JsonElement element : rows) {
             JsonArray row = element.getAsJsonArray(); String key = row.get(0).getAsString();
             boolean backgroundRow = row.size() == 2;
@@ -94,6 +92,14 @@ public final class YkaWechatImport {
         }
     }
     public static void validateImportCode(String code, Set<String> knownKeys, boolean requireAll) {
+        parseImportRows(code, knownKeys, requireAll);
+    }
+
+    public static JsonArray parseImportRows(String code) {
+        return parseImportRows(code, null, true);
+    }
+
+    private static JsonArray parseImportRows(String code, Set<String> knownKeys, boolean requireAll) {
         JsonElement root; try { root=JsonParser.parseString(code); } catch(RuntimeException e){throw err("导入码不是有效 JSON");}
         JsonArray rows=arr(root,"导入码根节点"); Set<String> seen=new HashSet<>();
         for(int i=0;i<rows.size();i++){
@@ -104,8 +110,11 @@ public final class YkaWechatImport {
             else { long s=num(r.get(2),0,10,"状态"); if(!STATUS.contains((int)s))throw err("状态超出范围"); if(r.size()==5){if(!"".equals(str(r.get(3),"备注")))throw err("备注必须为空"); JsonArray p=arr(r.get(4),"坐标"); if(p.size()<2||p.size()%2!=0)throw err("坐标必须为偶数项"); for(JsonElement x:p)num(x,Integer.MIN_VALUE,Integer.MAX_VALUE,"坐标");}}
         }
         if(requireAll&&knownKeys!=null&&!seen.containsAll(knownKeys))throw err("导入码未覆盖全部卡池");
+        return rows;
     }
-    public static ImportResult generateImportCodeFromReport(JsonObject report,String catalogJson){return generateImportCodeFromReport(report,catalogJson,261,null,false);}
+    public static ImportResult generateImportCodeFromReport(JsonObject report,String catalogJson){
+        return generateImportCodeFromReport(report, catalogJson, RAW_JSON_WIDTH, false);
+    }
     public static ImportResult generateImportCodeFromReport(String reportJson, String catalogJson) {
         return generateImportCodeFromReport(obj(JsonParser.parseString(reportJson), "report"), catalogJson);
     }
@@ -113,9 +122,9 @@ public final class YkaWechatImport {
         JsonObject projected = YkaCompatibilityMode.apply(report, compatibilityMode);
         if (isProjectedCompatibilityReport(projected)) {
             LoadedCatalog catalog = loadCatalog(catalogJson);
-            return generateCompatibility(projected, catalog, 261);
+            return generateCompatibility(projected, catalog, RAW_JSON_WIDTH);
         }
-        return generateImportCodeFromReport(projected, catalogJson, 261, null, false);
+        return generateImportCodeFromReport(projected, catalogJson);
     }
     /** Consumes a report already projected by YkaCompatibilityMode without re-applying it. */
     public static ImportResult generateImportCodeFromProjectedCompatibilityReport(
@@ -126,12 +135,16 @@ public final class YkaWechatImport {
                 || !bool(projectedReport,"export_allowed"))
             throw err("报告未通过可读性与导出门槛，拒绝生成");
         LoadedCatalog catalog = loadCatalog(catalogJson);
-        return generateCompatibility(projectedReport, catalog, 261);
+        return generateCompatibility(projectedReport, catalog, RAW_JSON_WIDTH);
     }
     /** allowPartial only maps unresolved pool status to 0; it never bypasses report evidence gates. */
     public static ImportResult generateImportCodeFromReport(JsonObject report,String catalogJson,int width,Map<String,Boolean> backgroundOwnership,boolean allowPartial){
         if(width<120||width>1200)throw err("详情图宽度必须在120到1200之间");
         if(backgroundOwnership!=null)throw err("外部背景所有权映射已禁用；必须使用命令740场景锁快照");
+        return generateImportCodeFromReport(report, catalogJson, width, allowPartial);
+    }
+    private static ImportResult generateImportCodeFromReport(JsonObject report, String catalogJson,
+                                                              int width, boolean allowPartial) {
         if(!"readable".equals(primitive(report,"analysis_status"))||!bool(report,"export_allowed"))
             throw err("报告未通过可读性与导出门槛，拒绝生成");
         LoadedCatalog catalog=loadCatalog(catalogJson);
@@ -438,33 +451,6 @@ public final class YkaWechatImport {
     private static int scaled(JsonElement e,String key){if(e==null||!e.isJsonPrimitive()||!e.getAsJsonPrimitive().isNumber())throw err("卡池 "+key+" 的槽位中心无效"); try{BigDecimal d=new BigDecimal(e.toString()); if(d.signum()<0||d.compareTo(BigDecimal.ONE)>0||d.scale()>6)throw err("卡池 "+key+" 的槽位中心无效"); return d.movePointRight(6).setScale(0,RoundingMode.UNNECESSARY).intValueExact();}catch(Exception x){throw err("卡池 "+key+" 的槽位中心无效");}}
     private static int roundHalf(long n,long d){if(d<=0)throw err("详情图几何尺寸无效"); return Math.toIntExact(Math.floorDiv(n+d/2,d));}
     private static int intVal(JsonObject o,String k,int fallback){if(o==null||!o.has(k)||!o.get(k).isJsonPrimitive()||!o.get(k).getAsJsonPrimitive().isNumber())return fallback; try{return o.get(k).getAsInt();}catch(Exception e){return fallback;}}
-    private static Set<Long> photoSnapshotIds(JsonElement raw){
-        if(raw==null||!raw.isJsonObject())return null;
-        JsonObject photo=raw.getAsJsonObject();
-        if(!"observed_present".equals(primitive(photo,"status"))||!bool(photo,"completeness")
-                ||!zeroPartialFlag(photo.get("partial_flag")))return null;
-        try{
-            Set<Long> ids=new HashSet<>();
-            JsonArray records=arr(photo.get("records"),"photo_info.records");
-            for(JsonElement element:records){
-                JsonObject record=obj(element,"photo_info record");
-                if(!bool(record,"complete")||!zeroPartialFlag(record.get("partial_flag")))return null;
-                JsonElement values=record.has("photo_ids")?record.get("photo_ids"):record.get("field2_photo_info");
-                for(JsonElement value:arr(values,"photo_info.photo_ids")){
-                    long id;
-                    if(value.isJsonObject()){
-                        JsonObject item=value.getAsJsonObject();
-                        JsonElement idValue=item.has("id")?item.get("id"):item.get("photo_id");
-                        id=num(idValue,1,Integer.MAX_VALUE,"photo_id");
-                    }else id=num(value,1,Integer.MAX_VALUE,"photo_id");
-                    ids.add(id);
-                }
-            }
-            return ids;
-        }catch(ImportDataError error){
-            return null;
-        }
-    }
     private static Set<Long> shotSnapshotIds(JsonElement raw){
         if(raw==null||!raw.isJsonObject())return null;
         JsonObject shot=raw.getAsJsonObject();
@@ -499,12 +485,6 @@ public final class YkaWechatImport {
         }
         Set<Long> owned=new LinkedHashSet<>();for(Map.Entry<Long,Long> entry:latest.entrySet())if(entry.getValue()>0)owned.add(entry.getKey());
         if(latest.isEmpty())warnings.add("背景资源记录缺失或冲突，背景所有权按0输出。"); return latest.isEmpty()?null:owned;
-    }
-    private static boolean zeroPartialFlag(JsonElement value){
-        if(value==null||!value.isJsonPrimitive())return false;
-        JsonPrimitive primitive=value.getAsJsonPrimitive();
-        return (primitive.isBoolean()&&!primitive.getAsBoolean())
-                ||(primitive.isNumber()&&"0".equals(value.toString()));
     }
     private static boolean matchesOwnedByCatalogIds(Set<Long> owned, JsonObject p, String fieldName){
         if(owned==null)return false;

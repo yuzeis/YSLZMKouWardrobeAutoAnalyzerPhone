@@ -15,6 +15,7 @@ import com.emanuelef.remote_capture.yka.pcap.PcapNgException;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCaptureAnalyzer;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode;
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
 import java.util.ArrayList;
@@ -130,17 +131,17 @@ public final class YkaAutoCaptureProcessor {
         checkCancelled();
         String canonical = YkaExportCodec.canonicalizeJsonText(imported.code, false);
         checkCancelled();
-        YkaWechatImport.validateImportCode(canonical);
+        JsonArray rows = YkaWechatImport.parseImportRows(canonical);
         checkCancelled();
         String c2Base64 = "";
         if(catalog != null) {
             try {
                 // Projection belongs inside the fallback: a catalog that cannot represent
                 // this JSON must leave the JSON result intact (C2 is optional).
-                String projected = YkaCompactCodec.projectCanonicalJson(canonical, catalog);
-                byte[] wire = YkaCompactCodec.encode(projected, catalog, null);
+                YkaCompactCodec.Projection projected = YkaCompactCodec.projectRows(rows, catalog);
+                byte[] wire = projected.encode();
                 checkCancelled();
-                if(!projected.equals(YkaCompactCodec.decode(wire, catalog)))
+                if(!projected.canonicalJson().equals(YkaCompactCodec.decode(wire, catalog)))
                     throw new IllegalStateException("automatic C2 self-check failed");
                 c2Base64 = YkaExportCodec.encodeBase64(wire);
                 if(!Arrays.equals(wire, YkaExportCodec.decodeBase64(c2Base64)))
@@ -361,17 +362,38 @@ public final class YkaAutoCaptureProcessor {
             YkaConfigDictionaryPairStore.Snapshot pair) throws PcapNgException {
         if(pair == null)
             throw new IllegalArgumentException("verified pair is missing");
-        return prepareCapture(pcapng, captureLength, pair.config());
+        return prepareCapture(pcapng, captureLength, pair.config(), null);
+    }
+
+    /**
+     * @param captureSha256 upper-case SHA-256 of the first {@code captureLength} bytes
+     *                      when the caller already has it, otherwise {@code null}
+     */
+    static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
+            byte[] pcapng, int captureLength,
+            YkaConfigDictionaryPairStore.Snapshot pair, String captureSha256)
+            throws PcapNgException {
+        if(pair == null)
+            throw new IllegalArgumentException("verified pair is missing");
+        return prepareCapture(pcapng, captureLength, pair.config(), captureSha256);
     }
 
     private static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
             byte[] pcapng, int captureLength, YkaConfigBundle bundle)
             throws PcapNgException {
+        return prepareCapture(pcapng, captureLength, bundle, null);
+    }
+
+    private static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
+            byte[] pcapng, int captureLength, YkaConfigBundle bundle,
+            String precomputedSha256)
+            throws PcapNgException {
         Set<Integer> servicePorts = new LinkedHashSet<>(
                 YkaCompatibilityProfile.builtIn().servicePorts);
         if(bundle != null && bundle.compatibilityProfile() != null)
             servicePorts.addAll(bundle.compatibilityProfile().servicePorts);
-        String captureSha256 = YkaCaptureAnalyzer.captureSha256(pcapng, captureLength);
+        String captureSha256 = precomputedSha256 != null ? precomputedSha256
+                : YkaCaptureAnalyzer.captureSha256(pcapng, captureLength);
         return YkaCaptureAnalyzer.prepare(pcapng, captureLength,
                 servicePorts, captureSha256);
     }

@@ -26,6 +26,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Update-chain regressions found in the Erlosung review (D2 F3/F4, #4). */
 @RunWith(RobolectricTestRunner.class)
@@ -97,11 +98,80 @@ public class YkaConfigPairStoreTest {
                 "yka-config/highest-version.txt").toPath()), StandardCharsets.US_ASCII));
     }
 
+    @Test public void interruptedPairReplaysAtItsPersistedVersions() throws Exception {
+        assertInterruptedUpdateRecovers("config-written", 10, 7, false);
+        assertInterruptedUpdateRecovers("both-written", 10, 7, true);
+        assertInterruptedUpdateRecovers("config-only-update", 10, 6, false);
+        assertInterruptedUpdateRecovers("dictionary-only-update", 9, 7, true);
+    }
+
+    private void assertInterruptedUpdateRecovers(String directory, int configVersion,
+                                                  int dictionaryVersion,
+                                                  boolean dictionaryWasWritten)
+            throws Exception {
+        byte[] c8 = config(8, "cfg-v8"), c9 = config(9, "cfg-v9");
+        byte[] d5 = dictionary(5, "dict-v5"), d6 = dictionary(6, "dict-v6");
+        byte[] nextConfig = config(configVersion, "cfg-v" + configVersion);
+        byte[] nextDictionary = dictionary(dictionaryVersion, "dict-v" + dictionaryVersion);
+        File base = temporaryFolder.newFolder(directory);
+        Assert.assertTrue(pair(base, c8, d5).activateRemotePair(c9, d6));
+
+        // Leave the pair manifests at c9/d6 while advancing each completed store write.
+        if(configVersion > 9)
+            Assert.assertTrue(configStore(base, c8).activateRemote(nextConfig));
+        if(dictionaryWasWritten)
+            Assert.assertTrue(dictionaryStore(base, d5).activateRemote(nextDictionary));
+
+        YkaConfigDictionaryPairStore reopened = pair(base, c8, d5);
+        Assert.assertFalse(reopened.hasCommittedManifest());
+        Assert.assertEquals(8, reopened.snapshot().config().configVersion());
+        Assert.assertEquals(5, reopened.snapshot().dictionary().dictionaryVersion());
+        Assert.assertTrue(reopened.activateRemotePair(nextConfig, nextDictionary));
+        Assert.assertTrue(reopened.hasCommittedManifest());
+        Assert.assertArrayEquals(nextConfig, reopened.activeManifestConfigDocumentBytes());
+        Assert.assertEquals(configVersion, reopened.snapshot().config().configVersion());
+        Assert.assertEquals(dictionaryVersion, reopened.snapshot().dictionary().dictionaryVersion());
+        Assert.assertFalse(reopened.activateRemotePair(nextConfig, nextDictionary));
+    }
+
+    @Test public void interruptedPairRejectsOlderAndDifferentSameVersionDocuments()
+            throws Exception {
+        byte[] c8 = config(8, "cfg-v8"), c9 = config(9, "cfg-v9");
+        byte[] c10 = config(10, "cfg-v10"), otherC10 = config(10, "another-cfg-v10");
+        byte[] d5 = dictionary(5, "dict-v5"), d6 = dictionary(6, "dict-v6");
+        byte[] d7 = dictionary(7, "dict-v7");
+        Instant issuedAt = Instant.parse(dictionaryRoot.get("issued_at").getAsString());
+        byte[] otherD7 = dictionary(7, "dict-v7", issuedAt.plusNanos(1).toString());
+        File base = temporaryFolder.newFolder("reject-incomplete");
+        Assert.assertTrue(pair(base, c8, d5).activateRemotePair(c9, d6));
+        Assert.assertTrue(configStore(base, c8).activateRemote(c10));
+        Assert.assertTrue(dictionaryStore(base, d5).activateRemote(d7));
+
+        YkaConfigDictionaryPairStore reopened = pair(base, c8, d5);
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> reopened.activateRemotePair(c8, d5));
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> reopened.activateRemotePair(otherC10, d7));
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> reopened.activateRemotePair(c10, otherD7));
+        Assert.assertFalse(reopened.hasCommittedManifest());
+        Assert.assertTrue(reopened.activateRemotePair(c10, d7));
+        byte[] reformattedD7 = ("\n" + new String(d7, StandardCharsets.UTF_8) + "\n")
+                .getBytes(StandardCharsets.UTF_8);
+        Assert.assertFalse(reopened.activateRemotePair(c10, reformattedD7));
+    }
+
     @Test public void repeatedVerificationOfTheSameBytesIsCached() throws Exception {
         byte[] c9 = config(9, "cfg-v9");
         YkaConfigBundle first = YkaConfigVerifier.verify(c9, trust, NOW, 1, 1072, false);
+        Long firstOpcode = first.compatibilityProfile().businessOpcodes
+                .get("fashion_info").iterator().next();
+        Assert.assertThrows(UnsupportedOperationException.class,
+                () -> first.compatibilityProfile().businessOpcodes.get("fashion_info").clear());
         YkaConfigBundle second = YkaConfigVerifier.verify(c9.clone(), trust, NOW, 1, 1072,
                 false);
+        Assert.assertTrue(second.compatibilityProfile().businessOpcodes
+                .get("fashion_info").contains(firstOpcode));
         // Callers get their own instance (a test mutates one by reflection), but the
         // verified content and the parsed catalog come from the cache.
         Assert.assertNotSame(first, second);
@@ -150,6 +220,46 @@ public class YkaConfigPairStoreTest {
                 .config().configId());
     }
 
+    @Test public void cachedRemotePairExpiresAndBundledFallbackWorksOffline() throws Exception {
+        File base = temporaryFolder.newFolder("expiry");
+        AtomicLong clock = new AtomicLong(NOW);
+        byte[] c8 = config(8, "cfg-v8");
+        byte[] d5 = dictionary(5, "dict-v5");
+        YkaConfigStore configStore = YkaConfigStore.forTests(new File(base, "yka-config"),
+                c8, trust, 1, 1072, clock::get);
+        YkaConfigDictionaryPairStore store = YkaConfigDictionaryPairStore.forTests(
+                new File(base, "yka-config-pair"), configStore, dictionaryStore(base, d5));
+        Assert.assertTrue(store.activateRemotePair(config(9, "cfg-v9"), d5));
+        YkaConfigDictionaryPairStore.Snapshot active = store.latestOrSnapshot();
+        Assert.assertEquals("cfg-v9", active.config().configId());
+
+        long expiry = active.config().expiresAtMillis();
+        clock.set(expiry - 1);
+        Assert.assertSame(active, store.latestOrSnapshot());
+        clock.set(expiry);
+        YkaConfigDictionaryPairStore.Snapshot fallback = store.latestOrSnapshot();
+        Assert.assertEquals("cfg-v8", fallback.config().configId());
+        Assert.assertSame(fallback, store.latestOrSnapshot());
+    }
+
+    @Test public void bundledConfigKeepsItsUpdatedDictionaryAfterBundleExpiry() throws Exception {
+        File base = temporaryFolder.newFolder("bundled-expiry");
+        AtomicLong clock = new AtomicLong(NOW);
+        byte[] c8 = config(8, "cfg-v8");
+        byte[] d5 = dictionary(5, "dict-v5");
+        YkaConfigStore configStore = YkaConfigStore.forTests(new File(base, "yka-config"),
+                c8, trust, 1, 1072, clock::get);
+        YkaConfigDictionaryPairStore store = YkaConfigDictionaryPairStore.forTests(
+                new File(base, "yka-config-pair"), configStore, dictionaryStore(base, d5));
+        Assert.assertTrue(store.activateRemotePair(c8, dictionary(6, "dict-v6")));
+        YkaConfigDictionaryPairStore.Snapshot active = store.latestOrSnapshot();
+        Assert.assertEquals(6, active.dictionary().dictionaryVersion());
+
+        clock.set(active.config().expiresAtMillis());
+        Assert.assertSame(active, store.latestOrSnapshot());
+        Assert.assertEquals(6, store.snapshot().dictionary().dictionaryVersion());
+    }
+
     @Test public void storedEtagDoesNotRequireARemoteConfigFile() throws Exception {
         YkaConfigStore store = YkaConfigStore.forTests(temporaryFolder.newFolder("etag"),
                 config(8, "cfg-v8"), trust, 1, 1072, () -> NOW);
@@ -163,10 +273,17 @@ public class YkaConfigPairStoreTest {
     private static YkaConfigDictionaryPairStore pair(File base, byte[] builtinConfig,
                                                      byte[] builtinDictionary) {
         return YkaConfigDictionaryPairStore.forTests(new File(base, "yka-config-pair"),
-                YkaConfigStore.forTests(new File(base, "yka-config"), builtinConfig,
-                        trust, 1, 1072, () -> NOW),
-                YkaC1DictionaryStore.forTests(new File(base, "yka-c1-dictionary"),
-                        builtinDictionary, trust));
+                configStore(base, builtinConfig), dictionaryStore(base, builtinDictionary));
+    }
+
+    private static YkaConfigStore configStore(File base, byte[] builtinConfig) {
+        return YkaConfigStore.forTests(new File(base, "yka-config"), builtinConfig,
+                trust, 1, 1072, () -> NOW);
+    }
+
+    private static YkaC1DictionaryStore dictionaryStore(File base, byte[] builtinDictionary) {
+        return YkaC1DictionaryStore.forTests(new File(base, "yka-c1-dictionary"),
+                builtinDictionary, trust);
     }
 
     private static byte[] config(long version, String id) throws Exception {
@@ -185,9 +302,14 @@ public class YkaConfigPairStoreTest {
     }
 
     private static byte[] dictionary(long version, String id) throws Exception {
+        return dictionary(version, id, null);
+    }
+
+    private static byte[] dictionary(long version, String id, String issuedAt) throws Exception {
         JsonObject root = dictionaryRoot.deepCopy();
         root.addProperty("dictionary_version", version);
         root.addProperty("dictionary_id", id);
+        if(issuedAt != null) root.addProperty("issued_at", issuedAt);
         root.remove("signature");
         byte[] canonical = YkaConfigVerifier.canonicalBytes(root);
         byte[] domain = "YKA-C1-DICTIONARY-V1\0".getBytes(StandardCharsets.US_ASCII);

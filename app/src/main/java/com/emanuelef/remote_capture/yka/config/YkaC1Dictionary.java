@@ -73,17 +73,19 @@ public final class YkaC1Dictionary {
     private final String dictionaryId;
     private final long issuedAt;
     private final String payloadSha;
+    private final String signedPayloadSha256;
     private final int activeCatalogId;
     private final Map<Integer, YkaCompactCodec.Catalog> catalogs;
 
     private YkaC1Dictionary(long dictionaryVersion, String dictionaryId,
                             long issuedAt, String payloadSha,
-                            int activeCatalogId,
+                            String signedPayloadSha256, int activeCatalogId,
                             Map<Integer, YkaCompactCodec.Catalog> catalogs) {
         this.dictionaryVersion = dictionaryVersion;
         this.dictionaryId = dictionaryId;
         this.issuedAt = issuedAt;
         this.payloadSha = payloadSha;
+        this.signedPayloadSha256 = signedPayloadSha256;
         this.activeCatalogId = activeCatalogId;
         this.catalogs = Collections.unmodifiableMap(new LinkedHashMap<>(catalogs));
     }
@@ -183,7 +185,7 @@ public final class YkaC1Dictionary {
             throw failure("active C2 catalog is missing");
 
         return new YkaC1Dictionary(dictionaryVersion, dictionaryId, issuedAt,
-                payloadSha, activeCatalogId, catalogs);
+                payloadSha, sha256(canonicalUnsigned), activeCatalogId, catalogs);
     }
 
     public YkaCompactCodec.Catalog activeCatalog() {
@@ -225,6 +227,10 @@ public final class YkaC1Dictionary {
 
     public String payloadSha() {
         return payloadSha;
+    }
+
+    String signedPayloadSha256() {
+        return signedPayloadSha256;
     }
 
     private static void verifyWireContract(JsonObject contract) {
