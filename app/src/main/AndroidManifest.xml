@@ -73,6 +73,11 @@
             android:parentActivityName=".activities.MainActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".yka.assets.YkaAssetsActivity"
+            android:parentActivityName=".activities.MainActivity"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

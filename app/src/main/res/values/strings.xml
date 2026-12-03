@@ -749,4 +749,6 @@
     <string name="yka_diagnostics_clear">Clear</string>
     <string name="yka_diagnostics_copied">Diagnostics copied</string>
     <string name="yka_diagnostics_truncated">(Display truncated. Use Share to get the complete log.)</string>
+    <string name="yka_assets_title">Wardrobe assets</string>
+    <string name="yka_assets_offline">Could not load the assets page. Check your connection and try again.</string>
 </resources>

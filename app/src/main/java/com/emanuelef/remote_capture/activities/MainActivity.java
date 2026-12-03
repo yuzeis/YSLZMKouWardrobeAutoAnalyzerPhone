@@ -98,6 +98,7 @@ import com.emanuelef.remote_capture.yka.export.YkaClipboard;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
 import com.emanuelef.remote_capture.yka.help.YkaCompressionGuideActivity;
 import com.emanuelef.remote_capture.yka.pipeline.YkaAnalyzeActivity;
+import com.emanuelef.remote_capture.yka.assets.YkaAssetsActivity;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticsActivity;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticRepository;
@@ -790,6 +791,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             startActivity(intent);
         } else if(id == R.id.yka_diagnostics) {
             startActivity(new Intent(MainActivity.this, YkaDiagnosticsActivity.class));
+        } else if(id == R.id.yka_assets) {
+            startActivity(new Intent(MainActivity.this, YkaAssetsActivity.class));
         } else if (id == R.id.action_stats) {
             if(mState == AppState.running) {
                 Intent intent = new Intent(MainActivity.this, StatsActivity.class);
