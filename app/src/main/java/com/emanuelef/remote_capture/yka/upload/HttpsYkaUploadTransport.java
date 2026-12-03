@@ -247,6 +247,8 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
 
     private HttpsURLConnection open(YkaCollectorEndpoint endpoint, String path, String method, String contentType)
             throws IOException {
+        if(YkaCollectorEndpoint.isRetiredHostname(endpoint.hostname()))
+            throw new IOException("collector hostname is retired");
         URL url = endpoint.httpsUrl(path);
         HttpsURLConnection connection = connections.open(url);
         if (connection == null || !"https".equalsIgnoreCase(connection.getURL().getProtocol()))

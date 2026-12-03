@@ -168,11 +168,11 @@ public class YkaUploadSessionCompatTest {
         CaptureSettings settings = new CaptureSettings(context,
                 PreferenceManager.getDefaultSharedPreferences(context));
         settings.dump_mode = Prefs.DumpMode.TCP_EXPORTER;
-        settings.collector_address = "m5.ctymc.cn";
-        settings.collector_port = 23406;
+        settings.collector_address = Prefs.YKA_REMOTE_COLLECTOR_HOST;
+        settings.collector_port = Prefs.YKA_REMOTE_COLLECTOR_PORT;
         settings.app_filter = new HashSet<>(Collections.singleton(context.getPackageName()));
         YkaUploadConsent.bind(settings, System.currentTimeMillis(),
-                "m5.ctymc.cn", 23406, "by.ctymc.cn", 23406,
+                settings.collector_address, settings.collector_port, "", 0,
                 YkaUploadConsent.DISCLOSURE_VERSION);
         return settings;
     }

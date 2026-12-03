@@ -67,7 +67,8 @@
     <string name="yka_upload_server">上传到服务器</string>
     <string name="yka_upload_server_info">生成完整且不脱敏的诊断包，并通过配置的安全收集线路上传</string>
     <string name="yka_upload_disclosure_title">上传完整诊断包</string>
-    <string name="yka_upload_disclosure_body">本次单次上传不做脱敏，包含：所选 Android UID 的完整原始 PCAPNG、网络端点和负载、Android ID、Build.FINGERPRINT、设备/系统信息、APP 安装器与 sourceDir、游戏版本与完整签名证书 Base64、有效配置文件、协议帧或分析失败状态、可用时的分析结果与原始 JSON/导入码、运行日志、错误、授权记录和校验和。YKAPhone 不读取联系人、短信或相册；若所选应用与其他包共用 Android UID，PCAPNG 也可能包含该 UID 下其他包的流量。客户端仍受应用私有存储容量上限约束；服务器返回单次码并执行单设备每日次数限制。</string>
+    <string name="yka_upload_disclosure_destination">本次上传的接收地址为 https://%1$s:%2$s。</string>
+    <string name="yka_upload_disclosure_body">本次单次上传不做脱敏，包含：所选 Android UID 的完整原始 PCAPNG、网络端点和负载、Android ID、Build.FINGERPRINT、设备/系统信息、APP 安装器与 sourceDir、游戏版本与完整签名证书 Base64、有效配置文件、协议帧或分析失败状态、可用时的分析结果与原始 JSON/导入码、运行日志、错误、授权记录和校验和。YKAPhone 不读取联系人、短信或相册。若所选应用与其他包共用 Android UID，PCAPNG 也可能包含该 UID 下其他包的流量。客户端未完成的上传会话不会因存放时间自动过期，但仍受应用私有存储容量上限约束。服务器已接收的分片和完整诊断包不会在 24 或 72 小时后自动过期，维护人员可出于容量、合规或事件处理需要管理数据。用户无法通过应用、单次码或 API 删除服务器数据。服务器返回单次码并执行单设备每日次数限制。</string>
     <string name="yka_upload_disclosure_checkbox">我已了解隐私风险，并仅授权本次会话上传完整不脱敏数据</string>
     <string name="yka_upload_disclosure_accept">授权上传并开始</string>
     <string name="yka_upload_notification_channel">YKAPhone 诊断上传</string>
@@ -144,8 +145,7 @@
     <string name="yka_analyze_export_failed">导入码生成失败：%1$s：%2$s</string>
     <string name="yka_remote_collector_route">YKAPhone 在线 PCAP 收集线路</string>
     <string name="yka_remote_collector_route_manual">自定义收集器</string>
-    <string name="yka_remote_collector_route_primary">主线路</string>
-    <string name="yka_remote_collector_route_backup">备用线路</string>
+    <string name="yka_remote_collector_route_official">官方收集器</string>
     <string name="start_button">启动</string>
     <string name="stop_button">停止</string>
     <string name="title_activity_settings">设置</string>
@@ -711,6 +711,10 @@
     <string name="yka_sound_icon_description">音效</string>
     <string name="yka_capture_complete_channel">YKA 抓包完成</string>
     <string name="yka_diagnostics_title">YKA 错误日志</string>
+    <string name="yka_diagnostics_renew_upload">确认向新服务器上传待传包</string>
+    <string name="yka_diagnostics_renew_session">原服务器已停用。本次授权仅用于上传手机中已保存的这份诊断包。会话编号为 %1$s。</string>
+    <string name="yka_diagnostics_renew_queued">这份诊断包已加入新服务器的上传队列，上传完成后可查看回执。</string>
+    <string name="yka_diagnostics_renew_changed">待传包的状态已变化，请刷新查看。</string>
     <string name="yka_diagnostics_description">显示最近五次会话的结构化诊断，包括设备与 Android 构建信息、目标应用身份、抓包与配置状态、上传状态、错误和应用日志。</string>
     <string name="yka_diagnostics_refresh">刷新</string>
     <string name="yka_diagnostics_copy">复制</string>

@@ -13,6 +13,39 @@ import java.util.concurrent.CancellationException;
 /** Contract tests for the automatic-capture terminal state helpers. */
 public class YkaAutoCaptureProcessorStateTest {
     @Test
+    public void rejectedAnalysisExposesOnlyFixedDiagnosticCodes() {
+        JsonObject report = new JsonObject();
+        report.addProperty("analysis_status", "not_triggered");
+        Assert.assertEquals("configured_target_not_observed",
+                YkaAutoCaptureProcessor.configuredRejectionReason(report));
+        report.addProperty("analysis_status", "unreadable");
+        Assert.assertEquals("configured_protocol_unreadable",
+                YkaAutoCaptureProcessor.configuredRejectionReason(report));
+        report.addProperty("analysis_status", "instrumentation_unreadable");
+        Assert.assertEquals("configured_analysis_unreadable",
+                YkaAutoCaptureProcessor.configuredRejectionReason(report));
+
+        report.addProperty("analysis_status", "unrecognized value from input");
+        Assert.assertEquals("configured_wardrobe_unobserved",
+                YkaAutoCaptureProcessor.configuredRejectionReason(report));
+        JsonObject coverage = new JsonObject();
+        JsonObject wardrobe = new JsonObject();
+        wardrobe.addProperty("snapshot_observed", true);
+        coverage.add("wardrobe_presence", wardrobe);
+        report.add("data_coverage", coverage);
+        Assert.assertEquals("configured_wardrobe_export_blocked",
+                YkaAutoCaptureProcessor.configuredRejectionReason(report));
+        JsonObject verdict = new JsonObject();
+        JsonArray blockers = new JsonArray();
+        blockers.add("unrecognized value from input");
+        blockers.add("opcode_mapping_unvalidated");
+        verdict.add("blockers", blockers);
+        report.add("verdict", verdict);
+        Assert.assertEquals("configured_mapping_unvalidated",
+                YkaAutoCaptureProcessor.configuredRejectionReason(report));
+    }
+
+    @Test
     public void identityFailureRecognizesMissingAndConflictSeparately() throws Exception {
         Throwable missing = identityFailure(report("observed_absent", "account_identity_missing"));
         Assert.assertNotNull(missing);

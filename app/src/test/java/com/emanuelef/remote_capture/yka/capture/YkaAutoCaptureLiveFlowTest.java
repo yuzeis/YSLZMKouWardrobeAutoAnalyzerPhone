@@ -18,7 +18,10 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -39,8 +42,13 @@ public class YkaAutoCaptureLiveFlowTest {
                 YkaConfigDictionaryPairStore.open(context).snapshot();
         AtomicReference<YkaAutoCaptureProcessor.Result> exported = new AtomicReference<>();
         AtomicReference<String> failure = new AtomicReference<>();
+        List<String> outcomes = new ArrayList<>();
         CountDownLatch terminal = new CountDownLatch(1);
         YkaAutoCaptureController.Listener listener = new YkaAutoCaptureController.Listener() {
+            @Override public void onAnalysisOutcome(String outcome) {
+                outcomes.add(outcome);
+            }
+
             @Override public void onSuccess(YkaAutoCaptureProcessor.Result result) {
                 exported.set(result);
                 terminal.countDown();
@@ -70,9 +78,12 @@ public class YkaAutoCaptureLiveFlowTest {
                     packetBlock(tcp(true, 100, 0x02, port, new byte[0])),
                     packetBlock(tcp(false, 200, 0x12, port, new byte[0])),
                     packetBlock(tcp(true, 101, 0x10, port, new byte[0])));
+            byte[] openingAck = packetBlock(tcp(true, 101, 0x10, port, new byte[0]));
             byte[] serverData = packetBlock(tcp(false, 201, 0x18, port, server));
+            byte[] serverAck = packetBlock(tcp(false, 201 + server.length, 0x10, port,
+                    new byte[0]));
             byte[] clientData = packetBlock(tcp(true, 101, 0x18, port, client));
-            byte[] whole = concat(header, opening, serverData, clientData);
+            byte[] whole = concat(header, opening, openingAck, serverData, serverAck, clientData);
             YkaAutoCaptureProcessor.Result expected =
                     YkaAutoCaptureProcessor.process(whole, pair);
             Assert.assertNotNull("the synthetic session must be exportable", expected);
@@ -83,14 +94,34 @@ public class YkaAutoCaptureLiveFlowTest {
             setField(controller, "mHeaderAdded", true);
 
             Assert.assertTrue(controller.offerResult(opening).matchedTarget);
-            Assert.assertTrue(controller.offerResult(serverData).matchedTarget);
-            // Let the first pass read the server data before the client frames arrive.
             awaitAnalyzed(controller);
-            // The login frame comes in a chunk that holds no server payload at all.
-            Assert.assertTrue(controller.offerResult(clientData).matchedTarget);
+            Assert.assertEquals(List.of("configured_target_not_observed"), outcomes);
+            // A fresh pass over connection setup without business data has the same outcome.
+            Assert.assertTrue(controller.offerResult(openingAck).matchedTarget);
+            awaitAnalyzed(controller);
+            Assert.assertEquals(List.of("configured_target_not_observed"), outcomes);
+
+            Assert.assertTrue(controller.offerResult(serverData).matchedTarget);
+            // Let the analyzer read the server data before the client frames arrive.
+            awaitAnalyzed(controller);
+            synchronized(field(controller, "mLock")) {
+                Assert.assertTrue(controller.offerResult(serverAck).matchedTarget);
+                ScheduledFuture<?> idle = (ScheduledFuture<?>)field(controller, "mPendingTask");
+                Assert.assertNotNull(idle);
+                Assert.assertTrue("bare ACK should use the idle delay",
+                        idle.getDelay(TimeUnit.MILLISECONDS) > 1_000);
+
+                // The login and wardrobe confirmation arrive in a client-only chunk.
+                Assert.assertTrue(controller.offerResult(clientData).matchedTarget);
+                ScheduledFuture<?> prompt = (ScheduledFuture<?>)field(controller, "mPendingTask");
+                Assert.assertNotSame("client payload should bring the analysis forward", idle, prompt);
+                Assert.assertTrue(idle.isCancelled());
+                Assert.assertTrue(prompt.getDelay(TimeUnit.MILLISECONDS) <= 500);
+            }
 
             Assert.assertTrue("no terminal callback", terminal.await(30, TimeUnit.SECONDS));
             Assert.assertNull(failure.get());
+            Assert.assertEquals("candidate_validated", outcomes.get(outcomes.size() - 1));
             YkaAutoCaptureProcessor.Result result = exported.get();
             Assert.assertEquals(expected.canonicalJson, result.canonicalJson);
             Assert.assertEquals(expected.c2Base64, result.c2Base64);

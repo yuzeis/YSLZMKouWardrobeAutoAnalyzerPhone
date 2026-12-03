@@ -29,6 +29,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Streams bounded PCAPNG analysis windows and completes the export pipeline exactly once. */
 public final class YkaAutoCaptureController implements AutoCloseable {
@@ -43,7 +44,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             "ANALYSIS_INPUT_LOST";
     private static final long ANALYSIS_COALESCE_MS = 75;
     private static final long ANALYSIS_MAX_WAIT_MS = 500;
-    /** Upper bound for data that cannot complete a server frame by itself. */
+    /** Maximum wait for retained chunks with no TCP payload or connection change. */
     static final long ANALYSIS_IDLE_WAIT_MS = 2_000;
     private static final long COMPLETE_STABILITY_PERIOD_MS = 1200;
     private static final int CAPACITY_RETRY_LIMIT = 8;
@@ -56,6 +57,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
     public interface Listener {
         default void onFirstYkaFrame() { }
+        /** Last completed analysis pass. A validated candidate still awaits stable export. */
+        default void onAnalysisOutcome(String outcome) { }
         /**
          * Every service connection seen so far began before the oldest data that analysis
          * can still read, and no export candidate exists. Capture keeps running: only a
@@ -91,6 +94,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private boolean mFinalizingCandidate;
     private boolean mTerminalCallbackDelivered;
     private String mLastError;
+    private String mLastReportedOutcome;
     private String mCandidateFingerprint;
     private long mCandidateSinceNanos;
     private long mCandidateCaptureGeneration;
@@ -287,12 +291,11 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             if(filtered.serviceConnectionOpened)
                 mLastServiceOpenOffset = mSpool.appendedBytes();
             if(mHeaderAdded && !mAnalysisRunning) {
-                if(shouldStartAnalysis(filtered.serverPayload, filtered.connectionControl))
+                if(shouldStartAnalysis(filtered.tcpPayload, filtered.connectionControl))
                     scheduleAnalysisLocked(analysisDelayLocked());
                 else if(mPendingTask == null || mPendingTask.isDone())
-                    // Client data and bare acknowledgements cannot complete a server
-                    // frame. They wait for the pass that server data, a connection
-                    // change or the completion timer starts, or at most this long.
+                    // Bare acknowledgements can be read on the next analysis pass,
+                    // or when the idle timer expires.
                     scheduleAnalysisLocked(ANALYSIS_IDLE_WAIT_MS);
             }
             return new OfferResult(true, filtered.matchedTarget);
@@ -534,24 +537,36 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         boolean analysisTimedOut = false;
         long capacityRetryDelayMillis = 0;
         long raceStartedNanos = System.nanoTime();
+        AtomicReference<String> rejection = new AtomicReference<>("no_export_candidate");
+        String outcome;
         try {
             if(preparationFailure != null)
                 throw preparationFailure;
             result = YkaAutoCaptureProcessor.processFastest(
                     prepared, mConfigPair, mCandidateWorkers,
-                    mCompatibilityMode);
+                    mCompatibilityMode, rejection);
+            outcome = result == null ? rejection.get() : "candidate_validated";
         } catch(RuntimeException error) {
             String message = error.getClass().getSimpleName() + ": " + safeMessage(error);
             if(YkaFirstSuccessRace.isCapacityExhausted(error)) {
                 // A previous candidate may still be unwinding after cancellation. This is
                 // transient capacity pressure, not a deadline failure or terminal state.
                 retryAfterCapacity = true;
+                outcome = "worker_capacity_pending";
             } else if(YkaAutoCaptureProcessor.isAccountIdentityConflicted(error)) {
+                outcome = "account_identity_conflicted";
                 terminalFailureReason = FAILURE_ACCOUNT_IDENTITY_CONFLICT
                         + ": multiple account identities were observed";
             } else if(YkaFirstSuccessRace.isTimeout(error)) {
                 analysisTimedOut = true;
+                outcome = "analysis_timeout";
             } else {
+                if(preparationFailure != null)
+                    outcome = "capture_input_unreadable";
+                else if(YkaAutoCaptureProcessor.isAccountIdentityMissing(error))
+                    outcome = "account_identity_missing";
+                else
+                    outcome = "analysis_error";
                 synchronized(mLock) {
                     if(!message.equals(mLastError)) {
                         Log.w(TAG, "Automatic export gate not ready: " + message);
@@ -567,6 +582,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
         long raceMillis = elapsedMillis(raceStartedNanos);
         long analysisMillis = elapsedMillis(startedNanos);
+        reportAnalysisOutcome(outcome);
         Listener listener = null;
         Listener rangeListener = null;
         YkaAutoCaptureProcessor.Result completedResult = null;
@@ -842,9 +858,21 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         }
     }
 
+    private void reportAnalysisOutcome(String outcome) {
+        synchronized(mCallbackLock) {
+            synchronized(mLock) {
+                if(mClosed || mCompleted || mListener == null
+                        || outcome.equals(mLastReportedOutcome))
+                    return;
+                mLastReportedOutcome = outcome;
+            }
+            mListener.onAnalysisOutcome(outcome);
+        }
+    }
+
     /** Whether a chunk appended while idle should start an analysis pass by itself. */
-    static boolean shouldStartAnalysis(boolean serverPayload, boolean connectionControl) {
-        return serverPayload || connectionControl;
+    static boolean shouldStartAnalysis(boolean tcpPayload, boolean connectionControl) {
+        return tcpPayload || connectionControl;
     }
 
     /**

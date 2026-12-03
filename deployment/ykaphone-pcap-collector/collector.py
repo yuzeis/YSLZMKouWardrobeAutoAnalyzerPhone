@@ -8,6 +8,7 @@ import contextlib
 import errno
 import hashlib
 import http.server
+import ipaddress
 import json
 import logging
 import os
@@ -23,14 +24,13 @@ import threading
 import time
 import uuid
 import zipfile
-import ipaddress
 import zlib
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-REQUIRED_TLS_SERVER_NAMES = ("m5.ctymc.cn", "by.ctymc.cn")
+REQUIRED_TLS_SERVER_NAME = "diag.yslzm.nyarot.com"
 EXPECTED_TLS_PORT = 23406
 REQUIRED_UPLOAD_ROUTES = ("/v1/uploads/init", "/v1/uploads/", "/finalize")
 
@@ -88,6 +88,17 @@ class Settings:
     def __init__(self) -> None:
         self.root = Path(os.environ.get("YKAPCAP_ROOT", "/var/lib/ykaphone-pcap")).resolve()
         self.host = os.environ.get("YKAPCAP_BIND_HOST", "0.0.0.0")
+        trust_loopback_proxy = os.environ.get("YKAPCAP_TRUST_LOOPBACK_PROXY", "0")
+        if trust_loopback_proxy not in {"0", "1"}:
+            raise ApiError(500, "invalid server setting YKAPCAP_TRUST_LOOPBACK_PROXY")
+        self.trust_loopback_proxy = trust_loopback_proxy == "1"
+        if self.trust_loopback_proxy:
+            try:
+                valid_bind = "%" not in self.host and ipaddress.ip_address(self.host).is_loopback
+            except ValueError:
+                valid_bind = False
+            if not valid_bind:
+                raise ApiError(500, "YKAPCAP_TRUST_LOOPBACK_PROXY requires a numeric loopback bind host")
         self.port = env_int("YKAPCAP_PORT", 23406, 1)
         self.cert = Path(os.environ.get("YKAPCAP_TLS_CERT", "/etc/ykaphone-pcap/tls/server.crt"))
         self.key = Path(os.environ.get("YKAPCAP_TLS_KEY", "/etc/ykaphone-pcap/tls/server.key"))
@@ -1292,7 +1303,9 @@ class Store:
                 for published in (bundle, temporary / "manifest.json"):
                     os.chown(published, -1, case_root.st_gid)
                     published.chmod(0o640)
-                temporary.chmod(0o2750)
+                # The case inherits its group from the parent. A sealed case only
+                # needs reader traversal; the systemd service forbids setting setgid.
+                temporary.chmod(0o750)
         except BaseException as error:
             if created:
                 shutil.rmtree(temporary, ignore_errors=True)
@@ -1640,9 +1653,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if value < 0: raise ApiError(400, f"{name} must be nonnegative")
         return value
 
+    def _source_ip(self) -> str:
+        peer = self.client_address[0]
+        if not self.settings.trust_loopback_proxy or not ipaddress.ip_address(peer).is_loopback:
+            return peer
+        addresses = self.headers.get_all("X-Real-IP", [])
+        if len(addresses) != 1 or "%" in addresses[0]:
+            raise ApiError(400, "loopback proxy requires one valid X-Real-IP")
+        try:
+            address = ipaddress.ip_address(addresses[0])
+        except ValueError as error:
+            raise ApiError(400, "loopback proxy requires one valid X-Real-IP") from error
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        return str(address)
+
     def _dispatch(self) -> None:
         try:
-            source_ip = self.client_address[0]
+            source_ip = self._source_ip()
             if self.command == "POST" and self.path == "/v1/uploads/init":
                 self.collector._identity(self.headers)
                 require_id(self.headers.get("Idempotency-Key"), "Idempotency-Key")
@@ -1685,6 +1713,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     def __init__(self, address: tuple[str, int], handler: type[Handler], settings: Settings, context: ssl.SSLContext | None = None):
+        if settings.trust_loopback_proxy and ":" in address[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(address, handler); self.settings = settings; self.collector = Store(settings); self.slots = threading.BoundedSemaphore(settings.max_connections); self.context = context
     def get_request(self) -> tuple[Any, Any]:
         request, client_address = super().get_request()
@@ -1726,10 +1756,9 @@ def prepare(settings: Settings) -> ssl.SSLContext:
         certificate = ssl._ssl._test_decode_cert(str(settings.cert))
     except (OSError, ssl.SSLError, ValueError) as error:
         raise ApiError(500, "TLS certificate cannot be decoded") from error
-    san_names = {value for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"}
-    missing_names = [name for name in REQUIRED_TLS_SERVER_NAMES if name not in san_names]
-    if missing_names:
-        raise ApiError(500, "TLS certificate SAN does not cover required collector hostnames")
+    san_names = {value.lower() for kind, value in certificate.get("subjectAltName", ()) if kind == "DNS"}
+    if REQUIRED_TLS_SERVER_NAME not in san_names:
+        raise ApiError(500, f"TLS certificate SAN must include {REQUIRED_TLS_SERVER_NAME}")
     route_constants = tuple(value for value in Handler._dispatch.__code__.co_consts if isinstance(value, str))
     if any(not any(route in value for value in route_constants) for route in REQUIRED_UPLOAD_ROUTES):
         raise ApiError(500, "collector HTTPS upload routes are incomplete")

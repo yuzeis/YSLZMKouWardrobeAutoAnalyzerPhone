@@ -257,6 +257,36 @@ public class YkaContentResolverTest {
                 frame.getTransport().startsWith("content_fallback:")));
     }
 
+    @Test public void configuredWrappedShotAcceptsRepeatedVarintField7WithCompleteTriple() {
+        byte[] shot = proto(field(2, 1), field(3, 0),
+                field(6, 123), field(6, 1), field(6, 0), field(7, 701), field(7, 702));
+        YkaContentResolver.Result result = resolveWrappedShot(shot);
+        assertEquals("profile", result.mode);
+        assertEquals(1, result.serverFrames.size());
+        YkaProtocol.CompactFrame resolved = result.serverFrames.get(0);
+        assertEquals(YkaBusiness.PHOTO_OPERATE_RE, resolved.getTypeId());
+        assertArrayEquals(shot, resolved.getPayload());
+        JsonObject unlocks = YkaBusiness.analyze(result.serverFrames, result.clientFrames)
+                .getAsJsonObject("shot_src_unlocks");
+        assertEquals("observed_present", unlocks.get("status").getAsString());
+        assertEquals(1, unlocks.getAsJsonArray("owned_tmp_ids").size());
+        assertEquals(123, unlocks.getAsJsonArray("owned_tmp_ids").get(0).getAsInt());
+    }
+
+    @Test public void configuredWrappedShotRejectsMixedWireTypesInField7() {
+        byte[] shot = proto(field(2, 1), field(3, 0), field(6, 123), field(6, 1), field(6, 0),
+                field(7, 701), fieldBytes(7, proto(field(1, 9), field(5, 1))));
+        assertEquals("profile_unvalidated", resolveWrappedShot(shot).mode);
+    }
+
+    @Test public void configuredWrappedShotWithVarintField7RequiresCompleteTriple() {
+        byte[] incomplete = proto(field(2, 1), field(3, 0), field(6, 123), field(6, 1),
+                field(7, 701), field(7, 702));
+        byte[] field7Only = proto(field(2, 1), field(3, 0), field(7, 701), field(7, 702));
+        assertEquals("profile_unvalidated", resolveWrappedShot(incomplete).mode);
+        assertEquals("profile_unvalidated", resolveWrappedShot(field7Only).mode);
+    }
+
     @Test public void configuredEmptySnapshotsAreEvidenceWithAnEmptyValue() {
         byte[] emptyInventory = proto(field(2, 1), field(3, 0));
         YkaContentResolver.Result result = YkaContentResolver.resolve(Arrays.asList(
@@ -350,6 +380,13 @@ public class YkaContentResolverTest {
                 Arrays.<YkaProtocol.CompactFrame>asList(),
                 YkaCompatibilityProfile.builtIn());
         assertTrue(result.serverFrames.isEmpty());
+    }
+
+    private static YkaContentResolver.Result resolveWrappedShot(byte[] payload) {
+        return YkaContentResolver.resolve(
+                Arrays.asList(YkaProtocol.normalizedFrame(0, 34,
+                        wrapped((int)YkaBusiness.PHOTO_OPERATE_RE, payload), "mppc")),
+                Arrays.<YkaProtocol.CompactFrame>asList(), YkaCompatibilityProfile.builtIn());
     }
 
     private static byte[] proto(byte[]... fields) {

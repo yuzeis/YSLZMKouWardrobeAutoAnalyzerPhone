@@ -80,7 +80,7 @@ public final class YkaCompatibilityMode {
     }
     public static boolean isApplied(JsonObject report) { return isCompatibilityReport(report); }
 
-    private static boolean hasWardrobeEvidence(JsonObject report) {
+    public static boolean hasWardrobeEvidence(JsonObject report) {
         if (!report.has("data_coverage") || !report.get("data_coverage").isJsonObject()) return false;
         JsonObject cov = report.getAsJsonObject("data_coverage");
         if (!cov.has("wardrobe_presence") || !cov.get("wardrobe_presence").isJsonObject()) return false;

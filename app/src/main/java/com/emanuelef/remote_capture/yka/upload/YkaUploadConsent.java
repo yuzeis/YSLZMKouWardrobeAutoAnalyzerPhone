@@ -3,7 +3,7 @@ package com.emanuelef.remote_capture.yka.upload;
 import com.emanuelef.remote_capture.model.CaptureSettings;
 import com.emanuelef.remote_capture.model.Prefs;
 
-/** Session-only consent binding for the exact disclosed collector routes and schema. */
+/** Session-only consent binding for the exact disclosed collector and schema. */
 public final class YkaUploadConsent {
     public static final int DISCLOSURE_VERSION = 4;
 
@@ -46,23 +46,13 @@ public final class YkaUploadConsent {
                                        int disclosureVersion,
                                        String actualPrimaryHost, int actualPrimaryPort,
                                        String actualFallbackHost, int actualFallbackPort) {
-        boolean noFallback = emptyHost(actualFallbackHost) && actualFallbackPort == 0
-                && emptyHost(consentedFallbackHost) && consentedFallbackPort == 0;
-        boolean matchingFallback = !emptyHost(actualFallbackHost)
-                && !emptyHost(consentedFallbackHost)
-                && validPort(consentedFallbackPort) && validPort(actualFallbackPort)
-                && consentedFallbackPort == actualFallbackPort
-                && sameHost(consentedFallbackHost, actualFallbackHost);
-        return dumpMode == Prefs.DumpMode.TCP_EXPORTER
-                && acceptedAtEpochMillis > 0L
-                && disclosureVersion == DISCLOSURE_VERSION
-                && validPort(consentedPrimaryPort)
-                && consentedPrimaryPort == actualPrimaryPort
-                && sameHost(consentedPrimaryHost, actualPrimaryHost)
-                && (noFallback || matchingFallback);
+        return emptyHost(actualFallbackHost) && actualFallbackPort == 0
+                && isStoredRouteGrantValid(dumpMode, acceptedAtEpochMillis,
+                consentedPrimaryHost, consentedPrimaryPort,
+                consentedFallbackHost, consentedFallbackPort, disclosureVersion,
+                actualPrimaryHost, actualPrimaryPort);
     }
 
-    /** Validates the immutable fallback snapshot stored in CaptureSettings for this session. */
     private static boolean isStoredRouteGrantValid(
             Prefs.DumpMode dumpMode, long acceptedAtEpochMillis,
             String consentedPrimaryHost, int consentedPrimaryPort,
@@ -73,35 +63,10 @@ public final class YkaUploadConsent {
                 && disclosureVersion == DISCLOSURE_VERSION
                 && validPort(consentedPrimaryPort)
                 && consentedPrimaryPort == actualPrimaryPort
+                && YkaCollectorEndpoint.isValidHostname(actualPrimaryHost)
+                && !YkaCollectorEndpoint.isRetiredHostname(actualPrimaryHost)
                 && sameHost(consentedPrimaryHost, actualPrimaryHost)
-                && isAllowedEndpointPair(actualPrimaryHost, actualPrimaryPort,
-                selectedFallbackHost, selectedFallbackPort);
-    }
-
-    /** Returns only a fallback explicitly represented by a built-in route selection. */
-    public static String fallbackHostForRoute(String route, String primaryHost, int primaryPort) {
-        if(primaryPort != Prefs.YKA_REMOTE_COLLECTOR_PORT)
-            return "";
-        if(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY.equals(route)
-                && Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST.equalsIgnoreCase(primaryHost))
-            return Prefs.YKA_REMOTE_COLLECTOR_BACKUP_HOST;
-        if(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_BACKUP.equals(route)
-                && Prefs.YKA_REMOTE_COLLECTOR_BACKUP_HOST.equalsIgnoreCase(primaryHost))
-            return Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST;
-        return "";
-    }
-
-    private static boolean isAllowedEndpointPair(String primaryHost, int primaryPort,
-                                                 String fallbackHost, int fallbackPort) {
-        if(emptyHost(fallbackHost) && fallbackPort == 0)
-            return true;
-        if(primaryPort != Prefs.YKA_REMOTE_COLLECTOR_PORT
-                || fallbackPort != Prefs.YKA_REMOTE_COLLECTOR_PORT)
-            return false;
-        return (Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST.equalsIgnoreCase(primaryHost)
-                && Prefs.YKA_REMOTE_COLLECTOR_BACKUP_HOST.equalsIgnoreCase(fallbackHost))
-                || (Prefs.YKA_REMOTE_COLLECTOR_BACKUP_HOST.equalsIgnoreCase(primaryHost)
-                && Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST.equalsIgnoreCase(fallbackHost));
+                && emptyHost(selectedFallbackHost) && selectedFallbackPort == 0;
     }
 
     private static void clear(CaptureSettings settings) {

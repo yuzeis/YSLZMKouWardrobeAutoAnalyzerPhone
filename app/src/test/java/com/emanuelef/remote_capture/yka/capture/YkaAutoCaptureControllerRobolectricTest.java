@@ -198,7 +198,7 @@ public class YkaAutoCaptureControllerRobolectricTest {
         }
     }
 
-    @Test public void clientOnlyDataWaitsForServerDataOrTheIdleLimit()
+    @Test public void bareAcknowledgementsWaitForPayloadOrTheIdleLimit()
             throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         try(YkaAutoCaptureController controller = new YkaAutoCaptureController(
@@ -208,24 +208,25 @@ public class YkaAutoCaptureControllerRobolectricTest {
             setField(controller, "mHeaderAdded", true);
             int port = controller.primaryServicePort();
 
-            // A client packet and a bare server acknowledgement cannot finish a frame.
-            Assert.assertTrue(controller.offerResult(
-                    tcpPacketBlock(40000, port, 0x18, new byte[]{1, 2, 3})).matchedTarget);
-            Assert.assertTrue(controller.offerResult(
-                    tcpPacketBlock(port, 40000, 0x10, new byte[0])).matchedTarget);
-            ScheduledFuture<?> idle = (ScheduledFuture<?>)getField(controller, "mPendingTask");
-            Assert.assertNotNull(idle);
-            Assert.assertTrue(idle.getDelay(TimeUnit.MILLISECONDS) > 1_000);
-            Assert.assertTrue(spool.hasPendingData());
-            Assert.assertEquals(2L, getField(controller, "mCaptureGeneration"));
+            synchronized(getField(controller, "mLock")) {
+                Assert.assertTrue(controller.offerResult(
+                        tcpPacketBlock(40000, port, 0x10, new byte[0])).matchedTarget);
+                ScheduledFuture<?> idle = (ScheduledFuture<?>)getField(controller, "mPendingTask");
+                Assert.assertNotNull(idle);
+                Assert.assertTrue(controller.offerResult(
+                        tcpPacketBlock(port, 40000, 0x10, new byte[0])).matchedTarget);
+                Assert.assertSame(idle, getField(controller, "mPendingTask"));
+                Assert.assertTrue(idle.getDelay(TimeUnit.MILLISECONDS) > 1_000);
+                Assert.assertTrue(spool.hasPendingData());
+                Assert.assertEquals(2L, getField(controller, "mCaptureGeneration"));
 
-            // Server payload brings forward the pass that also reads the packets above.
-            controller.offerResult(tcpPacketBlock(port, 40000, 0x18, new byte[]{4}));
-            ScheduledFuture<?> prompt = (ScheduledFuture<?>)getField(controller,
-                    "mPendingTask");
-            Assert.assertNotSame(idle, prompt);
-            Assert.assertTrue(idle.isCancelled());
-            Assert.assertTrue(prompt.getDelay(TimeUnit.MILLISECONDS) <= 500);
+                Assert.assertTrue(controller.offerResult(
+                        tcpPacketBlock(port, 40000, 0x18, new byte[]{4})).matchedTarget);
+                ScheduledFuture<?> prompt = (ScheduledFuture<?>)getField(controller, "mPendingTask");
+                Assert.assertNotSame(idle, prompt);
+                Assert.assertTrue(idle.isCancelled());
+                Assert.assertTrue(prompt.getDelay(TimeUnit.MILLISECONDS) <= 500);
+            }
             Assert.assertTrue(YkaAutoCaptureController.shouldStartAnalysis(false, true));
             Assert.assertFalse(YkaAutoCaptureController.shouldStartAnalysis(false, false));
         }

@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat;
 import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
+import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -81,6 +82,8 @@ public final class YkaUploadService extends Service {
         YkaCollectorEndpoint primary = new YkaCollectorEndpoint(primaryHost, port, false);
         YkaCollectorEndpoint fallback = fallbackHost == null || fallbackHost.trim().isEmpty()
                 ? null : new YkaCollectorEndpoint(fallbackHost, port, true);
+        if(YkaCollectorEndpoint.isRetiredHostname(primary.hostname()) || fallback != null)
+            throw new IOException("upload requires consent to a current collector");
         YkaUploadBundleBuilder builder = new YkaUploadBundleBuilder(
                 session.getName(), System.currentTimeMillis(), new YkaPrivateUploadStore(session),
                 analysisStatus, failureReason);
@@ -114,8 +117,7 @@ public final class YkaUploadService extends Service {
             try {
                 File session = requirePrivateSession(context, entry);
                 YkaPendingUploadState pending = YkaPendingUploadState.load(session);
-                if(!pending.usesCurrentDisclosure()
-                        || !pending.retryAllowed(System.currentTimeMillis()))
+                if(!mayResume(pending))
                     continue;
                 if(startPending(context, session, pending.diagnosticSessionId())) queued++;
             } catch(IOException | RuntimeException error) {
@@ -123,6 +125,61 @@ public final class YkaUploadService extends Service {
             }
         }
         return queued;
+    }
+
+    /** A disclosure applies to the one retained archive shown on screen. */
+    public static final class RetainedUpload {
+        public final String sessionId;
+        private final String archiveSha256;
+        private final File directory;
+
+        private RetainedUpload(YkaPendingUploadState pending) throws IOException {
+            sessionId = pending.diagnosticSessionId();
+            archiveSha256 = pending.recordedArchiveSha256();
+            directory = pending.directory();
+        }
+    }
+
+    @Nullable
+    public static RetainedUpload nextRetiredUpload(Context context) {
+        File root = new File(context.getNoBackupFilesDir(), SESSION_ROOT);
+        File[] sessions = root.listFiles(File::isDirectory);
+        if(sessions == null) return null;
+        for(File entry : sessions) {
+            try {
+                File directory = requirePrivateSession(context, entry);
+                YkaPendingUploadState pending = YkaPendingUploadState.load(directory);
+                if(pending.usesCurrentDisclosure() && pending.needsCollectorMigration())
+                    return new RetainedUpload(pending);
+            } catch(IOException | RuntimeException invalid) {
+                Log.w(TAG, "Skipping invalid retained diagnostic bundle");
+            }
+        }
+        return null;
+    }
+
+    /** Called on the diagnostic viewer's worker only after the owner confirms the new recipient. */
+    public static boolean authorizeRetiredUpload(Context context, RetainedUpload shown,
+                                                 long acceptedAt) throws IOException {
+        File directory = requirePrivateSession(context, shown.directory);
+        String path = normalizedSessionPath(directory);
+        synchronized(RETENTION_LOCK) {
+            if(ACTIVE_SESSION_PATHS.contains(path) || STARTING_SESSION_PATHS.contains(path)
+                    || !PREPARING_SESSION_PATHS.add(path)) return false;
+        }
+        try {
+            YkaPendingUploadState pending = YkaPendingUploadState.load(directory);
+            if(!pending.usesCurrentDisclosure() || !pending.needsCollectorMigration()
+                    || !shown.sessionId.equals(pending.diagnosticSessionId())
+                    || !shown.archiveSha256.equals(pending.recordedArchiveSha256())) return false;
+            YkaCollectorEndpoint official = new YkaCollectorEndpoint(
+                    Prefs.YKA_REMOTE_COLLECTOR_HOST, Prefs.YKA_REMOTE_COLLECTOR_PORT, false);
+            if(!pending.renewCollectorConsent(official, acceptedAt)) return false;
+            startPending(context, directory, shown.sessionId);
+            return true;
+        } finally {
+            releasePreparingSession(directory);
+        }
     }
 
     static boolean startPending(Context context, File directory,
@@ -650,8 +707,7 @@ public final class YkaUploadService extends Service {
         for(File session : sessions) {
             try {
                 YkaPendingUploadState pending = YkaPendingUploadState.load(session);
-                if(pending.usesCurrentDisclosure()
-                        && pending.retryAllowed(System.currentTimeMillis())) return session;
+                if(mayResume(pending)) return session;
             } catch(IOException ignored) { }
         }
         return null;
@@ -659,8 +715,13 @@ public final class YkaUploadService extends Service {
 
     private static void requireCurrentDisclosure(YkaPendingUploadState pending)
             throws IOException {
-        if(!pending.usesCurrentDisclosure())
+        if(!pending.usesCurrentDisclosure() || pending.needsCollectorMigration())
             throw new IOException("pending upload requires renewed diagnostic disclosure");
+    }
+
+    private static boolean mayResume(YkaPendingUploadState pending) throws IOException {
+        return pending.usesCurrentDisclosure() && !pending.needsCollectorMigration()
+                && pending.retryAllowed(System.currentTimeMillis());
     }
 
     /** Cleans crash leftovers and enforces the app-private retry quota at process start. */

@@ -1,5 +1,9 @@
 package com.emanuelef.remote_capture.yka.upload;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -19,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 /** Builds one bounded, streaming ZIP with all raw diagnostics named by the upload contract. */
@@ -37,6 +42,9 @@ public final class YkaUploadBundleBuilder {
             "exceptions.log", "consent.json", "canonical.json", "import-code.json"));
     public static final List<String> FAILED_REQUIRED_PATHS = CORE_REQUIRED_PATHS;
     private static final int BUFFER_SIZE = 64 * 1024;
+    private static final int MAX_CONSENT_BYTES = 1024 * 1024;
+    private static final String CONSENT_PATH = "consent.json";
+    private static final String MANIFEST_PATH = "manifest.json";
 
     private final String sessionId;
     private final long createdAtEpochMillis;
@@ -168,7 +176,7 @@ public final class YkaUploadBundleBuilder {
                             + maxInputBytes + " bytes while snapshotting manifest.json");
                 if (manifestBytes.length > MAX_AUXILIARY_INPUT_BYTES - writtenAuxiliary)
                     throw new IOException("upload auxiliary files exceed the hard 16 MiB limit");
-                writeBytes(zip, "manifest.json", manifestBytes);
+                writeBytes(zip, MANIFEST_PATH, manifestBytes);
             }
             long archiveBytes = archive.length();
             if (archiveBytes > maxArchiveBytes)
@@ -192,28 +200,189 @@ public final class YkaUploadBundleBuilder {
         }
     }
 
+    static YkaUploadBundle resealCollectorConsent(YkaUploadBundle original, File replacement,
+                                                  YkaCollectorEndpoint oldPrimary,
+                                                  YkaCollectorEndpoint oldFallback,
+                                                  YkaCollectorEndpoint official,
+                                                  long acceptedAtEpochMillis) throws IOException {
+        if(original.sizeBytes() > DEFAULT_MAX_ARCHIVE_BYTES)
+            throw new IOException("pending upload ZIP exceeds the hard archive limit");
+        YkaUploadManifest originalManifest = original.manifest();
+        YkaUploadManifest manifest;
+        List<YkaUploadManifest.Entry> entries = new ArrayList<>();
+        Set<String> paths = new LinkedHashSet<>();
+        long originalAuxiliary = 0;
+        long renewedAuxiliary = 0;
+        try(ZipInputStream input = new ZipInputStream(new BufferedInputStream(
+                    new FileInputStream(original.archive())));
+                FileOutputStream rawOutput = new FileOutputStream(replacement);
+                ZipOutputStream output = new ZipOutputStream(rawOutput)) {
+            for(YkaUploadManifest.Entry entry : originalManifest.files) {
+                try {
+                    validatePath(entry.path);
+                } catch(IllegalArgumentException error) {
+                    throw new IOException("pending upload manifest contains an unsafe path", error);
+                }
+                if(MANIFEST_PATH.equals(entry.path) || !paths.add(entry.path))
+                    throw new IOException("pending upload manifest contains a duplicate entry");
+                requireZipEntry(input, entry.path);
+                boolean capture = "capture.pcapng".equals(entry.path);
+                long originalRemaining = capture ? MAX_CAPTURE_INPUT_BYTES
+                        : MAX_AUXILIARY_INPUT_BYTES - originalAuxiliary;
+                if(entry.sizeBytes > originalRemaining)
+                    throw new IOException("pending upload exceeds a hard input capacity limit");
+                if(!capture) originalAuxiliary += entry.sizeBytes;
+
+                YkaUploadManifest.Entry renewed;
+                long renewedRemaining = capture ? MAX_CAPTURE_INPUT_BYTES
+                        : MAX_AUXILIARY_INPUT_BYTES - renewedAuxiliary;
+                if(CONSENT_PATH.equals(entry.path)) {
+                    if(entry.sizeBytes > MAX_CONSENT_BYTES)
+                        throw new IOException("pending consent record is too large");
+                    byte[] originalConsent = verifiedBytes(input, (int) entry.sizeBytes,
+                            entry.sha256, entry.path);
+                    byte[] renewedConsent = renewConsent(originalConsent, oldPrimary, oldFallback,
+                            official, acceptedAtEpochMillis);
+                    if(renewedConsent.length > renewedRemaining)
+                        throw new IOException("renewed consent exceeds the hard auxiliary limit");
+                    writeBytes(output, entry.path, renewedConsent);
+                    renewed = new YkaUploadManifest.Entry(entry.path, renewedConsent.length,
+                            sha256(renewedConsent));
+                } else {
+                    if(entry.sizeBytes > renewedRemaining)
+                        throw new IOException("pending upload exceeds a hard input capacity limit");
+                    YkaUploadManifest.Entry copied = writeStream(output, entry.path, input,
+                            entry.sizeBytes, DEFAULT_MAX_INPUT_BYTES, renewedRemaining, capture);
+                    if(copied.sizeBytes != entry.sizeBytes
+                            || !entry.sha256.equalsIgnoreCase(copied.sha256))
+                        throw new IOException("pending upload entry does not match its manifest: "
+                                + entry.path);
+                    renewed = entry;
+                }
+                entries.add(renewed);
+                if(!capture) renewedAuxiliary += renewed.sizeBytes;
+            }
+            List<String> required = YkaUploadManifest.ANALYSIS_STATUS_FAILED.equals(
+                    originalManifest.analysisStatus) ? FAILED_REQUIRED_PATHS : REQUIRED_PATHS;
+            if(!paths.containsAll(required))
+                throw new IOException("pending upload ZIP is missing required diagnostics");
+
+            requireZipEntry(input, MANIFEST_PATH);
+            byte[] originalManifestBytes = originalManifest.toJson().getBytes(StandardCharsets.UTF_8);
+            if(originalManifestBytes.length > MAX_AUXILIARY_INPUT_BYTES - originalAuxiliary)
+                throw new IOException("pending upload manifest exceeds the hard auxiliary limit");
+            verifiedBytes(input, originalManifestBytes.length, sha256(originalManifestBytes), MANIFEST_PATH);
+            if(input.getNextEntry() != null)
+                throw new IOException("pending upload ZIP contains an unlisted entry");
+
+            manifest = new YkaUploadManifest(originalManifest.sessionId,
+                    originalManifest.createdAtEpochMillis, entries, originalManifest.analysisStatus,
+                    originalManifest.failureReason);
+            byte[] manifestBytes = manifest.toJson().getBytes(StandardCharsets.UTF_8);
+            if(manifestBytes.length > MAX_AUXILIARY_INPUT_BYTES - renewedAuxiliary)
+                throw new IOException("renewed manifest exceeds the hard auxiliary limit");
+            writeBytes(output, MANIFEST_PATH, manifestBytes);
+            output.finish();
+            output.flush();
+            rawOutput.getFD().sync();
+        }
+        long archiveBytes = replacement.length();
+        if(archiveBytes > DEFAULT_MAX_ARCHIVE_BYTES)
+            throw new IOException("renewed upload ZIP exceeds the hard archive limit");
+        return new YkaUploadBundle(replacement, manifest, sha256(replacement), archiveBytes);
+    }
+
+    private static void requireZipEntry(ZipInputStream input, String path) throws IOException {
+        ZipEntry entry = input.getNextEntry();
+        if(entry == null || entry.isDirectory() || !path.equals(entry.getName()))
+            throw new IOException("pending upload ZIP does not match its manifest: " + path);
+    }
+
+    private static byte[] verifiedBytes(InputStream input, int size, String digest, String path)
+            throws IOException {
+        byte[] bytes = new byte[size];
+        int offset = 0;
+        while(offset < size) {
+            int read = input.read(bytes, offset, size - offset);
+            if(read < 0) break;
+            offset += read;
+        }
+        if(offset != size || input.read() != -1 || !digest.equalsIgnoreCase(sha256(bytes)))
+            throw new IOException("pending upload entry does not match its manifest: " + path);
+        return bytes;
+    }
+
+    private static byte[] renewConsent(byte[] bytes, YkaCollectorEndpoint oldPrimary,
+                                       YkaCollectorEndpoint oldFallback,
+                                       YkaCollectorEndpoint official,
+                                       long acceptedAtEpochMillis) throws IOException {
+        try {
+            JsonObject consent = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
+                    .getAsJsonObject();
+            JsonElement fallbackHost = consent.get("consented_fallback_host");
+            String expectedScope = "complete_unredacted_yka_diagnostic_upload_v"
+                    + YkaUploadConsent.DISCLOSURE_VERSION;
+            String expectedVersion = Integer.toString(YkaUploadConsent.DISCLOSURE_VERSION);
+            String expectedFallbackHost = oldFallback == null ? "" : oldFallback.hostname();
+            int expectedFallbackPort = oldFallback == null ? 0 : oldFallback.port();
+            String actualFallback = fallbackHost == null || fallbackHost.isJsonNull()
+                    ? "" : fallbackHost.getAsString();
+            if(!expectedScope.equals(consent.get("consent_scope").getAsString())
+                    || !consent.getAsJsonPrimitive("disclosure_version").isNumber()
+                    || !expectedVersion.equals(consent.get("disclosure_version").getAsString())
+                    || !consent.getAsJsonPrimitive("accepted").isBoolean()
+                    || !consent.get("accepted").getAsBoolean()
+                    || consent.get("accepted_at_epoch_ms").getAsLong() <= 0
+                    || !oldPrimary.hostname().equalsIgnoreCase(
+                            consent.get("consented_primary_host").getAsString())
+                    || !Integer.toString(oldPrimary.port()).equals(
+                            consent.get("consented_primary_port").getAsString())
+                    || !expectedFallbackHost.equalsIgnoreCase(actualFallback)
+                    || !Integer.toString(expectedFallbackPort).equals(
+                            consent.get("consented_fallback_port").getAsString()))
+                throw new IOException("pending consent record does not match the retained routes");
+
+            consent.addProperty("accepted_at_epoch_ms", acceptedAtEpochMillis);
+            consent.addProperty("consented_primary_host", official.hostname());
+            consent.addProperty("consented_primary_port", official.port());
+            consent.addProperty("consented_fallback_host", "");
+            consent.addProperty("consented_fallback_port", 0);
+            return consent.toString().getBytes(StandardCharsets.UTF_8);
+        } catch(RuntimeException error) {
+            throw new IOException("pending consent record is invalid", error);
+        }
+    }
+
     private static YkaUploadManifest.Entry writeFile(ZipOutputStream zip, String archivePath,
                                                      File source, long remainingBytes,
                                                      long maxInputBytes, long categoryRemaining,
                                                      boolean capture)
             throws IOException {
+        try(InputStream in = new BufferedInputStream(new FileInputStream(source))) {
+            return writeStream(zip, archivePath, in, remainingBytes, maxInputBytes,
+                    categoryRemaining, capture);
+        }
+    }
+
+    private static YkaUploadManifest.Entry writeStream(ZipOutputStream zip, String archivePath,
+                                                       InputStream in, long remainingBytes,
+                                                       long maxInputBytes, long categoryRemaining,
+                                                       boolean capture) throws IOException {
         zip.putNextEntry(new ZipEntry(archivePath));
         MessageDigest digest = sha256Digest();
         long written = 0;
-        try (InputStream in = new BufferedInputStream(new FileInputStream(source))) {
-            byte[] buffer = new byte[BUFFER_SIZE];
-            for (int read; (read = in.read(buffer)) >= 0;) {
-                if (read > remainingBytes - written)
-                    throw new IOException("raw upload exceeds configured input limit of "
-                            + maxInputBytes + " bytes while snapshotting " + archivePath);
-                if (read > categoryRemaining - written)
-                    throw new IOException(capture
-                            ? "capture.pcapng exceeds the hard 112 MiB limit"
-                            : "upload auxiliary files exceed the hard 16 MiB limit");
-                zip.write(buffer, 0, read);
-                digest.update(buffer, 0, read);
-                written += read;
-            }
+        byte[] buffer = new byte[BUFFER_SIZE];
+        for (int read; (read = in.read(buffer)) >= 0;) {
+            if (read > remainingBytes - written)
+                throw new IOException("raw upload exceeds configured input limit of "
+                        + maxInputBytes + " bytes while snapshotting " + archivePath);
+            if (read > categoryRemaining - written)
+                throw new IOException(capture
+                        ? "capture.pcapng exceeds the hard 112 MiB limit"
+                        : "upload auxiliary files exceed the hard 16 MiB limit");
+            zip.write(buffer, 0, read);
+            digest.update(buffer, 0, read);
+            written += read;
         }
         zip.closeEntry();
         return new YkaUploadManifest.Entry(archivePath, written, hex(digest.digest()));

@@ -38,6 +38,13 @@ public final class YkaCollectorEndpoint {
                 && !IPV4_LITERAL.matcher(normalized).matches();
     }
 
+    public static boolean isRetiredHostname(String hostname) {
+        if(hostname == null) return false;
+        String normalized = hostname.trim();
+        return "m5.ctymc.cn".equalsIgnoreCase(normalized)
+                || "by.ctymc.cn".equalsIgnoreCase(normalized);
+    }
+
     public URL httpsUrl(String path) throws MalformedURLException {
         if (path == null || !path.startsWith("/") || path.startsWith("//"))
             throw new IllegalArgumentException("collector path must be an absolute local path");

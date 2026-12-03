@@ -21,7 +21,7 @@ public final class YkaPcapNgPortFilter {
     private static final long ENHANCED_PACKET_BLOCK = 6;
     private static final int EPB_PACKET_OFFSET = 28;
     private static final int PACKET_MATCHES = 1;
-    private static final int PACKET_SERVER_PAYLOAD = 2;
+    private static final int PACKET_TCP_PAYLOAD = 2;
     private static final int PACKET_CONNECTION_CONTROL = 4;
     private static final int PACKET_SERVICE_OPEN = 8;
 
@@ -32,11 +32,11 @@ public final class YkaPcapNgPortFilter {
         public final byte[] retainedBytes;
         public final boolean matchedTarget;
         /**
-         * A retained packet carries, or may carry, TCP payload sent from a service port.
+         * A retained packet carries, or may carry, TCP payload in either direction.
          * Unreadable TCP headers count as payload so that analysis is never skipped on a
          * guess.
          */
-        public final boolean serverPayload;
+        public final boolean tcpPayload;
         /** A retained packet opens, closes or resets a service connection. */
         public final boolean connectionControl;
         /** A retained packet is a client SYN that starts a new service connection. */
@@ -45,7 +45,7 @@ public final class YkaPcapNgPortFilter {
         private FilterResult(byte[] retainedBytes, int traits) {
             this.retainedBytes = retainedBytes;
             this.matchedTarget = (traits & PACKET_MATCHES) != 0;
-            this.serverPayload = (traits & PACKET_SERVER_PAYLOAD) != 0;
+            this.tcpPayload = (traits & PACKET_TCP_PAYLOAD) != 0;
             this.connectionControl = (traits & PACKET_CONNECTION_CONTROL) != 0;
             this.serviceConnectionOpened = (traits & PACKET_SERVICE_OPEN) != 0;
         }
@@ -200,21 +200,19 @@ public final class YkaPcapNgPortFilter {
         int traits = PACKET_MATCHES;
         if(datagramEnd < 0 || tcpOffset + 14 > datagramEnd) {
             // Truncated or inconsistent headers: assume the packet matters.
-            return traits | PACKET_CONNECTION_CONTROL
-                    | (fromService ? PACKET_SERVER_PAYLOAD : 0);
+            return traits | PACKET_CONNECTION_CONTROL | PACKET_TCP_PAYLOAD;
         }
         int tcpHeaderLength = ((u8(packet, tcpOffset + 12) >>> 4) & 0x0F) * 4;
         if(tcpHeaderLength < 20 || tcpOffset + tcpHeaderLength > datagramEnd) {
-            return traits | PACKET_CONNECTION_CONTROL
-                    | (fromService ? PACKET_SERVER_PAYLOAD : 0);
+            return traits | PACKET_CONNECTION_CONTROL | PACKET_TCP_PAYLOAD;
         }
         int flags = u8(packet, tcpOffset + 13);
         if((flags & 0x07) != 0)
             traits |= PACKET_CONNECTION_CONTROL;
         if((flags & 0x12) == 0x02 && toService)
             traits |= PACKET_SERVICE_OPEN;
-        if(fromService && datagramEnd - tcpOffset - tcpHeaderLength > 0)
-            traits |= PACKET_SERVER_PAYLOAD;
+        if(datagramEnd - tcpOffset - tcpHeaderLength > 0)
+            traits |= PACKET_TCP_PAYLOAD;
         return traits;
     }
 

@@ -809,11 +809,19 @@ public class CaptureService extends VpnService implements Runnable {
                 if(previousController != null)
                     previousController.close();
                 long generation = ++mYkaAutoCaptureGeneration;
+                String analysisSessionId = currentYkaDiagnosticSessionId();
                 mYkaAutoCapture = new YkaAutoCaptureController(this,
                         new YkaAutoCaptureController.Listener() {
                             @Override
                             public void onFirstYkaFrame() {
                                 observeFirstYkaFrame(generation);
+                            }
+
+                            @Override
+                            public void onAnalysisOutcome(String outcome) {
+                                mHandler.post(() -> YkaDiagnosticManager.putForSession(
+                                        CaptureService.this, analysisSessionId,
+                                        "analysis", "last_outcome", outcome));
                             }
 
                             @Override

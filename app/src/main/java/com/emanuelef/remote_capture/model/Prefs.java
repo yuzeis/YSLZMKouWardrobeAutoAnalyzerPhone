@@ -30,6 +30,7 @@ import androidx.preference.PreferenceManager;
 import com.emanuelef.remote_capture.Billing;
 import com.emanuelef.remote_capture.BuildConfig;
 import com.emanuelef.remote_capture.MitmAddon;
+import com.emanuelef.remote_capture.yka.upload.YkaCollectorEndpoint;
 
 import java.util.Set;
 
@@ -63,11 +64,9 @@ public class Prefs {
     public static final String PREF_COLLECTOR_PORT_KEY = "collector_port";
     public static final String PREF_YKA_REMOTE_COLLECTOR_ROUTE = "yka_remote_collector_route";
     public static final String YKA_REMOTE_COLLECTOR_ROUTE_MANUAL = "manual";
-    public static final String YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY = "primary";
-    public static final String YKA_REMOTE_COLLECTOR_ROUTE_BACKUP = "backup";
-    public static final String YKA_REMOTE_COLLECTOR_PRIMARY_HOST = "m5.ctymc.cn";
-    public static final String YKA_REMOTE_COLLECTOR_BACKUP_HOST = "by.ctymc.cn";
-    public static final int YKA_REMOTE_COLLECTOR_PORT = 23406;
+    public static final String YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL = "official";
+    public static final String YKA_REMOTE_COLLECTOR_HOST = "diag.yslzm.nyarot.com";
+    public static final int YKA_REMOTE_COLLECTOR_PORT = 443;
     public static final String PREF_SOCKS5_PROXY_IP_KEY = "socks5_proxy_ip_address";
     public static final String PREF_SOCKS5_PROXY_HOST_KEY = "socks5_proxy_host";
     public static final String PREF_SOCKS5_PROXY_PORT_KEY = "socks5_proxy_port";
@@ -218,13 +217,7 @@ public class Prefs {
         return port == 0 ? 1234 : port;
     }
     public static String getYkaRemoteCollectorHost(String route) {
-        if(route == null)
-            return null;
-        switch(route) {
-            case YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY: return YKA_REMOTE_COLLECTOR_PRIMARY_HOST;
-            case YKA_REMOTE_COLLECTOR_ROUTE_BACKUP:  return YKA_REMOTE_COLLECTOR_BACKUP_HOST;
-            default:                                 return null;
-        }
+        return YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL.equals(route) ? YKA_REMOTE_COLLECTOR_HOST : null;
     }
     public static int getYkaRemoteCollectorPort(String route) {
         return(getYkaRemoteCollectorHost(route) != null ? YKA_REMOTE_COLLECTOR_PORT : 0);
@@ -232,45 +225,20 @@ public class Prefs {
 
     public static YkaRemoteCollectorSettings resolveYkaRemoteCollector(SharedPreferences p) {
         String route = stringPreference(p, PREF_YKA_REMOTE_COLLECTOR_ROUTE, "");
-        String rawHost = stringPreference(p, PREF_COLLECTOR_IP_KEY, "").trim();
-        String rawPort = stringPreference(p, PREF_COLLECTOR_PORT_KEY, "").trim();
-        int port = parsePortOrZero(rawPort);
-        boolean explicitManual = YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route);
+        if(YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route)) {
+            String host = stringPreference(p, PREF_COLLECTOR_IP_KEY, "").trim();
+            String port = stringPreference(p, PREF_COLLECTOR_PORT_KEY, "").trim();
+            boolean legacyDefault = stringPreferenceTypeOrMissing(p, PREF_COLLECTOR_IP_KEY)
+                    && stringPreferenceTypeOrMissing(p, PREF_COLLECTOR_PORT_KEY)
+                    && (host.isEmpty() || "127.0.0.1".equals(host))
+                    && (port.isEmpty() || "1234".equals(port));
+            if(!legacyDefault && !YkaCollectorEndpoint.isRetiredHostname(host))
+                return new YkaRemoteCollectorSettings(route, host, parsePortOrZero(port));
+        }
 
-        String builtInHost = getYkaRemoteCollectorHost(route);
-        if(builtInHost != null)
-            return new YkaRemoteCollectorSettings(route, builtInHost,
-                    YKA_REMOTE_COLLECTOR_PORT);
-
-        boolean legacyTypesValid = stringPreferenceTypeOrMissing(
-                p, PREF_COLLECTOR_IP_KEY)
-                && stringPreferenceTypeOrMissing(p, PREF_COLLECTOR_PORT_KEY);
-        boolean legacyDefault = legacyTypesValid
-                && (rawHost.isEmpty() || "127.0.0.1".equals(rawHost))
-                && (rawPort.isEmpty() || "1234".equals(rawPort));
-        if(legacyDefault)
-            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
-                    YKA_REMOTE_COLLECTOR_PRIMARY_HOST, YKA_REMOTE_COLLECTOR_PORT);
-
-        if(!explicitManual
-                && YKA_REMOTE_COLLECTOR_PRIMARY_HOST.equalsIgnoreCase(rawHost)
-                && port == YKA_REMOTE_COLLECTOR_PORT)
-            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
-                    YKA_REMOTE_COLLECTOR_PRIMARY_HOST, YKA_REMOTE_COLLECTOR_PORT);
-        if(!explicitManual
-                && YKA_REMOTE_COLLECTOR_BACKUP_HOST.equalsIgnoreCase(rawHost)
-                && port == YKA_REMOTE_COLLECTOR_PORT)
-            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_BACKUP,
-                    YKA_REMOTE_COLLECTOR_BACKUP_HOST, YKA_REMOTE_COLLECTOR_PORT);
-        // A missing or unknown YKA route comes from builds that only stored the generic
-        // PCAPdroid collector. Do not reinterpret that stale endpoint as an explicitly
-        // approved diagnostic server; use the current built-in route instead. A custom
-        // endpoint is preserved only after the user explicitly selects the manual route.
-        if(!explicitManual)
-            return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
-                    YKA_REMOTE_COLLECTOR_PRIMARY_HOST, YKA_REMOTE_COLLECTOR_PORT);
-        return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_MANUAL,
-                rawHost, port);
+        // Only an explicitly selected manual receiver can use the generic exporter endpoint.
+        return new YkaRemoteCollectorSettings(YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL,
+                YKA_REMOTE_COLLECTOR_HOST, YKA_REMOTE_COLLECTOR_PORT);
     }
 
     public static YkaRemoteCollectorSettings migrateYkaRemoteCollector(
@@ -278,9 +246,8 @@ public class Prefs {
         YkaRemoteCollectorSettings settings = resolveYkaRemoteCollector(p);
         // The PCAPdroid UDP/TCP exporter owns collector_ip_address/collector_port.
         // YKA migration only normalizes its route so generic captures keep their endpoint.
-        p.edit()
-                .putString(PREF_YKA_REMOTE_COLLECTOR_ROUTE, settings.route)
-                .commit();
+        if(!settings.route.equals(stringPreference(p, PREF_YKA_REMOTE_COLLECTOR_ROUTE, "")))
+            p.edit().putString(PREF_YKA_REMOTE_COLLECTOR_ROUTE, settings.route).commit();
         return settings;
     }
 

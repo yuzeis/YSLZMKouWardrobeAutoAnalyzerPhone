@@ -67,6 +67,7 @@
     <string name="yka_upload_server">Upload to server</string>
     <string name="yka_upload_server_info">Create a complete unredacted diagnostic bundle and upload it over the configured secure collector route</string>
     <string name="yka_upload_disclosure_title">Upload complete diagnostic bundle</string>
+    <string name="yka_upload_disclosure_destination">This upload goes to https://%1$s:%2$s.</string>
     <string name="yka_upload_disclosure_body">This one-time upload is unredacted and includes the selected Android UID\'s complete raw PCAPNG, endpoints and payloads, Android ID, Build.FINGERPRINT, device/system details, app installer and sourceDir, game version and full signing-certificate Base64, effective configuration, protocol frames or the analysis-failure state, canonical JSON/import code when available, runtime logs, errors, consent record, and checksums. YKAPhone does not read contacts, messages, or photos. When the selected app shares an Android UID, the PCAPNG may also contain traffic from every other package on that UID. Unfinished client upload sessions no longer expire by age, but remain subject to the app-private storage quota. Received server parts and completed diagnostic bundles do not automatically expire after 24 or 72 hours; maintainers may still manage data for capacity, compliance, or incident handling. Users cannot delete server data through the app, a case code, or an API. The server applies a per-device daily limit.</string>
     <string name="yka_upload_disclosure_checkbox">I understand the privacy risk and authorize this unredacted upload for this session only</string>
     <string name="yka_upload_disclosure_accept">Authorize upload and start</string>
@@ -146,8 +147,7 @@
     <string name="default_collector_port" translatable="false">1234</string>
     <string name="yka_remote_collector_route">YKAPhone online collector</string>
     <string name="yka_remote_collector_route_manual">Custom receiver</string>
-    <string name="yka_remote_collector_route_primary">Primary route</string>
-    <string name="yka_remote_collector_route_backup">Backup route</string>
+    <string name="yka_remote_collector_route_official">Official receiver</string>
     <string name="ip_and_port" translatable="false">%1$s:%2$d</string>
     <string name="ipv6_and_port" translatable="false">[%1$s]:%2$d</string>
     <string name="app_and_proto" translatable="false">%1$s (%2$s)</string>
@@ -743,6 +743,10 @@
     <string name="yka_sound_icon_description">Sound effects</string>
     <string name="yka_capture_complete_channel">YKA capture complete</string>
     <string name="yka_diagnostics_title">YKA error log</string>
+    <string name="yka_diagnostics_renew_upload">Review a pending upload for the new server</string>
+    <string name="yka_diagnostics_renew_session">The previous server has retired. This approval applies only to the saved diagnostic bundle for session %1$s.</string>
+    <string name="yka_diagnostics_renew_queued">The saved bundle is queued for the new server. A receipt will appear after the upload completes.</string>
+    <string name="yka_diagnostics_renew_changed">The pending upload changed. Refresh to see its current status.</string>
     <string name="yka_diagnostics_description">Structured diagnostics from the latest five sessions, including device and Android build details, target app identity, capture/configuration state, upload state, errors, and app logs.</string>
     <string name="yka_diagnostics_refresh">Refresh</string>
     <string name="yka_diagnostics_copy">Copy</string>

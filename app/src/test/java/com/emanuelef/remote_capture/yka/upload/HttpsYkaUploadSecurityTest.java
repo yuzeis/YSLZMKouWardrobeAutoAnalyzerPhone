@@ -35,13 +35,13 @@ public class HttpsYkaUploadSecurityTest {
             return connection;
         }, TOKEN);
 
-        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false);
+        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
         YkaUploadProtocol.InitializeResponse response = transport.initialize(endpoint,
                 initializeRequest("idem-1", "session-1"));
 
         FakeHttpsConnection connection = opened.get();
         Assert.assertEquals("UP-1", response.uploadId);
-        Assert.assertEquals("https://m5.ctymc.cn:23406/v1/uploads/init", connection.getURL().toString());
+        Assert.assertEquals("https://diag.yslzm.nyarot.com:443/v1/uploads/init", connection.getURL().toString());
         Assert.assertEquals("POST", connection.getRequestMethod());
         Assert.assertFalse(connection.getInstanceFollowRedirects());
         Assert.assertEquals(TOKEN, connection.getRequestProperty("X-YKA-Install-Token"));
@@ -54,19 +54,19 @@ public class HttpsYkaUploadSecurityTest {
     }
 
     @Test public void rejectsFactoryThatChangesSchemeOrHostnameBeforeTls() throws Exception {
-        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false);
+        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
         YkaUploadProtocol.InitializeRequest request = initializeRequest("idem-2", "session-2");
 
         assertIOException(() -> new HttpsYkaUploadTransport(
                 ignored -> new FakeHttpsConnection(new URL("https://evil.example/v1/uploads/init"), 200, "{}"),
                 TOKEN).initialize(endpoint, request), "host changed");
         assertIOException(() -> new HttpsYkaUploadTransport(
-                ignored -> new FakeHttpsConnection(new URL("http://m5.ctymc.cn/v1/uploads/init"), 200, "{}"),
+                ignored -> new FakeHttpsConnection(new URL("http://diag.yslzm.nyarot.com/v1/uploads/init"), 200, "{}"),
                 TOKEN).initialize(endpoint, request), "not HTTPS");
     }
 
     @Test public void redirectResponseIsRejectedInsteadOfFollowed() throws Exception {
-        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("by.ctymc.cn", 23406, true);
+        YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint("collector.example.test", 24443, false);
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 url -> new FakeHttpsConnection(url, 307, "redirected"), TOKEN);
 
@@ -74,13 +74,25 @@ public class HttpsYkaUploadSecurityTest {
                 initializeRequest("idem-3", "session-3")), "HTTP 307");
     }
 
-    @Test public void strictVerifierRejectsAnyHostnameOtherThanEndpoint() {
-        HostnameVerifier delegate = (hostname, session) -> "m5.ctymc.cn".equals(hostname);
-        HostnameVerifier verifier = new HttpsYkaUploadTransport.StrictHostnameVerifier(
-                "m5.ctymc.cn", delegate);
+    @Test public void retiredCollectorsAreRejectedBeforeAnyConnectionOpens() throws Exception {
+        HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(url -> {
+            throw new AssertionError("connection opened to retired collector: " + url);
+        }, TOKEN);
+        YkaUploadProtocol.InitializeRequest request = initializeRequest("idem-4", "session-4");
+        for(String host : new String[]{"m5.ctymc.cn", "BY.CTYMC.CN"}) {
+            YkaCollectorEndpoint endpoint = new YkaCollectorEndpoint(host, 23406, false);
+            assertIOException(() -> transport.initialize(endpoint, request), "hostname is retired");
+        }
+    }
 
-        Assert.assertTrue(verifier.verify("m5.ctymc.cn", null));
+    @Test public void strictVerifierRejectsAnyHostnameOtherThanEndpoint() {
+        HostnameVerifier delegate = (hostname, session) -> "diag.yslzm.nyarot.com".equals(hostname);
+        HostnameVerifier verifier = new HttpsYkaUploadTransport.StrictHostnameVerifier(
+                "diag.yslzm.nyarot.com", delegate);
+
+        Assert.assertTrue(verifier.verify("diag.yslzm.nyarot.com", null));
         Assert.assertFalse(verifier.verify("by.ctymc.cn", null));
+        Assert.assertFalse(verifier.verify("child.diag.yslzm.nyarot.com", null));
         Assert.assertFalse(verifier.verify("evil.example", null));
     }
 

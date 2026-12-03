@@ -28,7 +28,7 @@ import java.util.Set;
 @Config(sdk = 35)
 public class YkaNetworkSecurityConfigTest {
     private static final String COLLECTOR_CA_SHA256 =
-            "F0746EB03F2ECBF3C81A1DDE2E1FB16AABD7B21A9DC2810B22DC03FE869D12AE";
+            "8B0D75570464722B53B13BA236242A77A183E7D5DEC0AFC3B9A63A2824328E00";
 
     @Test public void manifestUsesExactCollectorDomainTrustConfig() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
@@ -79,7 +79,7 @@ public class YkaNetworkSecurityConfigTest {
             }
         }
 
-        Assert.assertEquals(Set.of("m5.ctymc.cn", "by.ctymc.cn"), domains);
+        Assert.assertEquals(Set.of("diag.yslzm.nyarot.com"), domains);
         Assert.assertEquals("non-collector domains must use only the system CA store",
                 1, baseAnchorCount);
         Assert.assertEquals("collector domains must trust only the bundled CA",

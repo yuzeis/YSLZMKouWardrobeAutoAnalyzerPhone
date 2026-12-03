@@ -106,6 +106,7 @@ import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticRepository;
 import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
 import com.emanuelef.remote_capture.yka.upload.YkaCollectorEndpoint;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadConsent;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadDisclosureDialog;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadReceiptStore;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadService;
 import com.google.android.material.navigation.NavigationView;
@@ -983,17 +984,13 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void doStartCaptureService(String input_pcap_path) {
-        doStartCaptureService(input_pcap_path, 0L,
-                "", 0, "", 0, 0);
+        doStartCaptureService(input_pcap_path, 0L, "", 0);
     }
 
     private void doStartCaptureService(String input_pcap_path,
                                        long ykaUploadConsentAcceptedAt,
                                        String consentedPrimaryHost,
-                                       int consentedPrimaryPort,
-                                       String consentedFallbackHost,
-                                       int consentedFallbackPort,
-                                       int uploadDisclosureVersion) {
+                                       int consentedPrimaryPort) {
         if (mCapHelper == null) {
             Log.e(TAG, "Activity destroyed, capture cannot start");
             return;
@@ -1043,9 +1040,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 settings.collector_port = consentedPrimaryPort;
             }
             YkaUploadConsent.bind(settings, ykaUploadConsentAcceptedAt,
-                    consentedPrimaryHost, consentedPrimaryPort,
-                    consentedFallbackHost, consentedFallbackPort,
-                    uploadDisclosureVersion);
+                    consentedPrimaryHost, consentedPrimaryPort, "", 0,
+                    YkaUploadConsent.DISCLOSURE_VERSION);
             if(settings.dump_mode == Prefs.DumpMode.PCAP_FILE)
                 settings.pcap_name = "YKAPhone-" + System.currentTimeMillis() + ".pcapng";
         }
@@ -1714,16 +1710,11 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             return;
         }
 
-        String collectorHost;
-        int collectorPort;
-        String route;
+        YkaCollectorEndpoint endpoint;
         try {
             Prefs.YkaRemoteCollectorSettings collector =
                     Prefs.migrateYkaRemoteCollector(mPrefs);
-            collectorHost = collector.hostname;
-            collectorPort = collector.port;
-            route = collector.route;
-            new YkaCollectorEndpoint(collectorHost, collectorPort, false);
+            endpoint = new YkaCollectorEndpoint(collector.hostname, collector.port, false);
         } catch(RuntimeException invalidCollector) {
             new AlertDialog.Builder(this)
                     .setTitle(R.string.yka_upload_invalid_collector_title)
@@ -1736,37 +1727,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             return;
         }
 
-        View content = getLayoutInflater().inflate(R.layout.yka_upload_disclosure, null);
-        CheckBox consent = content.findViewById(R.id.yka_upload_disclosure_consent);
-        String fallbackHost = YkaUploadConsent.fallbackHostForRoute(route,
-                collectorHost, collectorPort);
-        int fallbackPort = fallbackHost.isEmpty() ? 0 : collectorPort;
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(R.string.yka_upload_disclosure_title)
-                .setView(content)
-                .setPositiveButton(R.string.yka_upload_disclosure_accept, null)
-                .setNegativeButton(R.string.cancel_action,
-                        (ignored, whichButton) -> mStartPressed = false)
-                .setOnCancelListener(ignored -> mStartPressed = false)
-                .create();
-        dialog.setOnShowListener(ignored -> {
-            View accept = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            accept.setEnabled(false);
-            consent.setOnCheckedChangeListener((button, checked) ->
-                    accept.setEnabled(checked));
-            accept.setOnClickListener(button -> {
-                if(!consent.isChecked())
-                    return;
-                long acceptedAt = System.currentTimeMillis();
-                accept.setEnabled(false);
-                dialog.dismiss();
-                doStartCaptureService(null, acceptedAt,
-                        collectorHost, collectorPort,
-                        fallbackHost, fallbackPort,
-                        YkaUploadConsent.DISCLOSURE_VERSION);
-            });
-        });
-        dialog.show();
+        YkaUploadDisclosureDialog.show(this, endpoint.hostname(), endpoint.port(), null,
+                () -> doStartCaptureService(null, System.currentTimeMillis(),
+                        endpoint.hostname(), endpoint.port()),
+                () -> mStartPressed = false);
     }
 
     public void stopCapture() {

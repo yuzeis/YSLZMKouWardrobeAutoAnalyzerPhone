@@ -84,7 +84,7 @@ for case_dir in "$STATE_DIR/cases"/YKA-*; do
   fi
   chgrp -- "$CASE_GROUP" "$case_dir" "$case_dir/bundle.zip" "$case_dir/manifest.json"
   chmod 0640 -- "$case_dir/bundle.zip" "$case_dir/manifest.json"
-  chmod 2750 -- "$case_dir"
+  chmod 00750 -- "$case_dir"
 done
 systemctl enable ykaphone-pcap-tls.service
 systemctl --no-pager --full status ykaphone-pcap-tls.service

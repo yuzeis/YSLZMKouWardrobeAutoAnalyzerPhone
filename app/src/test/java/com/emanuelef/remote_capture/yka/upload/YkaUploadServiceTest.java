@@ -9,10 +9,11 @@ import android.content.Intent;
 
 import androidx.test.core.app.ApplicationProvider;
 
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
 import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticState;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -25,6 +26,7 @@ import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
@@ -57,8 +59,7 @@ public class YkaUploadServiceTest {
             }
             YkaUploadBundle bundle = builder.build();
             YkaPendingUploadState.prepare(session, bundle,
-                    new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
-                    new YkaCollectorEndpoint("by.ctymc.cn", 23406, true),
+                    officialEndpoint(), null,
                     diagnosticSessionId);
             Assert.assertTrue(bundle.archive().delete());
 
@@ -106,8 +107,7 @@ public class YkaUploadServiceTest {
         try {
             YkaUploadBundle bundle = buildBundle(oldSession, oldSessionId);
             YkaPendingUploadState.prepare(oldSession, bundle,
-                    new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
-                    new YkaCollectorEndpoint("by.ctymc.cn", 23406, true), oldSessionId);
+                    officialEndpoint(), null, oldSessionId);
             Assert.assertTrue(bundle.archive().delete());
 
             String newSessionId = YkaDiagnosticManager.start(context, null);
@@ -144,6 +144,56 @@ public class YkaUploadServiceTest {
                     controller.get().onStartCommand(null, 0, 3));
         } finally {
             controller.destroy();
+        }
+    }
+
+    @Test
+    @Config(sdk = 35)
+    public void oldV4UploadWaitsForNewConsentInsteadOfResumingOrRetrying() throws Exception {
+        Context base = ApplicationProvider.getApplicationContext();
+        Context noOutbound = new ContextWrapper(base) {
+            @Override public ComponentName startForegroundService(Intent service) {
+                throw new AssertionError("upload service started before renewed consent");
+            }
+        };
+        String sessionId = "retired-upload-" + System.nanoTime();
+        File session = new File(new File(base.getNoBackupFilesDir(), "yka-upload-sessions"),
+                sessionId);
+        Assert.assertTrue(session.mkdirs());
+        try {
+            YkaCollectorEndpoint oldPrimary = new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false);
+            YkaCollectorEndpoint oldFallback = new YkaCollectorEndpoint("by.ctymc.cn", 23406, true);
+            YkaPendingUploadState.prepare(session, buildBundle(session, sessionId),
+                    oldPrimary, oldFallback, sessionId);
+            File stateFile = new File(session, YkaPendingUploadState.FILE_NAME);
+            byte[] originalState = Files.readAllBytes(stateFile.toPath());
+            JsonObject state = JsonParser.parseString(new String(originalState,
+                    StandardCharsets.UTF_8)).getAsJsonObject();
+            Assert.assertEquals(4, state.get("upload_disclosure_version").getAsInt());
+
+            Assert.assertEquals(0, YkaUploadService.retryAllPending(noOutbound));
+            IOException retryError = Assert.assertThrows(IOException.class,
+                    () -> YkaUploadService.retry(noOutbound, session));
+            Assert.assertTrue(retryError.getMessage().contains("requires renewed diagnostic disclosure"));
+
+            YkaUploadService.RetainedUpload shown = YkaUploadService.nextRetiredUpload(noOutbound);
+            Assert.assertNotNull(shown);
+            Assert.assertEquals(sessionId, shown.sessionId);
+
+            // Opening the disclosure without accepting leaves both recovery paths idle.
+            Assert.assertEquals(0, YkaUploadService.retryAllPending(noOutbound));
+            ServiceController<YkaUploadService> controller =
+                    Robolectric.buildService(YkaUploadService.class).create();
+            try {
+                Assert.assertEquals(Service.START_NOT_STICKY,
+                        controller.get().onStartCommand(null, 0, 1));
+            } finally {
+                controller.destroy();
+            }
+            Assert.assertArrayEquals(originalState, Files.readAllBytes(stateFile.toPath()));
+            Assert.assertTrue(YkaPendingUploadState.load(session).bundle().archive().isFile());
+        } finally {
+            deleteTree(session);
         }
     }
 
@@ -193,8 +243,7 @@ public class YkaUploadServiceTest {
         try {
             YkaUploadBundle bundle = buildBundle(session, sessionId);
             YkaPendingUploadState.prepare(session, bundle,
-                    new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
-                    new YkaCollectorEndpoint("by.ctymc.cn", 23406, true), sessionId);
+                    officialEndpoint(), null, sessionId);
             File state = new File(session, YkaPendingUploadState.FILE_NAME);
             ageRetentionFixture(session, state, "created_at_epoch_ms", "updated_at_epoch_ms");
 
@@ -217,8 +266,7 @@ public class YkaUploadServiceTest {
         try {
             YkaUploadBundle bundle = buildBundle(session, sessionId);
             YkaPendingUploadState.prepare(session, bundle,
-                    new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
-                    new YkaCollectorEndpoint("by.ctymc.cn", 23406, true), sessionId);
+                    officialEndpoint(), null, sessionId);
             try(RandomAccessFile oversized = new RandomAccessFile(
                     new File(session, "oversized.raw"), "rw")) {
                 oversized.setLength(YkaUploadService.MAX_RETAINED_SESSION_BYTES + 1L);
@@ -244,8 +292,7 @@ public class YkaUploadServiceTest {
         try {
             YkaUploadBundle bundle = buildBundle(session, sessionId);
             YkaPendingUploadState.prepare(session, bundle,
-                    new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
-                    new YkaCollectorEndpoint("by.ctymc.cn", 23406, true), sessionId);
+                    officialEndpoint(), null, sessionId);
             try(RandomAccessFile oversized = new RandomAccessFile(
                     new File(session, "oversized.raw"), "rw")) {
                 oversized.setLength(YkaUploadService.MAX_RETAINED_SESSION_BYTES + 1L);
@@ -301,8 +348,7 @@ public class YkaUploadServiceTest {
         try {
             YkaUploadBundle bundle = buildBundle(session, sessionId);
             YkaPendingUploadState.prepare(session, bundle,
-                    new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false),
-                    new YkaCollectorEndpoint("by.ctymc.cn", 23406, true), sessionId);
+                    officialEndpoint(), null, sessionId);
             try(RandomAccessFile oversized = new RandomAccessFile(
                     new File(session, "oversized.raw"), "rw")) {
                 oversized.setLength(YkaUploadService.MAX_RETAINED_SESSION_BYTES + 1L);
@@ -444,8 +490,13 @@ public class YkaUploadServiceTest {
                 sessionId);
         Assert.assertTrue(session.mkdirs());
         YkaPendingUploadState.prepare(session, buildBundle(session, sessionId),
-                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null, sessionId);
+                officialEndpoint(), null, sessionId);
         return session;
+    }
+
+    private static YkaCollectorEndpoint officialEndpoint() {
+        return new YkaCollectorEndpoint(Prefs.YKA_REMOTE_COLLECTOR_HOST,
+                Prefs.YKA_REMOTE_COLLECTOR_PORT, false);
     }
 
     private static Context acceptingForegroundStart(Context base) {

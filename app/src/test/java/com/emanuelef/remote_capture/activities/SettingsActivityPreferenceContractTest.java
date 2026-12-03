@@ -1,5 +1,6 @@
 package com.emanuelef.remote_capture.activities;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -12,6 +13,7 @@ import android.content.SharedPreferences;
 import androidx.preference.DropDownPreference;
 import androidx.preference.EditTextPreference;
 import androidx.preference.PreferenceManager;
+import androidx.test.core.app.ApplicationProvider;
 
 import com.emanuelef.remote_capture.activities.prefs.SettingsActivity;
 import com.emanuelef.remote_capture.model.Prefs;
@@ -81,6 +83,23 @@ public class SettingsActivityPreferenceContractTest {
             assertFalse(port.callChangeListener("65536"));
             assertEquals("collector.example", host.getText());
             assertEquals("23456", port.getText());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test public void openingSettingsShowsOfficialRouteForAnOldSelection() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(
+                ApplicationProvider.getApplicationContext());
+        prefs.edit().putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, "backup").commit();
+        ActivityController<SettingsActivity> controller =
+                Robolectric.buildActivity(SettingsActivity.class).setup();
+        try {
+            SettingsActivity.SettingsFragment fragment = getSettingsFragment(controller.get());
+            DropDownPreference route = fragment.findPreference(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE);
+            assertArrayEquals(new CharSequence[]{"official", "manual"}, route.getEntryValues());
+            assertEquals("official", route.getValue());
+            assertEquals("official", prefs.getString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, null));
         } finally {
             controller.pause().stop().destroy();
         }

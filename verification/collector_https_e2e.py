@@ -4,31 +4,54 @@ import argparse
 import hashlib
 import io
 import json
+import re
 import secrets
 import ssl
-import urllib.error
-import urllib.request
 import urllib.parse
+import urllib.request
 import zipfile
 
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 
 
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        return None
+
+
+def parse_endpoint(value: str) -> tuple[str, str, int]:
+    invalid = argparse.ArgumentTypeError("expected an HTTPS origin such as https://collector.example:443")
+    try:
+        endpoint = urllib.parse.urlsplit(value)
+        host, port = endpoint.hostname, endpoint.port
+    except ValueError as error:
+        raise invalid from error
+    if (endpoint.scheme != "https" or not host or endpoint.username is not None
+            or endpoint.path not in {"", "/"} or endpoint.netloc.endswith(":") or port == 0
+            or any(character in value for character in "?#\\")
+            or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                   for character in value)):
+        raise invalid
+    return f"https://{endpoint.netloc}", host, 443 if port is None else port
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def make_bundle(session_id: str, analysis_status: str) -> tuple[bytes, str]:
+def make_bundle(session_id: str, analysis_status: str, host: str, port: int) -> tuple[bytes, str]:
     pcapng = bytes.fromhex(
         "0a0d0d0a1c0000004d3c2b1a01000000ffffffffffffffff1c000000"
         "0100000014000000650000000000000014000000"
     )
     encode = lambda value: json.dumps(value, separators=(",", ":")).encode()
     analysis_succeeded = analysis_status == "success"
+    collector_metadata = {"collector_host": host, "collector_port": port}
     files = {
         "capture.pcapng": pcapng,
         "device.json": encode({
+            **collector_metadata,
             "manufacturer": "e2e", "brand": "e2e", "model": "e2e", "device": "e2e",
             "product": "e2e", "hardware": "e2e", "board": "e2e", "display": "e2e",
             "fingerprint": "e2e/fingerprint", "build_id": "E2E", "build_incremental": "1",
@@ -41,13 +64,13 @@ def make_bundle(session_id: str, analysis_status: str) -> tuple[bytes, str]:
             "notifications_enabled": True,
         }),
         "app.json": encode({
+            **collector_metadata,
             "package_name": "cn.yka.phone.preview",
             "version_name": "Ver1.3-rc1-Geschlossenheit",
             "version_code": 10302, "build_type": "release", "debug": False,
             "dump_mode": "TCP_EXPORTER", "capture_interface": "@inet", "ip_mode": "BOTH",
             "pcapng": True, "full_payload": True, "dump_extensions": False,
-            "max_dump_size": 268435456, "collector_host": "m5.ctymc.cn",
-            "collector_port": 23406, "selected_packages": ["com.zulong.yslzm"],
+            "max_dump_size": 268435456, "selected_packages": ["com.zulong.yslzm"],
         }),
         "game.json": encode({"installed_targets": [{
             "package_name": "com.zulong.yslzm", "version_name": "2.4.8",
@@ -57,6 +80,7 @@ def make_bundle(session_id: str, analysis_status: str) -> tuple[bytes, str]:
             "signatures": [{"certificate_base64": "AA==", "sha256": "A" * 64}],
         }]}),
         "config/effective.json": encode({
+            **collector_metadata,
             "schema_version": 1, "config_id": "e2e_config_12345678", "config_version": 2,
             "issued_at_millis": 1, "expires_at_millis": 2, "min_shell_version": 1,
             "target_package": "com.zulong.yslzm", "minimum_game_version": 1049,
@@ -73,15 +97,15 @@ def make_bundle(session_id: str, analysis_status: str) -> tuple[bytes, str]:
             if analysis_succeeded else
             {"analysis_status": "failed", "failure_reason": "synthetic e2e analysis failure"}
         ),
-        # The collector permits 1 MiB chunks; keep the incompressible archive above
-        # two chunks so this test proves both DNS routes actually carry payload.
+        # Keep the archive above the collector's maximum chunk size to exercise
+        # more than one chunk even when the server allows 1 MiB chunks.
         "runtime.log": secrets.token_bytes(2304 * 1024),
         "exceptions.log": b"",
         "consent.json": encode({
             "consent_scope": "complete_unredacted_yka_diagnostic_upload_v4",
             "accepted": True, "accepted_at_epoch_ms": 1, "disclosure_version": 4,
-            "consented_primary_host": "m5.ctymc.cn", "consented_primary_port": 23406,
-            "consented_fallback_host": "by.ctymc.cn", "consented_fallback_port": 23406,
+            "consented_primary_host": host, "consented_primary_port": port,
+            "consented_fallback_host": "", "consented_fallback_port": 0,
             "capture_scope": {"scope": "selected_android_uid",
                               "selected_packages": ["com.zulong.yslzm"]},
             "unrelated_device_data_collection_possible": True,
@@ -179,23 +203,23 @@ def put_chunk(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--primary", required=True)
-    parser.add_argument("--backup", required=True)
+    parser = argparse.ArgumentParser(description="Verify upload and replay on one HTTPS collector")
+    parser.add_argument("--endpoint", required=True, type=parse_endpoint, metavar="HTTPS_ORIGIN")
     parser.add_argument("--ca", required=True)
     parser.add_argument(
         "--analysis-status", choices=("success", "failed"), default="success"
     )
     args = parser.parse_args()
+    endpoint, host, port = args.endpoint
 
     context = ssl.create_default_context(cafile=args.ca)
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=context)
+        NoRedirects(), urllib.request.HTTPSHandler(context=context)
     )
     token = secrets.token_urlsafe(32)
     session_id = "e2e_" + secrets.token_hex(12)
     idempotency_key = "idem_" + secrets.token_hex(16)
-    archive, manifest_sha = make_bundle(session_id, args.analysis_status)
+    archive, manifest_sha = make_bundle(session_id, args.analysis_status, host, port)
     archive_sha = sha256(archive)
     init_body = json.dumps(
         {
@@ -208,67 +232,50 @@ def main() -> int:
         separators=(",", ":"),
     ).encode()
     init_headers = {"Idempotency-Key": idempotency_key}
-    primary = args.primary.rstrip("/")
-    backup = args.backup.rstrip("/")
-    if urllib.parse.urlparse(primary).scheme != "https" or urllib.parse.urlparse(backup).scheme != "https":
-        raise RuntimeError("E2E collector URLs must use HTTPS")
-    if primary == backup:
-        raise RuntimeError("E2E primary and backup URLs must differ")
+    uploads_url = endpoint + "/v1/uploads"
+    init_url = uploads_url + "/init"
     initialized = request_json(
-        opener, primary + "/v1/uploads/init", token, "POST", init_body, init_headers
+        opener, init_url, token, "POST", init_body, init_headers
     )
-    upload_id = initialized["upload_id"]
+    upload_id = initialized.get("upload_id")
+    if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", upload_id):
+        raise RuntimeError("collector returned an invalid upload id")
+    upload_url = f"{uploads_url}/{upload_id}"
     chunk_size = int(initialized["chunk_size_bytes"])
-    used_routes: list[str] = []
+    if not 0 < chunk_size < len(archive):
+        raise RuntimeError("E2E archive must exercise at least two chunks")
+    chunk_count = (len(archive) + chunk_size - 1) // chunk_size
     for index, offset in enumerate(range(0, len(archive), chunk_size)):
-        route = primary if index % 2 == 0 else backup
-        used_routes.append(route)
         put_chunk(
             opener,
-            f"{route}/v1/uploads/{upload_id}",
+            upload_url,
             token,
             index,
             offset,
             archive[offset : offset + chunk_size],
         )
-    if len(used_routes) < 2:
-        raise RuntimeError("E2E archive must exercise at least two chunks")
-    if primary not in used_routes or backup not in used_routes:
-        raise RuntimeError("E2E must exercise both primary and backup chunk routes")
+    finalize_url = f"{upload_url}/finalize"
     finalize_body = json.dumps(
         {"archive_sha256": archive_sha, "manifest_sha256": manifest_sha},
         separators=(",", ":"),
     ).encode()
-    committed = request_json(
-        opener,
-        f"{primary}/v1/uploads/{upload_id}/finalize",
-        token,
-        "POST",
-        finalize_body,
-    )
+    committed = request_json(opener, finalize_url, token, "POST", finalize_body)
     replay = request_json(
-        opener, backup + "/v1/uploads/init", token, "POST", init_body, init_headers
-    )
-    replay_ack = request_json(
-        opener,
-        f"{backup}/v1/uploads/{upload_id}/finalize",
-        token,
-        "POST",
-        finalize_body,
+        opener, init_url, token, "POST", init_body, init_headers
     )
     if replay.get("upload_id") != upload_id:
-        raise RuntimeError("backup route returned a different upload id")
-    if committed != replay_ack:
-        raise RuntimeError("finalize ACK changed across the backup route")
+        raise RuntimeError("init replay returned a different upload id")
+    if replay.get("commit_ack") != committed:
+        raise RuntimeError("init replay returned a different commit ACK")
+    replay_ack = request_json(opener, finalize_url, token, "POST", finalize_body)
+    if replay_ack != committed:
+        raise RuntimeError("finalize replay returned a different commit ACK")
     if committed.get("archive_sha256") != archive_sha:
         raise RuntimeError("collector ACK archive hash mismatch")
     if committed.get("manifest_sha256") != manifest_sha or not committed.get("case_code"):
         raise RuntimeError("collector ACK is incomplete")
-    expires = committed.get("expires_at_epoch_ms")
-    if expires != 0:
+    if committed.get("expires_at_epoch_ms") != 0:
         raise RuntimeError("collector ACK must declare no automatic expiry")
-    if replay_ack.get("expires_at_epoch_ms") != expires:
-        raise RuntimeError("collector ACK expiry changed across the backup route")
     print(
         json.dumps(
             {
@@ -277,10 +284,9 @@ def main() -> int:
                 "case_code": committed.get("case_code"),
                 "archive_sha256": archive_sha,
                 "analysis_status": args.analysis_status,
-                "primary": primary,
-                "backup": backup,
+                "endpoint": endpoint,
                 "idempotent_replay": True,
-                "chunk_routes": used_routes,
+                "chunk_count": chunk_count,
             },
             ensure_ascii=True,
         )

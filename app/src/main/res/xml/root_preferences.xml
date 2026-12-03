@@ -24,7 +24,7 @@
             app:title="@string/yka_remote_collector_route"
             android:entries="@array/yka_remote_collector_route_labels"
             android:entryValues="@array/yka_remote_collector_routes"
-            app:defaultValue="primary"
+            app:defaultValue="official"
             app:iconSpaceReserved="false"
             app:useSimpleSummaryProvider="true" />
 

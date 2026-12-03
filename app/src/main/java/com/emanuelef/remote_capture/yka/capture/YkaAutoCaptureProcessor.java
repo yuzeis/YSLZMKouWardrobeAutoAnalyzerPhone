@@ -16,6 +16,7 @@ import com.emanuelef.remote_capture.yka.pipeline.YkaCaptureAnalyzer;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCompatibilityMode;
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import java.util.ArrayList;
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Pure pipeline used by the live-capture controller and JVM tests. */
 public final class YkaAutoCaptureProcessor {
@@ -91,7 +93,7 @@ public final class YkaAutoCaptureProcessor {
                 bundle.configVersion(), bundle.signedPayloadSha256(),
                 dictionary.dictionaryId(), dictionary.dictionaryVersion(),
                 dictionary.payloadSha(), SOURCE_CONFIGURATION,
-                SOURCE_CONFIGURATION, pair.catalog(), dictionary.exportFormatVersion(), true);
+                SOURCE_CONFIGURATION, pair.catalog(), dictionary.exportFormatVersion(), true, null);
     }
 
     private static Result finish(JsonObject report, String poolCatalogJson,
@@ -103,7 +105,7 @@ public final class YkaAutoCaptureProcessor {
         return finish(report, poolCatalogJson, configId, configVersion,
                 configPayloadSha, dictionaryId, dictionaryVersion,
                 dictionaryPayloadSha, assetProvenance, analysisSource, catalog,
-                YkaCompactCodec.FORMAT_VERSION, true);
+                YkaCompactCodec.FORMAT_VERSION, true, null);
     }
 
     private static Result finish(JsonObject report, String poolCatalogJson,
@@ -112,7 +114,8 @@ public final class YkaAutoCaptureProcessor {
                                  long dictionaryVersion, String dictionaryPayloadSha,
                                  String assetProvenance, String analysisSource,
                                  YkaCompactCodec.Catalog catalog,
-                                 int formatVersion, boolean compatibilityMode) {
+                                 int formatVersion, boolean compatibilityMode,
+                                 AtomicReference<String> configuredRejection) {
         checkCancelled();
         if(compatibilityMode)
             report = YkaCompatibilityMode.apply(report, true);
@@ -121,6 +124,8 @@ public final class YkaAutoCaptureProcessor {
             AccountIdentityFailure identityFailure = identityFailure(report);
             if(identityFailure != null)
                 throw identityFailure;
+            if(configuredRejection != null)
+                configuredRejection.set(configuredRejectionReason(report));
             return null;
         }
 
@@ -410,13 +415,14 @@ public final class YkaAutoCaptureProcessor {
     static Result processFastest(YkaCaptureAnalyzer.PreparedCapture prepared,
                                  YkaConfigDictionaryPairStore.Snapshot pair,
                                  ExecutorService candidateExecutor) {
-        return processFastest(prepared, pair, candidateExecutor, true);
+        return processFastest(prepared, pair, candidateExecutor, true, null);
     }
 
     static Result processFastest(YkaCaptureAnalyzer.PreparedCapture prepared,
                                  YkaConfigDictionaryPairStore.Snapshot pair,
                                  ExecutorService candidateExecutor,
-                                 boolean compatibilityMode) {
+                                 boolean compatibilityMode,
+                                 AtomicReference<String> configuredRejection) {
         if(prepared == null)
             throw new IllegalArgumentException("prepared capture is missing");
         if(pair == null)
@@ -430,7 +436,8 @@ public final class YkaAutoCaptureProcessor {
                         pair.dictionary().dictionaryVersion(),
                         pair.dictionary().payloadSha(), SOURCE_CONFIGURATION,
                         SOURCE_CONFIGURATION, pair.catalog(),
-                        pair.dictionary().exportFormatVersion(), compatibilityMode),
+                        pair.dictionary().exportFormatVersion(), compatibilityMode,
+                        configuredRejection),
                 () -> finish(YkaCaptureAnalyzer.analyzeWithBuiltInProfile(prepared,
                                 pair.config()),
                         pair.config().poolCatalogJson(), pair.config().configId(),
@@ -438,7 +445,7 @@ public final class YkaAutoCaptureProcessor {
                         pair.dictionary().dictionaryId(), pair.dictionary().dictionaryVersion(),
                         pair.dictionary().payloadSha(), SOURCE_CONFIGURATION,
                         SOURCE_BUILT_IN, pair.catalog(),
-                        pair.dictionary().exportFormatVersion(), compatibilityMode),
+                        pair.dictionary().exportFormatVersion(), compatibilityMode, null),
                 requiresConfiguredIdentity(pair.config().compatibilityProfile()));
     }
 
@@ -449,6 +456,36 @@ public final class YkaAutoCaptureProcessor {
         return !profile.servicePorts.equals(builtIn.servicePorts)
                 || !profile.clientAuthenticationTypeIds.equals(builtIn.clientAuthenticationTypeIds)
                 || !profile.serverHandshakeTypeIds.equals(builtIn.serverHandshakeTypeIds);
+    }
+
+    /** Classify a rejected configured candidate without retaining report contents. */
+    static String configuredRejectionReason(JsonObject report) {
+        String status = string(report, "analysis_status");
+        if("not_triggered".equals(status))
+            return "configured_target_not_observed";
+        if("unreadable".equals(status))
+            return "configured_protocol_unreadable";
+        if("instrumentation_unreadable".equals(status))
+            return "configured_analysis_unreadable";
+        if(report.has("verdict") && report.get("verdict").isJsonObject()) {
+            JsonElement blockers = report.getAsJsonObject("verdict").get("blockers");
+            if(blockers != null && blockers.isJsonArray()) {
+                for(JsonElement blocker : blockers.getAsJsonArray()) {
+                    if(!blocker.isJsonPrimitive())
+                        continue;
+                    switch(blocker.getAsString()) {
+                        case "opcode_mapping_ambiguous":
+                            return "configured_mapping_ambiguous";
+                        case "opcode_mapping_unvalidated":
+                            return "configured_mapping_unvalidated";
+                        case "catalog_metadata_unavailable_or_incompatible":
+                            return "configured_catalog_unavailable";
+                    }
+                }
+            }
+        }
+        return YkaCompatibilityMode.hasWardrobeEvidence(report)
+                ? "configured_wardrobe_export_blocked" : "configured_wardrobe_unobserved";
     }
 
     public static String accountBindingSha256(String accountFingerprintSha256,

@@ -500,7 +500,12 @@ public final class YkaContentResolver {
             return isWardrobe(parsed, true);
         if(semantic == 737L)
             return isLotterySnapshot(parsed, true);
-        return !hasField(parsed, 7) && isShot(parsed, 0);
+        // Game 1074 sends field 7 varints alongside field 6 shot triples.
+        // A length-delimited field 7 can carry lottery rows instead.
+        if(hasWrongWireType(parsed, 7, 0))
+            return false;
+        int minimumShotValues = hasField(parsed, 7) ? 3 : 0;
+        return isShot(parsed, minimumShotValues);
     }
 
     private static boolean profilePayloadAccepted(long semantic, byte[] payload) {

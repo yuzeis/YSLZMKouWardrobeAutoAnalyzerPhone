@@ -1,5 +1,7 @@
 package com.emanuelef.remote_capture.yka.upload;
 
+import com.emanuelef.remote_capture.model.Prefs;
+
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -624,20 +626,20 @@ public class YkaUploadModuleTest {
     @Test public void pendingStateRetainsBundleKeyEndpointAndFailureForRetry() throws Exception {
         File root = Files.createTempDirectory("yka-upload-pending").toFile();
         YkaUploadBundle bundle = buildBundle(root, "session-pending");
-        YkaCollectorEndpoint primary = new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false);
-        YkaCollectorEndpoint fallback = new YkaCollectorEndpoint("by.ctymc.cn", 23406, true);
-        YkaPendingUploadState state = YkaPendingUploadState.prepare(root, bundle, primary,
-                fallback, "session-pending");
+        YkaCollectorEndpoint official = officialEndpoint();
+        YkaPendingUploadState state = YkaPendingUploadState.prepare(root, bundle, official,
+                null, "session-pending");
         String stableKey = state.idempotencyKey();
         state.markUploading();
-        state.markEndpointCommitted(fallback);
+        state.markEndpointCommitted(official);
         state.markFailed(new IOException("offline"));
 
         YkaPendingUploadState restored = YkaPendingUploadState.load(root);
         Assert.assertEquals(stableKey, restored.idempotencyKey());
         Assert.assertEquals(1, restored.attemptCount());
-        Assert.assertEquals("by.ctymc.cn", restored.boundEndpoint().hostname());
-        Assert.assertTrue(restored.boundEndpoint().isFallback());
+        Assert.assertEquals("diag.yslzm.nyarot.com", restored.boundEndpoint().hostname());
+        Assert.assertEquals(443, restored.boundEndpoint().port());
+        Assert.assertFalse(restored.boundEndpoint().isFallback());
         Assert.assertEquals(bundle.archiveSha256(), restored.bundle().archiveSha256());
         Assert.assertTrue(restored.usesCurrentDisclosure());
         Assert.assertTrue(new File(root, YkaPendingUploadState.FILE_NAME).isFile());
@@ -657,7 +659,7 @@ public class YkaUploadModuleTest {
         File root = Files.createTempDirectory("yka-upload-retry-after").toFile();
         YkaUploadBundle bundle = buildBundle(root, "session-retry-after");
         YkaPendingUploadState state = YkaPendingUploadState.prepare(root, bundle,
-                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null,
+                officialEndpoint(), null,
                 "session-retry-after");
         state.markRateLimited(new YkaUploadProtocol.DailyLimit(3600, 0));
         long now = System.currentTimeMillis();
@@ -669,7 +671,7 @@ public class YkaUploadModuleTest {
         File root = Files.createTempDirectory("yka-upload-permanent-rejection").toFile();
         YkaUploadBundle bundle = buildBundle(root, "session-permanent-rejection");
         YkaPendingUploadState state = YkaPendingUploadState.prepare(root, bundle,
-                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null,
+                officialEndpoint(), null,
                 "session-permanent-rejection");
         state.markUploading();
         state.markFailed(new YkaUploadHttpException(422, "archive rejected"));
@@ -685,7 +687,7 @@ public class YkaUploadModuleTest {
         File root = Files.createTempDirectory("yka-upload-transient-failures").toFile();
         String id = "session-transient-failures";
         YkaPendingUploadState state = YkaPendingUploadState.prepare(root, buildBundle(root, id),
-                new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false), null, id);
+                officialEndpoint(), null, id);
         int[] recoverableStatuses = {409, 503, 408, 404, 507};
         for(int httpStatus : recoverableStatuses) {
             Assert.assertTrue(state.retryAllowed(Long.MAX_VALUE));
@@ -696,6 +698,11 @@ public class YkaUploadModuleTest {
         }
         Assert.assertEquals(5, state.attemptCount());
         Assert.assertFalse(state.retryAllowed(Long.MAX_VALUE));
+    }
+
+    private static YkaCollectorEndpoint officialEndpoint() {
+        return new YkaCollectorEndpoint(Prefs.YKA_REMOTE_COLLECTOR_HOST,
+                Prefs.YKA_REMOTE_COLLECTOR_PORT, false);
     }
 
     @Test public void customCollectorWithoutFallbackNeverSwitchesServer() throws Exception {

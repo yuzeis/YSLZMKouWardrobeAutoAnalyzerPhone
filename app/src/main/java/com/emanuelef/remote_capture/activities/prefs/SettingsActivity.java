@@ -167,6 +167,7 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
     public static class SettingsFragment extends PreferenceFragmentCompat {
         @Override
         public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
+            Prefs.migrateYkaRemoteCollector(PreferenceManager.getDefaultSharedPreferences(requireContext()));
             setPreferencesFromResource(R.xml.root_preferences, rootKey);
             setupExporterPrefs();
             setupVpnExceptionsPref();

@@ -10,8 +10,11 @@ import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.activities.BaseActivity;
+import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.export.YkaClipboard;
 import com.emanuelef.remote_capture.yka.export.YkaShareFiles;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadDisclosureDialog;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadService;
 
 import java.io.File;
 import java.io.IOException;
@@ -36,6 +39,7 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
     });
 
     private TextView content;
+    private View renewUpload;
     private View[] actions;
 
     @Override
@@ -48,7 +52,8 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
         View copy = findViewById(R.id.yka_diagnostics_copy);
         View share = findViewById(R.id.yka_diagnostics_share);
         View clear = findViewById(R.id.yka_diagnostics_clear);
-        actions = new View[]{refresh, copy, share, clear};
+        renewUpload = findViewById(R.id.yka_diagnostics_renew_upload);
+        actions = new View[]{refresh, copy, share, clear, renewUpload};
         refresh.setOnClickListener(v -> render());
         copy.setOnClickListener(v -> copy());
         share.setOnClickListener(v -> share());
@@ -81,10 +86,36 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
         runTask(() -> {
             String display = displayText(diagnosticsJson(),
                     getString(R.string.yka_diagnostics_truncated));
+            YkaUploadService.RetainedUpload retained = YkaUploadService.nextRetiredUpload(this);
             return () -> {
                 content.setText(display);
+                showRetainedUpload(retained);
                 if(repository().persistenceFailed())
                     Utils.showToastLong(this, R.string.yka_diagnostics_write_failed);
+            };
+        });
+    }
+
+    private void showRetainedUpload(@Nullable YkaUploadService.RetainedUpload retained) {
+        renewUpload.setVisibility(retained == null ? View.GONE : View.VISIBLE);
+        if(retained == null) {
+            renewUpload.setOnClickListener(null);
+            return;
+        }
+        renewUpload.setOnClickListener(v -> YkaUploadDisclosureDialog.show(this,
+                Prefs.YKA_REMOTE_COLLECTOR_HOST, Prefs.YKA_REMOTE_COLLECTOR_PORT,
+                getString(R.string.yka_diagnostics_renew_session, retained.sessionId),
+                () -> renew(retained, System.currentTimeMillis()), () -> {}));
+    }
+
+    private void renew(YkaUploadService.RetainedUpload retained, long acceptedAt) {
+        runTask(() -> {
+            boolean queued = YkaUploadService.authorizeRetiredUpload(this, retained, acceptedAt);
+            YkaUploadService.RetainedUpload next = YkaUploadService.nextRetiredUpload(this);
+            return () -> {
+                showRetainedUpload(next);
+                Utils.showToastLong(this, queued ? R.string.yka_diagnostics_renew_queued
+                        : R.string.yka_diagnostics_renew_changed);
             };
         });
     }

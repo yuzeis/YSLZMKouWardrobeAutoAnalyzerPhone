@@ -132,13 +132,13 @@ public class YkaPcapNgPortFilterTest {
         }
     }
 
-    @Test public void reportsServerPayloadConnectionControlAndNewConnections() {
+    @Test public void reportsPayloadInBothDirectionsAndConnectionControl() {
         Set<Integer> ports = Set.of(9227);
         YkaPcapNgPortFilter.FilterResult clientData = YkaPcapNgPortFilter
                 .retainTcpPortsWithMatch(enhancedPacket(
                         ipv4Tcp(40000, 9227, new byte[]{1, 2, 3})), ports);
         Assert.assertTrue(clientData.matchedTarget);
-        Assert.assertFalse(clientData.serverPayload);
+        Assert.assertTrue(clientData.tcpPayload);
         Assert.assertFalse(clientData.connectionControl);
         Assert.assertFalse(clientData.serviceConnectionOpened);
 
@@ -146,13 +146,13 @@ public class YkaPcapNgPortFilterTest {
                 .retainTcpPortsWithMatch(enhancedPacket(
                         withFlags(ipv4Tcp(9227, 40000, new byte[0]), 0x10)), ports);
         Assert.assertTrue(serverAck.matchedTarget);
-        Assert.assertFalse(serverAck.serverPayload);
+        Assert.assertFalse(serverAck.tcpPayload);
         Assert.assertFalse(serverAck.connectionControl);
 
         YkaPcapNgPortFilter.FilterResult serverData = YkaPcapNgPortFilter
                 .retainTcpPortsWithMatch(enhancedPacket(
                         withFlags(ipv4Tcp(9227, 40000, new byte[]{9}), 0x18)), ports);
-        Assert.assertTrue(serverData.serverPayload);
+        Assert.assertTrue(serverData.tcpPayload);
         Assert.assertFalse(serverData.connectionControl);
 
         YkaPcapNgPortFilter.FilterResult open = YkaPcapNgPortFilter
@@ -160,7 +160,7 @@ public class YkaPcapNgPortFilterTest {
                         withFlags(ipv4Tcp(40000, 9227, new byte[0]), 0x02)), ports);
         Assert.assertTrue(open.connectionControl);
         Assert.assertTrue(open.serviceConnectionOpened);
-        Assert.assertFalse(open.serverPayload);
+        Assert.assertFalse(open.tcpPayload);
 
         YkaPcapNgPortFilter.FilterResult accept = YkaPcapNgPortFilter
                 .retainTcpPortsWithMatch(enhancedPacket(
@@ -179,11 +179,11 @@ public class YkaPcapNgPortFilterTest {
                 .retainTcpPortsWithMatch(concat(preamble(), enhancedPacket(
                         withFlags(ipv4Tcp(443, 40000, new byte[]{1}), 0x18))), ports);
         Assert.assertFalse(unrelated.matchedTarget);
-        Assert.assertFalse(unrelated.serverPayload);
+        Assert.assertFalse(unrelated.tcpPayload);
         Assert.assertFalse(unrelated.connectionControl);
     }
 
-    @Test public void unreadableTcpHeaderIsTreatedAsServerPayload() {
+    @Test public void unreadableTcpHeaderInEitherDirectionIsTreatedAsPossiblePayload() {
         Set<Integer> ports = Set.of(9227);
         // The IP total length is larger than the captured bytes (snaplen, offload).
         byte[] truncated = ipv4Tcp(9227, 40000, new byte[0]);
@@ -192,21 +192,20 @@ public class YkaPcapNgPortFilterTest {
         YkaPcapNgPortFilter.FilterResult lengthUnknown = YkaPcapNgPortFilter
                 .retainTcpPortsWithMatch(enhancedPacket(truncated), ports);
         Assert.assertTrue(lengthUnknown.matchedTarget);
-        Assert.assertTrue(lengthUnknown.serverPayload);
+        Assert.assertTrue(lengthUnknown.tcpPayload);
         Assert.assertTrue(lengthUnknown.connectionControl);
 
         byte[] badOffset = ipv4Tcp(9227, 40000, new byte[]{1});
         badOffset[20 + 12] = 0x10;
         YkaPcapNgPortFilter.FilterResult headerUnknown = YkaPcapNgPortFilter
                 .retainTcpPortsWithMatch(enhancedPacket(badOffset), ports);
-        Assert.assertTrue(headerUnknown.serverPayload);
+        Assert.assertTrue(headerUnknown.tcpPayload);
 
-        // The same doubt about a client packet still cannot be server payload.
         byte[] client = ipv4Tcp(40000, 9227, new byte[0]);
         client[2] = 0x05;
         client[3] = (byte)0xDC;
-        Assert.assertFalse(YkaPcapNgPortFilter.retainTcpPortsWithMatch(
-                enhancedPacket(client), ports).serverPayload);
+        Assert.assertTrue(YkaPcapNgPortFilter.retainTcpPortsWithMatch(
+                enhancedPacket(client), ports).tcpPayload);
     }
 
     private static byte[] withFlags(byte[] packet, int flags) {

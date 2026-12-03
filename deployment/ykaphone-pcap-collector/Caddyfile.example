@@ -1,0 +1,17 @@
+https://diag.yslzm.nyarot.com {
+	tls /etc/ykaphone-pcap/tls/server.crt /etc/ykaphone-pcap/tls/server.key
+
+	@uploads `({method} == "POST" && {uri}.matches("^/v1/uploads/(init|[A-Za-z0-9_-]{8,128}/finalize)$")) || ({method} == "PUT" && {uri}.matches("^/v1/uploads/[A-Za-z0-9_-]{8,128}/chunks/[0-9]{1,9}$"))`
+	handle @uploads {
+		reverse_proxy https://127.0.0.1:23406 {
+			header_up X-Real-IP {http.request.remote.host}
+			transport http {
+				tls_trust_pool file /etc/ykaphone-pcap/tls/ca.crt
+				tls_server_name diag.yslzm.nyarot.com
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

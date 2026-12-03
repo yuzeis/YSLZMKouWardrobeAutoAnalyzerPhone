@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import email.message
 import errno
 import hashlib
 import http.client
@@ -7,6 +8,7 @@ import json
 import os
 import socket
 import ssl
+import stat
 import sys
 import tempfile
 import threading
@@ -30,6 +32,7 @@ class CollectorTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.settings = LocalSettings()
+        self.settings.trust_loopback_proxy = False
         self.settings.root = self.root; self.settings.parts = self.root / "parts"; self.settings.cases = self.root / "cases"; self.settings.retained = self.root / "retained"; self.settings.state = self.root / "state"
         self.settings.max_archive_bytes = 1024 * 1024; self.settings.max_uncompressed_bytes = 1024 * 1024; self.settings.chunk_bytes = 64 * 1024; self.settings.daily_sessions = 1; self.settings.daily_bytes = 1024 * 1024; self.settings.global_daily_sessions = 4; self.settings.global_daily_bytes = 4 * 1024 * 1024; self.settings.ip_daily_sessions = 2; self.settings.ip_daily_bytes = 2 * 1024 * 1024; self.settings.session_seconds = 60; self.settings.session_idle_seconds = 30; self.settings.idle_seconds = 5; self.settings.handshake_seconds = 2; self.settings.first_request_seconds = 2; self.settings.request_seconds = 10; self.settings.rate_grace_seconds = 0; self.settings.min_rate_bps = 1; self.settings.max_connections = 2; self.settings.metadata_retention_seconds = 10 * 86400; self.settings.max_storage_bytes = 8 * 1024 * 1024; self.settings.max_entries = 64; self.settings.max_manifest_bytes = 128 * 1024; self.settings.max_metadata_json_bytes = 256 * 1024; self.settings.max_capture_bytes = 768 * 1024; self.settings.max_auxiliary_bytes = 256 * 1024; self.settings.max_file_bytes = 1024 * 1024; self.settings.max_compression_ratio = 100
         for path in (self.settings.parts, self.settings.cases, self.settings.retained, self.settings.state): path.mkdir(mode=0o700)
@@ -65,7 +68,7 @@ class CollectorTests(unittest.TestCase):
                 "dump_mode": "TCP_EXPORTER", "capture_interface": "@inet",
                 "ip_mode": "BOTH", "pcapng": True, "full_payload": True,
                 "dump_extensions": False, "max_dump_size": 268435456,
-                "collector_host": "m5.ctymc.cn", "collector_port": 23406,
+                "collector_host": "diag.yslzm.nyarot.com", "collector_port": 443,
                 "selected_packages": ["com.zulong.yslzm"],
             }),
             "game.json": encode({"installed_targets": [{
@@ -91,8 +94,8 @@ class CollectorTests(unittest.TestCase):
             "consent.json": encode({
                 "consent_scope": "complete_unredacted_yka_diagnostic_upload_v4",
                 "accepted": True, "accepted_at_epoch_ms": 1, "disclosure_version": 4,
-                "consented_primary_host": "m5.ctymc.cn", "consented_primary_port": 23406,
-                "consented_fallback_host": "by.ctymc.cn", "consented_fallback_port": 23406,
+                "consented_primary_host": "diag.yslzm.nyarot.com", "consented_primary_port": 443,
+                "consented_fallback_host": "", "consented_fallback_port": 0,
                 "capture_scope": {"scope": "selected_android_uid",
                                   "selected_packages": ["com.zulong.yslzm"]},
                 "unrelated_device_data_collection_possible": True,
@@ -295,6 +298,78 @@ class CollectorTests(unittest.TestCase):
                 connection.close()
                 server.shutdown()
                 worker.join(timeout=2)
+
+    def test_loopback_proxy_setting_requires_numeric_loopback_bind(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(collector.Settings().trust_loopback_proxy)
+            os.environ["YKAPCAP_TRUST_LOOPBACK_PROXY"] = "1"
+            for host in ("0.0.0.0", "::", "localhost", "192.0.2.10", "::1%zone"):
+                with self.subTest(host=host), mock.patch.dict(os.environ, {"YKAPCAP_BIND_HOST": host}):
+                    with self.assertRaisesRegex(collector.ApiError, "numeric loopback bind host"):
+                        collector.Settings()
+            for host in ("127.0.0.1", "::1"):
+                with self.subTest(host=host), mock.patch.dict(os.environ, {"YKAPCAP_BIND_HOST": host}):
+                    self.assertTrue(collector.Settings().trust_loopback_proxy)
+            with mock.patch.dict(os.environ, {"YKAPCAP_TRUST_LOOPBACK_PROXY": "true"}):
+                with self.assertRaisesRegex(collector.ApiError, "invalid server setting"):
+                    collector.Settings()
+
+    def test_http_uses_only_trusted_source_ip_for_quota(self) -> None:
+        self.settings.ip_daily_sessions = 1
+        data, archive_hash, manifest_hash = self.bundle()
+        with collector.Server(("127.0.0.1", 0), collector.Handler, self.settings) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+
+            def initialize(index: int, values: tuple[str, ...]) -> tuple[int, str]:
+                body = json.dumps({
+                    "idempotency_key": f"test_idem_{index}", "session_id": "session_12345678",
+                    "archive_size_bytes": len(data), "archive_sha256": archive_hash,
+                    "manifest_sha256": manifest_hash,
+                }).encode()
+                connection.putrequest("POST", "/v1/uploads/init")
+                connection.putheader("Content-Length", str(len(body)))
+                connection.putheader("Idempotency-Key", f"test_idem_{index}")
+                connection.putheader("X-YKA-Install-Token", f"{index:032d}")
+                connection.putheader("X-Forwarded-For", f"192.0.2.{index}")
+                for value in values:
+                    connection.putheader("X-Real-IP", value)
+                connection.endheaders(body)
+                response = connection.getresponse()
+                return response.status, json.loads(response.read()).get("error", "")
+
+            try:
+                self.assertEqual((201, ""), initialize(1, ("invalid", "198.51.100.1")))
+                self.assertEqual((429, "source IP daily upload limit reached"),
+                                 initialize(2, ("198.51.100.2",)))
+                self.settings.trust_loopback_proxy = True
+                for values in ((), ("",), ("localhost",), ("198.51.100.1:443",),
+                               ("198.51.100.1, 198.51.100.2",), ("198.51.100.1", "198.51.100.1"),
+                               ("[2001:db8::1]",), ("2001:db8::1%zone",)):
+                    with self.subTest(values=values):
+                        self.assertEqual((400, "loopback proxy requires one valid X-Real-IP"),
+                                         initialize(3, values))
+                self.assertEqual((201, ""), initialize(3, ("198.51.100.1",)))
+                self.assertEqual((201, ""), initialize(4, ("2001:db8::2",)))
+                self.assertEqual((429, "source IP daily upload limit reached"),
+                                 initialize(5, ("::ffff:198.51.100.1",)))
+                self.assertEqual((429, "source IP daily upload limit reached"),
+                                 initialize(6, ("2001:0db8:0:0:0:0:0:2",)))
+            finally:
+                connection.close()
+                server.shutdown()
+                worker.join(timeout=2)
+
+    def test_nonloopback_peer_cannot_override_its_address(self) -> None:
+        self.settings.trust_loopback_proxy = True
+        handler = object.__new__(collector.Handler)
+        handler.server = mock.Mock(settings=self.settings)
+        handler.client_address = ("192.0.2.10", 12345)
+        handler.headers = email.message.Message()
+        handler.headers["X-Real-IP"] = "192.0.2.20"
+        handler.headers["X-Forwarded-For"] = "192.0.2.30"
+        self.assertEqual("192.0.2.10", handler._source_ip())
 
     def test_manifest_must_be_json_object(self) -> None:
         files = self.sample_files()
@@ -503,6 +578,18 @@ class CollectorTests(unittest.TestCase):
         with mock.patch.object(collector.shutil, "disk_usage",
                                return_value=mock.Mock(free=0)):
             self.assertEqual(ack, self.store.finalize(upload_id, body, headers))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_sealed_case_grants_reader_access_without_requesting_setid(self) -> None:
+        self.settings.cases.chmod(0o2750)
+        _, upload_id, body, headers = self._upload_complete_archive()
+        ack = self.store.finalize(upload_id, body, headers)
+        case = self.settings.cases / ack["case_code"]
+        self.assertEqual(stat.S_IMODE(case.stat().st_mode), 0o750)
+        self.assertEqual(case.stat().st_gid, self.settings.cases.stat().st_gid)
+        for output in (case / "bundle.zip", case / "manifest.json"):
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o640)
+            self.assertEqual(output.stat().st_gid, case.stat().st_gid)
 
     def test_finalize_copy_checks_destination_space_and_is_resumable(self) -> None:
         data, upload_id, body, headers = self._upload_complete_archive()
@@ -1029,15 +1116,17 @@ class CollectorTests(unittest.TestCase):
         settings.cert.write_bytes(b"certificate"); settings.key.write_bytes(b"private-key")
         return settings
 
-    def test_tls_preflight_requires_both_public_hostnames(self) -> None:
+    def test_tls_preflight_rejects_legacy_sans(self) -> None:
         settings = self._tls_settings()
-        with mock.patch.object(ssl.SSLContext, "load_cert_chain"), mock.patch.object(collector.ssl._ssl, "_test_decode_cert", return_value={"subjectAltName": [("DNS", "m5.ctymc.cn")]}):
-            with self.assertRaisesRegex(collector.ApiError, "SAN"):
+        certificate = {"subjectAltName": [("DNS", "m5.ctymc.cn"), ("DNS", "by.ctymc.cn")]}
+        with mock.patch.object(ssl.SSLContext, "load_cert_chain"), mock.patch.object(collector.ssl._ssl, "_test_decode_cert", return_value=certificate):
+            with self.assertRaisesRegex(collector.ApiError, r"SAN must include diag\.yslzm\.nyarot\.com"):
                 collector.prepare(settings)
 
-    def test_tls_preflight_accepts_matching_key_and_both_sans(self) -> None:
+    def test_tls_preflight_accepts_matching_key_and_diag_san(self) -> None:
         settings = self._tls_settings()
-        with mock.patch.object(ssl.SSLContext, "load_cert_chain") as load_chain, mock.patch.object(collector.ssl._ssl, "_test_decode_cert", return_value={"subjectAltName": [("DNS", "m5.ctymc.cn"), ("DNS", "by.ctymc.cn")]}):
+        certificate = {"subjectAltName": [("DNS", "diag.yslzm.nyarot.com")]}
+        with mock.patch.object(ssl.SSLContext, "load_cert_chain") as load_chain, mock.patch.object(collector.ssl._ssl, "_test_decode_cert", return_value=certificate):
             context = collector.prepare(settings)
         self.assertIsInstance(context, ssl.SSLContext)
         load_chain.assert_called_once_with(settings.cert, settings.key)

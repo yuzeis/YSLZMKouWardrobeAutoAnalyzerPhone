@@ -27,12 +27,12 @@ public class PrefsYkaCollectorMigrationTest {
         prefs.edit().clear().commit();
     }
 
-    @Test public void freshInstallUsesPrimaryCollector() {
+    @Test public void freshInstallUsesOfficialCollector() {
         Prefs.YkaRemoteCollectorSettings settings =
                 Prefs.migrateYkaRemoteCollector(prefs);
 
-        assertPrimary(settings);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY,
+        assertOfficial(settings);
+        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL,
                 prefs.getString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, ""));
         Assert.assertFalse(prefs.contains(Prefs.PREF_COLLECTOR_IP_KEY));
         Assert.assertFalse(prefs.contains(Prefs.PREF_COLLECTOR_PORT_KEY));
@@ -40,7 +40,7 @@ public class PrefsYkaCollectorMigrationTest {
         Assert.assertEquals(1234, Prefs.getCollectorPort(prefs));
     }
 
-    @Test public void legacyLoopbackDefaultsMigrateToPrimary() {
+    @Test public void legacyLoopbackDefaultsMigrateToOfficial() {
         prefs.edit()
                 .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
                         Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
@@ -48,22 +48,23 @@ public class PrefsYkaCollectorMigrationTest {
                 .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "1234")
                 .commit();
 
-        assertPrimary(Prefs.migrateYkaRemoteCollector(prefs));
+        assertOfficial(Prefs.migrateYkaRemoteCollector(prefs));
     }
 
-    @Test public void builtInRouteIgnoresStaleHostAndPort() {
-        prefs.edit()
-                .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
-                        Prefs.YKA_REMOTE_COLLECTOR_ROUTE_BACKUP)
-                .putString(Prefs.PREF_COLLECTOR_IP_KEY, "old.example.com")
-                .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "1")
-                .commit();
+    @Test public void bothLegacyRoutesMigrateAndIgnoreStaleHostAndPort() {
+        for(String legacyRoute : new String[]{"primary", "backup"}) {
+            prefs.edit()
+                    .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, legacyRoute)
+                    .putString(Prefs.PREF_COLLECTOR_IP_KEY, "old.example.com")
+                    .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "1")
+                    .commit();
 
-        Prefs.YkaRemoteCollectorSettings settings =
-                Prefs.migrateYkaRemoteCollector(prefs);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_BACKUP, settings.route);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_BACKUP_HOST, settings.hostname);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_PORT, settings.port);
+            assertOfficial(Prefs.migrateYkaRemoteCollector(prefs));
+            Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL,
+                    prefs.getString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, null));
+            Assert.assertEquals("old.example.com", Prefs.getCollectorIp(prefs));
+            Assert.assertEquals(1, Prefs.getCollectorPort(prefs));
+        }
     }
 
     @Test public void explicitManualCollectorIsPreserved() {
@@ -81,32 +82,30 @@ public class PrefsYkaCollectorMigrationTest {
         Assert.assertEquals(24443, settings.port);
     }
 
-    @Test public void explicitManualBuiltInHostDoesNotEnableFallback() {
-        prefs.edit()
-                .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
-                        Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
-                .putString(Prefs.PREF_COLLECTOR_IP_KEY,
-                        Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST)
-                .putString(Prefs.PREF_COLLECTOR_PORT_KEY,
-                        Integer.toString(Prefs.YKA_REMOTE_COLLECTOR_PORT))
-                .commit();
+    @Test public void manualSelectionOfEitherRetiredHostMigratesWithoutRewritingGenericEndpoint() {
+        for(String retiredHost : new String[]{"M5.CTYMC.CN", "by.ctymc.cn"}) {
+            prefs.edit()
+                    .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
+                            Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
+                    .putString(Prefs.PREF_COLLECTOR_IP_KEY, retiredHost)
+                    .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "24443")
+                    .commit();
 
-        Prefs.YkaRemoteCollectorSettings settings =
-                Prefs.migrateYkaRemoteCollector(prefs);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL, settings.route);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST, settings.hostname);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_PORT, settings.port);
+            assertOfficial(Prefs.migrateYkaRemoteCollector(prefs));
+            Assert.assertEquals(retiredHost, Prefs.getCollectorIp(prefs));
+            Assert.assertEquals(24443, Prefs.getCollectorPort(prefs));
+        }
     }
 
     @Test public void ykaMigrationDoesNotRewriteGenericExporterEndpoint() {
         prefs.edit()
                 .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
-                        Prefs.YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY)
+                        Prefs.YKA_REMOTE_COLLECTOR_ROUTE_OFFICIAL)
                 .putString(Prefs.PREF_COLLECTOR_IP_KEY, "lan.example.test")
                 .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "34567")
                 .commit();
 
-        assertPrimary(Prefs.migrateYkaRemoteCollector(prefs));
+        assertOfficial(Prefs.migrateYkaRemoteCollector(prefs));
         Assert.assertEquals("lan.example.test", Prefs.getCollectorIp(prefs));
         Assert.assertEquals(34567, Prefs.getCollectorPort(prefs));
     }
@@ -117,19 +116,19 @@ public class PrefsYkaCollectorMigrationTest {
                 .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "23406")
                 .commit();
 
-        assertPrimary(Prefs.migrateYkaRemoteCollector(prefs));
+        assertOfficial(Prefs.migrateYkaRemoteCollector(prefs));
         Assert.assertEquals("192.0.2.10", Prefs.getCollectorIp(prefs));
         Assert.assertEquals(23406, Prefs.getCollectorPort(prefs));
     }
 
-    @Test public void unknownYkaRouteFallsBackToCurrentPrimary() {
+    @Test public void unknownYkaRouteUsesOfficialCollector() {
         prefs.edit()
                 .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, "legacy-online-route")
                 .putString(Prefs.PREF_COLLECTOR_IP_KEY, "old.example.com")
                 .putString(Prefs.PREF_COLLECTOR_PORT_KEY, "1")
                 .commit();
 
-        assertPrimary(Prefs.migrateYkaRemoteCollector(prefs));
+        assertOfficial(Prefs.migrateYkaRemoteCollector(prefs));
     }
 
     @Test public void malformedGenericExporterTypesDoNotCrashCaptureSettings() {
@@ -142,12 +141,12 @@ public class PrefsYkaCollectorMigrationTest {
         Assert.assertEquals(1234, Prefs.getCollectorPort(prefs));
         Prefs.YkaRemoteCollectorSettings settings =
                 Prefs.resolveYkaRemoteCollector(prefs);
-        assertPrimary(settings);
+        assertOfficial(settings);
     }
 
-    private static void assertPrimary(Prefs.YkaRemoteCollectorSettings settings) {
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_ROUTE_PRIMARY, settings.route);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_PRIMARY_HOST, settings.hostname);
-        Assert.assertEquals(Prefs.YKA_REMOTE_COLLECTOR_PORT, settings.port);
+    private static void assertOfficial(Prefs.YkaRemoteCollectorSettings settings) {
+        Assert.assertEquals("official", settings.route);
+        Assert.assertEquals("diag.yslzm.nyarot.com", settings.hostname);
+        Assert.assertEquals(443, settings.port);
     }
 }

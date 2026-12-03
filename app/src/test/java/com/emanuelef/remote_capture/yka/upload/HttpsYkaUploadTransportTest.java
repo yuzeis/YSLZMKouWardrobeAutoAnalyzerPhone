@@ -23,7 +23,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void dnsFailureBeforeBodyIsExplicitlyFallbackEligible() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.preBodyFailure = new UnknownHostException("dns unavailable");
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 ignored -> connection, TOKEN);
@@ -38,7 +38,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void responseTimeoutAfterBodyIsAmbiguousAndCannotTriggerFallback() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.responseFailure = new SocketTimeoutException("ACK lost");
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 ignored -> connection, TOKEN);
@@ -57,7 +57,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void oversizedResponseIsRejectedAfterBodySubmission() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.responseBody = new byte[1024 * 1024 + 1];
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
                 ignored -> connection, TOKEN);
@@ -74,7 +74,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void oversizedErrorBodyIsAlsoRejected() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.responseCode = 500;
         connection.errorBody = new byte[1024 * 1024 + 1];
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(
@@ -93,7 +93,7 @@ public class HttpsYkaUploadTransportTest {
 
     @Test public void rateLimitUsesServerDelayEvenWhenBodyIsUnavailable() throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.responseCode = 429;
         connection.retryAfter = "120";
         HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(ignored -> connection, TOKEN);
@@ -157,7 +157,7 @@ public class HttpsYkaUploadTransportTest {
 
     private static void assertInitializeResponseRejected(String json) throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.responseBody = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
             new HttpsYkaUploadTransport(ignored -> connection, TOKEN)
@@ -174,7 +174,7 @@ public class HttpsYkaUploadTransportTest {
 
     private static FakeConnection connectionWithChunkSize(int chunkSize) throws Exception {
         FakeConnection connection = new FakeConnection(
-                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+                new URL("https://diag.yslzm.nyarot.com:443/v1/uploads/init"));
         connection.responseBody = ("{\"upload_id\":\"UP-1\","
                 + "\"chunk_size_bytes\":" + chunkSize
                 + ",\"remaining_daily_uploads\":2}")
@@ -183,7 +183,7 @@ public class HttpsYkaUploadTransportTest {
     }
 
     private static YkaCollectorEndpoint endpoint() {
-        return new YkaCollectorEndpoint("m5.ctymc.cn", 23406, false);
+        return new YkaCollectorEndpoint("diag.yslzm.nyarot.com", 443, false);
     }
 
     private static YkaUploadProtocol.InitializeRequest request() throws Exception {

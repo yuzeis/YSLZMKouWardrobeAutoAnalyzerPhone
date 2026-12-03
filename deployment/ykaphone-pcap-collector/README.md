@@ -18,9 +18,11 @@ validation. EOF or a partial upload is never success.
 The installation token scopes every idempotency key and retains the documented
 per-installation daily quota. It is not hardware attestation: an unauthenticated
 client can mint another token, so the collector also enforces independent daily
-session/byte ceilings for the observed source IP and globally. Source IP is a
-server observation (forwarded headers are ignored); NAT users share its IP quota,
-and a determined attacker can still rotate network origins. A completed mapping and its
+session/byte ceilings for the observed source IP and globally. Caddy replaces
+`X-Real-IP` with its connection peer's address. The collector accepts that single
+IP only in explicit proxy mode and only from a loopback peer. Missing, duplicate,
+and invalid values cause HTTP 400. Direct mode uses the socket peer and ignores
+forwarded headers. NAT users share the same IP quota. A completed mapping and its
 commit ACK remain durable after the temporary upload directory is removed, so a
 client retry after a lost HTTP response receives the same upload ID, case code,
 and hashes without consuming quota or publishing a second case. Incomplete
@@ -68,7 +70,8 @@ compliance handling. Final cases are atomically published.
 
 ## TLS and deployment
 
-Provision `/etc/ykaphone-pcap/tls/server.crt` and `server.key` out-of-band.
+Provision `/etc/ykaphone-pcap/tls/server.crt`, `server.key`, and public `ca.crt`
+out-of-band. The collector preflight requires the `diag.yslzm.nyarot.com` DNS SAN.
 Private keys must never enter this repository. `install.sh` refuses to enable the
 service without both files and masks the prior unauthenticated raw TCP socket.
 During an in-place deployment the installer renames any old receiver unit to a
@@ -81,27 +84,37 @@ the collector TLS directory, the installer refuses deployment; the CA signing
 key belongs only in offline custody.
 
 When using the bundled OpenSSL templates, create the root with `root-ca.cnf` and
-sign the leaf CSR with the `server_ext` section from `server-cert.cnf`. Keep the
-root CA private key offline; deploy only the leaf certificate and its private key
-to the collector. The root
+sign the leaf CSR with the `server_ext` section from `server-cert.cnf`. Deploy the
+leaf certificate, leaf private key, and public root certificate. The root
 must carry critical `CA:TRUE` and `keyCertSign,cRLSign` extensions; a bare
 `openssl req -x509` certificate without those extensions is rejected by strict
 OpenSSL/Android trust validation. Only the public `ca.crt` is embedded in the
 client. Keep `ca.key` offline; only the leaf `server.key` belongs on the
 collector host.
 
-The HTTPS listener is `23406` on the primary and backup collector addresses.
-It replaces the old raw TCP receiver on that port; `23181` remains exclusively
-for SSH control. Deploy only after the Android endpoint is updated to `23406`
-and the legacy socket has been stopped and masked by `install.sh`.
+The Android client uploads to `https://diag.yslzm.nyarot.com:443`. Import
+`Caddyfile.example` as a site in the main Caddyfile. Caddy presents the
+provisioned private-CA leaf for `diag.yslzm.nyarot.com` and proxies the three upload routes to the HTTPS
+collector at `127.0.0.1:23406`. The upstream TLS connection verifies the leaf
+against `ca.crt` and checks `diag.yslzm.nyarot.com`. Other requests receive HTTP
+404. Grant the Caddy service identity execute (traverse) access to
+`/etc/ykaphone-pcap` and `/etc/ykaphone-pcap/tls` and read access to `server.crt`,
+`server.key`, and `ca.crt` using file ACLs. Check those ACLs again after rotation
+before reloading Caddy.
 
-Copy `collector.env.example` to `/etc/ykaphone-pcap/collector.env` for limits.
+Use the bind and proxy settings in `collector.env.example` for
+`/etc/ykaphone-pcap/collector.env`, including on upgrades where `install.sh`
+preserves the existing file. `YKAPCAP_TRUST_LOOPBACK_PROXY=1` requires a numeric
+loopback bind address. The collector code defaults to direct mode
+(`YKAPCAP_TRUST_LOOPBACK_PROXY=0`).
 `X-YKA-Install-Token` is required on init, chunk, and finalize. It must be a
 stable 32-256 character random installation token; the server stores only its
 SHA-256 hash and rejects requests whose token does not own the upload.
 
 ## Verification
 
-Run `python -m unittest discover -s tests -v`. On the Linux host, after TLS
-provisioning, run `/usr/local/lib/ykaphone-pcap/collector.py --check-config` and
-perform a real Android HTTPS upload before exposing the endpoint publicly.
+Run `python -m unittest discover -s tests -v`. On the Linux host, the collector
+service runs `--check-config` with its service environment before listening.
+After TLS provisioning, validate the Caddy configuration with `caddy validate
+--config /etc/caddy/Caddyfile --adapter caddyfile` and perform an Android HTTPS
+upload to verify the full path.

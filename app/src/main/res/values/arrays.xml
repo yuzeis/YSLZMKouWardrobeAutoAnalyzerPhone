@@ -17,14 +17,12 @@
     </string-array>
 
     <string-array name="yka_remote_collector_routes">
+        <item>official</item>
         <item>manual</item>
-        <item>primary</item>
-        <item>backup</item>
     </string-array>
     <string-array name="yka_remote_collector_route_labels">
+        <item>@string/yka_remote_collector_route_official</item>
         <item>@string/yka_remote_collector_route_manual</item>
-        <item>@string/yka_remote_collector_route_primary</item>
-        <item>@string/yka_remote_collector_route_backup</item>
     </string-array>
 
     <string-array name="ip_mode">

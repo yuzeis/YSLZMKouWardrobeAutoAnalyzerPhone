@@ -1,5 +1,8 @@
 package com.emanuelef.remote_capture.yka.upload;
 
+import android.os.Build;
+
+import com.emanuelef.remote_capture.model.Prefs;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
@@ -13,6 +16,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -112,7 +117,7 @@ public final class YkaPendingUploadState {
         long expectedSize = requiredLong("archive_size_bytes");
         if(expectedSize < 1 || archive.length() != expectedSize)
             throw new IOException("pending upload archive size changed");
-        String expectedSha256 = requiredSha256("archive_sha256");
+        String expectedSha256 = recordedArchiveSha256();
         if(!expectedSha256.equalsIgnoreCase(YkaUploadBundleBuilder.sha256(archive)))
             throw new IOException("pending upload archive hash changed");
         String manifestJson = requiredString("manifest_json");
@@ -122,6 +127,95 @@ public final class YkaPendingUploadState {
         if(!manifest.sessionId.equals(requiredString("session_id")))
             throw new IOException("pending upload session identity changed");
         return new YkaUploadBundle(archive, manifest, expectedSha256);
+    }
+
+    public synchronized String recordedArchiveSha256() throws IOException {
+        return requiredSha256("archive_sha256");
+    }
+
+    public synchronized boolean needsCollectorMigration() throws IOException {
+        YkaCollectorEndpoint fallback = fallback();
+        return YkaCollectorEndpoint.isRetiredHostname(primary().hostname())
+                || (fallback != null && YkaCollectorEndpoint.isRetiredHostname(fallback.hostname()));
+    }
+
+    /** Replaces a retained snapshot after the user consents to its upload to the official route. */
+    public synchronized boolean renewCollectorConsent(YkaCollectorEndpoint newOfficial,
+                                                      long acceptedAtEpochMillis)
+            throws IOException {
+        if(newOfficial == null || newOfficial.isFallback() || acceptedAtEpochMillis <= 0
+                || !sameEndpoint(newOfficial, Prefs.YKA_REMOTE_COLLECTOR_HOST,
+                        Prefs.YKA_REMOTE_COLLECTOR_PORT))
+            throw new IOException("renewal requires consent to the official collector");
+        if(!needsCollectorMigration()) return false;
+        if(!usesCurrentDisclosure())
+            throw new IOException("pending upload has an unsupported disclosure version");
+
+        File destination = new File(directory, FILE_NAME);
+        File backup = new File(directory, FILE_NAME + ".bak");
+        if(!destination.equals(destination.getCanonicalFile())
+                || !backup.equals(backup.getCanonicalFile()))
+            throw new IOException("pending upload state path is unsafe");
+        YkaPendingUploadState current = load(directory);
+        if(!current.needsCollectorMigration()) return false;
+        if(!value.equals(current.value)) throw new IOException("pending upload state changed");
+
+        String sessionId = diagnosticSessionId();
+        String archiveName = requiredString("archive_file");
+        File originalFile = new File(directory, archiveName);
+        if(!archiveName.matches("yka-upload-" + sessionId + "-[A-Za-z0-9_-]+\\.zip")
+                || !originalFile.equals(originalFile.getCanonicalFile()))
+            throw new IOException("pending upload archive path is unsafe");
+        if(requiredLong("archive_size_bytes") > YkaUploadBundleBuilder.DEFAULT_MAX_ARCHIVE_BYTES)
+            throw new IOException("pending upload ZIP exceeds the hard archive limit");
+        YkaUploadBundle original = bundle();
+
+        File replacement = new YkaPrivateUploadStore(directory).createArchive(sessionId);
+        boolean committed = false;
+        try {
+            YkaUploadBundle renewed = YkaUploadBundleBuilder.resealCollectorConsent(
+                    original, replacement, primary(), fallback(), newOfficial, acceptedAtEpochMillis);
+            JsonObject next = value.deepCopy();
+            next.addProperty("status", "pending");
+            next.addProperty("updated_at_epoch_ms",
+                    Math.max(System.currentTimeMillis(), requiredLong("created_at_epoch_ms")));
+            next.addProperty("idempotency_key", UUID.randomUUID().toString());
+            next.addProperty("archive_file", renewed.archive().getName());
+            next.addProperty("archive_size_bytes", renewed.sizeBytes());
+            next.addProperty("archive_sha256", renewed.archiveSha256());
+            next.addProperty("manifest_json", renewed.manifest().toJson());
+            next.addProperty("manifest_sha256", renewed.manifest().sha256());
+            next.addProperty("primary_host", newOfficial.hostname());
+            next.addProperty("primary_port", newOfficial.port());
+            next.addProperty("attempt_count", 0);
+            next.addProperty("retryable", true);
+            for(String name : new String[]{"fallback_host", "fallback_port", "bound_host",
+                    "bound_port", "bound_is_fallback", "consecutive_failures", "last_error_type",
+                    "last_error_message", "retry_after_seconds", "retry_after_epoch_ms",
+                    "remaining_daily_uploads"}) next.remove(name);
+
+            File temp = File.createTempFile(FILE_NAME + "-", ".tmp", directory);
+            try {
+                writeStateFile(temp, next);
+                // Same-directory replacement is atomic. On older Android File.renameTo uses
+                // POSIX rename; newer Android can explicitly request an atomic replacement.
+                if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Files.move(temp.toPath(), destination.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } else if(!temp.renameTo(destination)) {
+                    throw new IOException("could not commit renewed pending upload state");
+                }
+                value = next;
+                committed = true;
+            } finally {
+                if(!committed) deletePrivateFile(temp);
+            }
+        } finally {
+            if(!committed) deletePrivateFile(replacement);
+        }
+        deletePrivateFile(backup);
+        deletePrivateFile(original.archive());
+        return true;
     }
 
     public synchronized String idempotencyKey() throws IOException {
@@ -256,8 +350,9 @@ public final class YkaPendingUploadState {
     public synchronized boolean usesCurrentDisclosure() {
         try {
             JsonElement version = value.get("upload_disclosure_version");
-            return version != null && !version.isJsonNull()
-                    && version.getAsInt() == YkaUploadConsent.DISCLOSURE_VERSION;
+            return version != null && version.isJsonPrimitive()
+                    && version.getAsJsonPrimitive().isNumber()
+                    && Integer.toString(YkaUploadConsent.DISCLOSURE_VERSION).equals(version.getAsString());
         } catch(RuntimeException invalidVersion) {
             return false;
         }
@@ -302,12 +397,7 @@ public final class YkaPendingUploadState {
     private void write() throws IOException {
         File temp = new File(directory, FILE_NAME + ".tmp");
         File backup = new File(directory, FILE_NAME + ".bak");
-        byte[] encoded = GSON.toJson(value).getBytes(StandardCharsets.UTF_8);
-        try(FileOutputStream output = new FileOutputStream(temp, false)) {
-            output.write(encoded);
-            output.flush();
-            output.getFD().sync();
-        }
+        writeStateFile(temp, value);
         if(backup.exists() && !backup.delete())
             throw new IOException("could not replace pending upload state backup");
         if(stateFile.exists() && !stateFile.renameTo(backup))
@@ -317,6 +407,20 @@ public final class YkaPendingUploadState {
             throw new IOException("could not commit pending upload state");
         }
         if(backup.exists() && !backup.delete()) backup.deleteOnExit();
+    }
+
+    private static void writeStateFile(File target, JsonObject state) throws IOException {
+        byte[] encoded = GSON.toJson(state).getBytes(StandardCharsets.UTF_8);
+        if(encoded.length > MAX_STATE_BYTES) throw new IOException("pending upload state is too large");
+        try(FileOutputStream output = new FileOutputStream(target, false)) {
+            output.write(encoded);
+            output.flush();
+            output.getFD().sync();
+        }
+    }
+
+    private static void deletePrivateFile(File file) {
+        if(file.exists() && !file.delete()) file.deleteOnExit();
     }
 
     private int requiredPort(String name) throws IOException {

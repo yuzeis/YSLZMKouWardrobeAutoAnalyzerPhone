@@ -4,7 +4,7 @@ prompt = no
 req_extensions = req_ext
 
 [dn]
-CN = m5.ctymc.cn
+CN = diag.yslzm.nyarot.com
 O = YKAPhone Collector
 
 [server_ext]
@@ -19,5 +19,4 @@ subjectAltName = @alt_names
 subjectAltName = @alt_names
 
 [alt_names]
-DNS.1 = m5.ctymc.cn
-DNS.2 = by.ctymc.cn
+DNS.1 = diag.yslzm.nyarot.com
