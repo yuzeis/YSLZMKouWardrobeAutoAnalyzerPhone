@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>YKA 资产页</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="/yka/style.css">
 </head>
 <body>
 <div class="wrap">
@@ -14,6 +14,10 @@
     <button class="themebtn" id="themeBtn">深色</button>
   </header>
 
+  <p class="hint" id="notice" role="status">正在读取资产数据…</p>
+  <button class="chip" type="button" id="retryLoad" hidden>重试</button>
+
+  <main id="report" hidden>
   <nav class="tabs" id="tabs"></nav>
 
   <section id="v-overview">
@@ -82,9 +86,17 @@
       <button class="btn" id="btnSave">下载 .txt</button>
       <textarea id="expOut" spellcheck="false" placeholder="生成后在这里预览"></textarea>
     </div>
+    <div class="panel" id="sharedCode" hidden>
+      <h3><label for="codeText">C2 导入码</label></h3>
+      <textarea id="codeText" rows="3" readonly spellcheck="false"></textarea>
+      <button class="btn" type="button" id="copyCode">复制 C2</button>
+      <span class="hint" id="copyCodeStatus" role="status"></span>
+    </div>
   </section>
+  </main>
+  <footer class="hint">页面原型由 tulis123 提供 · GPLv3 或更高版本 <a href="/yka/source.tar.gz" id="publicSource" hidden>下载此版本服务源码</a></footer>
 </div>
 
-<script src="app.js"></script>
+<script src="/yka/app.js"></script>
 </body>
 </html>

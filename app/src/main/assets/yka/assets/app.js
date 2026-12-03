@@ -3,16 +3,35 @@ const M = {"fashionIds":[1,3,4,6,7,8,9,10,11,12,14,23,24,25,26,27,28,29,30,49,50
 const pct = (a,b)=> b? (a/b*100).toFixed(1)+"%" : "—";
 const fmt = n => (n===null||n===undefined)? "—" : n.toLocaleString("en-US");
 const L = D.ladder;
+const UNKNOWN_POOL_STATE = "未知";
+const POOL_STATES = L.concat(UNKNOWN_POOL_STATE);
 const SIDX = s => Math.max(0, L.indexOf(s));
-document.getElementById("meta").textContent = D.date + " 客户端 " + D.ver;
+
+function markPoolUnknown(pool){
+  pool.d=null;
+  pool.s=UNKNOWN_POOL_STATE;
+  pool.ss.forEach(s=>{
+    const total=s.p&&typeof s.p.total==="number"?s.p.total:0;
+    s.s=UNKNOWN_POOL_STATE;
+    s.p={own:0,total,plate:0,full:0,phantom:0};
+  });
+}
+
+function renderPoolStateCounts(){
+  document.getElementById("stateBox").innerHTML=POOL_STATES.map(state=>{
+    const count=D.pools.filter(pool=>pool.s===state).length;
+    return count?`<div class="tot"><span class="st${SIDX(state)}">${state}</span><span>${count} 池</span></div>`:"";
+  }).join("");
+}
+
+D.pools.forEach(markPoolUnknown);
 
 document.getElementById("cards").innerHTML = D.cards.map(c=>`
   <div class="card"><div class="k">${c.t}</div>
   <div class="v">${fmt(c.o)}<i> / ${fmt(c.n)}</i></div>
   <div class="k">${pct(c.o,c.n)}</div>
   <div class="bar-line"><i class="w${Math.round(c.n?(c.o/c.n*100):0)}"></i></div></div>`).join("");
-document.getElementById("stateBox").innerHTML = D.stateCount.filter(x=>x.n).map(x=>
-  `<div class="tot"><span class="st${SIDX(x.s)}">${x.s}</span><span>${x.n} 池</span></div>`).join("");
+renderPoolStateCounts();
 document.getElementById("photoTop").innerHTML = D.photos.slice(0,6).map(x=>
   `<div class="tot"><span>${x.c}</span><span>${fmt(x.o)} / ${fmt(x.t)}</span></div>`).join("");
 
@@ -37,7 +56,7 @@ function typeOf(p){ return p.t==="常驻池"?"常驻":p.t==="盲盒池"?"盲盒"
 document.getElementById("poolChips").innerHTML='<span class="lab">类型</span>'+
   ["全部"].concat(TYPES).map((c,i)=>`<button class="chip ${i===0?"on":""}" data-t="${c}">${c}</button>`).join("");
 document.getElementById("stateChips").innerHTML='<span class="lab">状态</span>'+
-  ["全部"].concat(L).map((c,i)=>`<button class="chip ${i===0?"on":""}" data-s="${c}">${c}</button>`).join("");
+  ["全部"].concat(POOL_STATES).map((c,i)=>`<button class="chip ${i===0?"on":""}" data-s="${c}">${c}</button>`).join("");
 document.getElementById("starChips").innerHTML='<span class="lab">星级</span>'+
   ["全部"].concat(STARS).map((c,i)=>`<button class="chip ${i===0?"on":""}" data-st="${c}">${c}</button>`).join("");
 
@@ -195,7 +214,7 @@ const cbm=(grp)=>`<label class="cb"><input type="checkbox" data-master="${grp}">
 document.getElementById("expSecs").innerHTML='<span class="lab">内容</span>'+cbm("sec")+
   SECS.map(([k,t],i)=>`<label class="cb"><input type="checkbox" data-sec="${k}" data-grp="sec" >${t}</label>`).join("");
 document.getElementById("expTypes").innerHTML='<span class="lab">类型</span>'+cbm("type")+TYPES.map(v=>cbi("type",v,false)).join("");
-document.getElementById("expStates").innerHTML='<span class="lab">状态</span>'+cbm("state")+L.map(v=>cbi("state",v,false)).join("");
+document.getElementById("expStates").innerHTML='<span class="lab">状态</span>'+cbm("state")+POOL_STATES.map(v=>cbi("state",v,false)).join("");
 document.getElementById("expStars").innerHTML='<span class="lab">星级</span>'+cbm("star")+STARS.map(v=>cbi("star",v,false)).join("");
 document.getElementById("expWays").innerHTML='<span class="lab">途径</span>'+cbm("way")+
   D.sceneCh.map(([k])=>cbi("way",k,false)).join("");
@@ -347,6 +366,7 @@ function buildText(){
       let line="["+typeOf(p)+"] "+p.n;
       if(p.r) line+=" ["+p.r+"]";
       if(p.ss.length) line+=" 套装："+p.ss.map(x=>`${x.n}(${x.star}星·${x.s==="单齐"?"齐":x.s})`).join(" / ");
+      if(p.s===UNKNOWN_POOL_STATE) line+=" 状态："+UNKNOWN_POOL_STATE;
       if(withDraw) line+=" 抽数："+fmt(p.d);
       out.push(line);
     });
@@ -493,8 +513,7 @@ document.getElementById("btnSave").onclick=()=>{
       <div class="v">${fmt(c.o)}<i> / ${fmt(c.n)}</i></div>
       <div class="k">${pct(c.o,c.n)}</div>
       <div class="bar-line"><i class="w${Math.round(c.n?(c.o/c.n*100):0)}"></i></div></div>`).join("");
-    document.getElementById("stateBox").innerHTML=D.stateCount.filter(x=>x.n).map(x=>
-      `<div class="tot"><span class="st${SIDX(x.s)}">${x.s}</span><span>${x.n} 池</span></div>`).join("");
+    renderPoolStateCounts();
     document.getElementById("photoTop").innerHTML=D.photos.slice(0,6).map(x=>
       `<div class="tot"><span>${x.c}</span><span>${fmt(x.o)} / ${fmt(x.t)}</span></div>`).join("");
     document.getElementById("photoBody").innerHTML=D.photos.map(x=>`
@@ -521,8 +540,13 @@ document.getElementById("btnSave").onclick=()=>{
 
     D.pools.forEach((p,index)=>{
       p._index=index;
-      p.d=p.id!==null&&p.id!==undefined&&hasOwn(draws,String(p.id))?draws[String(p.id)]:null;
-      const drew=!!p.d;
+      const count=p.id==null?null:draws[String(p.id)];
+      if(!Number.isSafeInteger(count)||count<0){
+        markPoolUnknown(p);
+        return;
+      }
+      p.d=count;
+      const drew=count>0;
       p.ss.forEach(s=>{
         const result=poolSuiteState(s.n,drew,own,suitMap);
         s.s=result[0]; s.p=result[1];
@@ -530,11 +554,13 @@ document.getElementById("btnSave").onclick=()=>{
       const core=p.ss.filter(x=>(x.star||0)>=5);
       let main=null;
       core.forEach(x=>{ if(!main||(x.star||0)>(main.star||0)) main=x; });
-      if(main){
+      if(!drew){
+        p.s="未有";
+      }else if(main){
         p.s=main.s;
         const doneAll=core.length>0&&core.every(x=>x.p.total>0&&x.p.own===x.p.total);
         if(doneAll&&POOL_FULL.has(p.s)&&D.ladder.indexOf(p.s)<D.ladder.indexOf("全齐")) p.s="全齐";
-      }else p.s=drew?"—":"未有";
+      }else p.s="—";
     });
     D.pools.sort((a,b)=>
       (POOL_ORDER[a.t]===undefined?9:POOL_ORDER[a.t])-(POOL_ORDER[b.t]===undefined?9:POOL_ORDER[b.t]) ||
@@ -570,12 +596,12 @@ document.getElementById("btnSave").onclick=()=>{
     D.cards[1].o=D.gifts.filter(g=>g.o===1).length;
     D.cards[2].o=D.scenes.filter(s=>s.s==="已拥有").length;
     D.cards[3].o=D.photos.reduce((sum,photo)=>sum+photo.o,0);
-    D.stateCount=D.ladder.map(s=>({s,n:D.pools.filter(p=>p.s===s).length}));
+    D.date="日期未知";
     if(typeof snapshot.captured_at_epoch_ms==="number"){
       const date=new Date(snapshot.captured_at_epoch_ms+8*60*60*1000);
       if(!isNaN(date.getTime())) D.date=date.toISOString().slice(0,10);
     }
-    if(snapshot.game_version_code!==null&&snapshot.game_version_code!==undefined) D.ver=String(snapshot.game_version_code);
+    D.ver=snapshot.game_version_code==null?"未知":String(snapshot.game_version_code);
     const wardrobe=snapshot.wardrobe||{};
     D.coverageNote=(wardrobe.standard_complete===true&&sceneData.complete===true&&pools.complete===true)?"":" · 部分快照未确认";
     refreshOriginalUi();
@@ -587,7 +613,9 @@ document.getElementById("btnSave").onclick=()=>{
     request.timeout=15000;
     request.onload=function(){
       if(request.status!==200) return done(request.status||-1);
-      try{ done(null,JSON.parse(request.responseText)); }catch(e){ done(-1); }
+      let value;
+      try{ value=JSON.parse(request.responseText); }catch(e){ return done(-1); }
+      done(null,value);
     };
     request.onerror=request.ontimeout=function(){done(-1);};
     request.send();
@@ -595,14 +623,7 @@ document.getElementById("btnSave").onclick=()=>{
 
   function resetOriginalDerived(){
     D.cards.forEach(card=>{ card.o=0; });
-    D.stateCount=[];
-    D.pools.forEach(pool=>{
-      pool.d=null; pool.s="—";
-      pool.ss.forEach(s=>{
-        const total=s.p&&typeof s.p.total==="number"?s.p.total:0;
-        s.s="—"; s.p={own:0,total,plate:0,full:0,phantom:0};
-      });
-    });
+    D.pools.forEach(markPoolUnknown);
     D.suits.forEach(s=>{ s.o=0; s.s="—"; });
     D.gifts.forEach(g=>{ g.o=0; });
     D.scenes.forEach(s=>{ s.s="未知"; });
@@ -611,27 +632,74 @@ document.getElementById("btnSave").onclick=()=>{
     refreshOriginalUi();
   }
 
+  const path=window.location.pathname;
+  const local=path==="/yka/index.html";
+  const share=/^\/yka\/s\/([0-9A-Za-z_-]{22})$/.exec(path);
+  const notice=document.getElementById("notice");
+  const retry=document.getElementById("retryLoad");
+  const meta=document.getElementById("meta");
+  document.getElementById("publicSource").hidden=local;
+
+  function loadStatus(message,canRetry=false){
+    notice.textContent=message;
+    notice.hidden=!message;
+    retry.hidden=!canRetry;
+    document.getElementById("report").hidden=Boolean(message);
+    if(message) meta.textContent="";
+  }
+
   function loadOriginalData(){
-    requestJson("data.json",function(status,data){
-      if(status||!data){
-        document.getElementById("meta").textContent="资产数据读取失败";
-        return;
-      }
-      if(!data.snapshot){
+    if(path==="/yka/"||path==="/yka") return loadStatus("请打开 YKAPhone 生成的分享链接。");
+    if(!local&&!share) return loadStatus("资产分享链接无效。");
+    loadStatus("正在读取资产数据…");
+    const dataPath=local?"/yka/data.json":"/yka/v1/assets/snapshots/"+share[1];
+    requestJson(dataPath,function(status,data){
+      if(share&&status===404) return loadStatus("此分享已撤销或不存在。");
+      if(status||!data) return loadStatus(local?"无法读取本地结果。":"暂时无法读取分享数据。",true);
+      if(local&&!data.snapshot){
         resetOriginalDerived();
-        document.getElementById("meta").textContent=data.source==="import"?"导入码不含完整衣柜快照":"本机还没有资产结果";
-        return;
+        meta.textContent=data.source==="import"?"导入码不含完整衣柜快照":"本机还没有资产结果";
+        return loadStatus("");
       }
-      requestJson("catalog.json",function(catalogStatus,catalog){
-        if(catalogStatus||!catalog){
-          document.getElementById("meta").textContent="展示目录读取失败";
-          return;
+      const snapshot=data.snapshot;
+      const version=snapshot&&snapshot.assets_catalog_version;
+      if(typeof version!=="string"||!/^[0-9a-f]{64}$/.test(version)){
+        return loadStatus("资产数据格式无法识别。");
+      }
+      // Every published catalog, including the current one, has an immutable URL.
+      const catalogPath=local?"/yka/catalog.json":"/yka/catalogs/"+version+".json";
+      requestJson(catalogPath,function(catalogStatus,catalog){
+        if(catalogStatus||!catalog||catalog.version!==version){
+          return loadStatus("展示目录读取失败。",true);
         }
-        try{ applySnapshot(data.snapshot,catalog); }
-        catch(e){ document.getElementById("meta").textContent="资产数据格式无法识别"; }
+        try{ applySnapshot(snapshot,catalog); }
+        catch(e){ return loadStatus("资产数据格式无法识别。"); }
+        if(share){
+          if(snapshot.display_label) meta.textContent=snapshot.display_label+" · "+meta.textContent;
+          const exports=snapshot.exports||{};
+          const code=exports.include_import_code===true&&typeof exports.c2_base64==="string"
+            ?exports.c2_base64:"";
+          document.getElementById("codeText").value=code;
+          document.getElementById("sharedCode").hidden=!code;
+        }
+        loadStatus("");
       });
     });
   }
+  retry.onclick=loadOriginalData;
+  document.getElementById("copyCode").onclick=async()=>{
+    const input=document.getElementById("codeText");
+    const status=document.getElementById("copyCodeStatus");
+    if(!input.value) return;
+    try{
+      await navigator.clipboard.writeText(input.value);
+      status.textContent="已复制。";
+    }catch(e){
+      input.focus();
+      input.select();
+      status.textContent="导入码已选中，可手动复制。";
+    }
+  };
   if(window.ykaHost){
     document.getElementById("btnCopy").onclick=function(){
       const text=document.getElementById("expOut").value||buildText();
