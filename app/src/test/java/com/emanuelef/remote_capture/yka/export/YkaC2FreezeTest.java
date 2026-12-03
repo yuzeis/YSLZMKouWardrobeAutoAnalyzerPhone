@@ -23,9 +23,9 @@ public class YkaC2FreezeTest {
     public void rawJsonTransportLimitsOriginalUtf8BytesIncludingWhitespace() {
         String json = "[\"é衣🌸\"]";
         int padding = YkaExportCodec.MAX_JSON_BYTES - json.getBytes(StandardCharsets.UTF_8).length;
-        String exact = json + " ".repeat(padding);
-        assertEquals(json, YkaExportCodec.decodeTransport(exact, null));
-        String over = " " + exact;
+        String spaces = " ".repeat(padding);
+        assertEquals(json, YkaExportCodec.decodeTransport(String.join("", json, spaces), null));
+        String over = String.join("", " ", json, spaces);
         assertEquals(YkaExportCodec.RAW_JSON_SIZE_ERROR, assertThrows(YkaTransportException.class,
                 () -> YkaExportCodec.decodeTransportWithDictionary(over, null)).getMessage());
         assertEquals(YkaExportCodec.RAW_JSON_SIZE_ERROR, assertThrows(YkaTransportException.class,
