@@ -17,7 +17,14 @@ allprojects {
     repositories {
         google()
         mavenCentral()
-        maven { url 'https://jitpack.io' }
+        maven {
+            url 'https://jitpack.io'
+            content {
+                includeModule('com.github.KaKaVip', 'Android-Flag-Kit')
+                includeModule('com.github.AppIntro', 'AppIntro')
+                includeModule('com.github.androidmads', 'QRGenerator')
+            }
+        }
     }
     tasks.withType(JavaCompile) {
         options.compilerArgs << "-Xlint:unchecked" << "-Xlint:deprecation"

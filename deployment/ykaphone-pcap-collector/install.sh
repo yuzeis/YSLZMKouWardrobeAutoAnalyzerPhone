@@ -8,6 +8,7 @@ APP_DIR=/usr/local/lib/ykaphone-pcap
 CONFIG_DIR=/etc/ykaphone-pcap
 STATE_DIR=/var/lib/ykaphone-pcap
 USER_NAME=ykapcap
+CASE_GROUP=ykapcap-cases
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "run as root" >&2
@@ -15,6 +16,9 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 if ! id -u "$USER_NAME" >/dev/null 2>&1; then
   useradd --system --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$USER_NAME"
+fi
+if ! getent group "$CASE_GROUP" >/dev/null; then
+  groupadd --system "$CASE_GROUP"
 fi
 install -d -m 0755 -o root -g root "$APP_DIR"
 install -d -m 0750 -o "$USER_NAME" -g "$USER_NAME" "$STATE_DIR"
@@ -67,5 +71,20 @@ if ! systemctl restart ykaphone-pcap-tls.service; then
   echo "collector TLS/endpoint preflight failed; service not enabled" >&2
   exit 4
 fi
+# Existing completed cases predate the separate read-only viewer. Leave private
+# upload directories, dot-prefixed publication work, and other files untouched.
+# Migrate after restart so no old collector can publish another private case.
+for case_dir in "$STATE_DIR/cases"/YKA-*; do
+  if [[ ! -d "$case_dir" || -L "$case_dir" || ! "${case_dir##*/}" =~ ^YKA-[A-Za-z0-9-]+$ ]]; then
+    continue
+  fi
+  if [[ ! -f "$case_dir/bundle.zip" || -L "$case_dir/bundle.zip" ||
+        ! -f "$case_dir/manifest.json" || -L "$case_dir/manifest.json" ]]; then
+    continue
+  fi
+  chgrp -- "$CASE_GROUP" "$case_dir" "$case_dir/bundle.zip" "$case_dir/manifest.json"
+  chmod 0640 -- "$case_dir/bundle.zip" "$case_dir/manifest.json"
+  chmod 2750 -- "$case_dir"
+done
 systemctl enable ykaphone-pcap-tls.service
 systemctl --no-pager --full status ykaphone-pcap-tls.service

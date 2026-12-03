@@ -3,7 +3,6 @@ package com.emanuelef.remote_capture.yka.capture;
 import com.emanuelef.remote_capture.yka.HistoricalCaptureGolden;
 
 import org.junit.Assert;
-import org.junit.Assume;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -16,8 +15,7 @@ import java.util.concurrent.TimeUnit;
 public class YkaAutoCaptureProcessorRaceIntegrationTest {
     @Test public void realLoginCaptureProducesGoldenWithinFiveSeconds() throws Exception {
         Path evidence = finalRuntimeEvidence();
-        Assume.assumeTrue("private integration evidence is not in the source repository",
-                Files.isRegularFile(evidence));
+        HistoricalCaptureGolden.requireAvailable(evidence);
         byte[] pcapng = Files.readAllBytes(evidence);
         ExecutorService candidates = Executors.newFixedThreadPool(2);
         long started = System.nanoTime();

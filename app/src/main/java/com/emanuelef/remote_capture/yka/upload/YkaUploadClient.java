@@ -1,10 +1,13 @@
 package com.emanuelef.remote_capture.yka.upload;
 
 import java.io.BufferedInputStream;
+import java.io.DataInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Objects;
 
 /** Upload state machine. Fallback is allowed only for an explicit pre-body endpoint failure. */
@@ -125,30 +128,37 @@ public final class YkaUploadClient {
             throw persistenceFailure;
         }
         if(accepted.completed) {
+            try {
+                requireMatchingAck(bundle, accepted.commitAck);
+            } catch(IOException mismatch) {
+                state = State.FAILED;
+                throw mismatch;
+            }
             state = State.COMPLETE;
             return Result.complete(selected, accepted.commitAck, accepted.remainingDailyUploads);
         }
 
         state = State.UPLOADING;
-        try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(bundle.archive()))) {
+        try (DataInputStream in = new DataInputStream(
+                new BufferedInputStream(new FileInputStream(bundle.archive())))) {
             byte[] buffer = new byte[accepted.chunkSizeBytes];
             MessageDigest archiveDigest = sha256Digest();
             long expectedBytes = bundle.sizeBytes();
             long offset = 0;
             int part = 0;
-            for (int read; (read = in.read(buffer)) >= 0; part++) {
-                if (read == 0) continue;
-                if (read > expectedBytes - offset)
-                    throw new IOException("upload archive grew after it was validated");
-                byte[] payload = new byte[read];
-                System.arraycopy(buffer, 0, payload, 0, read);
+            while(offset < expectedBytes) {
+                checkInterrupted();
+                int read = (int) Math.min(buffer.length, expectedBytes - offset);
+                in.readFully(buffer, 0, read);
+                byte[] payload = Arrays.copyOf(buffer, read);
                 transport.uploadChunk(selected, new YkaUploadProtocol.ChunkRequest(accepted.uploadId, part, offset,
                         payload, YkaUploadBundleBuilder.sha256(payload)));
                 archiveDigest.update(payload);
                 offset += read;
+                part++;
             }
-            if (offset != expectedBytes)
-                throw new IOException("upload archive size changed after it was validated");
+            if(in.read() != -1)
+                throw new IOException("upload archive grew after it was validated");
             if (!bundle.archiveSha256().equalsIgnoreCase(hex(archiveDigest.digest())))
                 throw new IOException("upload archive hash changed after it was validated");
         } catch (YkaUploadRateLimitException limited) {
@@ -161,10 +171,10 @@ public final class YkaUploadClient {
 
         state = State.FINALIZING;
         try {
+            checkInterrupted();
             YkaUploadProtocol.FinalizeResponse result = transport.finalizeUpload(selected,
                     new YkaUploadProtocol.FinalizeRequest(accepted.uploadId, bundle));
-            if (!bundle.archiveSha256().equalsIgnoreCase(result.acknowledgedArchiveSha256))
-                throw new IOException("collector ACK archive hash mismatch");
+            requireMatchingAck(bundle, result);
             state = State.COMPLETE;
             return Result.complete(selected, result, accepted.remainingDailyUploads);
         } catch (YkaUploadRateLimitException limited) {
@@ -184,6 +194,7 @@ public final class YkaUploadClient {
     private YkaUploadProtocol.InitializeResponse initialize(
             YkaCollectorEndpoint endpoint,
             YkaUploadProtocol.InitializeRequest request) throws IOException {
+        checkInterrupted();
         try {
             YkaUploadProtocol.InitializeResponse response = transport.initialize(endpoint, request);
             if (response == null) throw new IllegalArgumentException("missing initialize response");
@@ -194,6 +205,18 @@ public final class YkaUploadClient {
                     "collector returned an invalid initialize response",
                     malformedResponse);
         }
+    }
+
+    private static void requireMatchingAck(YkaUploadBundle bundle,
+                                           YkaUploadProtocol.FinalizeResponse ack)
+            throws IOException {
+        if(ack == null || !bundle.archiveSha256().equalsIgnoreCase(ack.acknowledgedArchiveSha256))
+            throw new IOException("collector ACK archive hash mismatch");
+    }
+
+    private static void checkInterrupted() throws InterruptedIOException {
+        if(Thread.currentThread().isInterrupted())
+            throw new InterruptedIOException("upload was interrupted");
     }
 
     private static void validateArchiveSnapshot(YkaUploadBundle bundle) throws IOException {

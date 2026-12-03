@@ -26,6 +26,8 @@ public final class YkaTcpReassembler {
         long conflictBytes;
         boolean synSeen;
         long baseSequence;
+        long finOffset = -1;
+        long resetOffset = -1;
         boolean lowSequenceSeen;
         boolean highSequenceSeen;
 
@@ -44,14 +46,14 @@ public final class YkaTcpReassembler {
             checkInterrupted();
             if(source.length == 0)
                 return;
-            long payloadSequence = (sequence + (syn ? 1 : 0)) & 0xFFFFFFFFL;
-            long start = synSeen ? ((payloadSequence - baseSequence) & 0xFFFFFFFFL)
-                    : payloadSequence;
+            long start = offset(sequence, syn);
             long end = start + source.length;
             if(!synSeen && noSynSequenceWrap(start, end))
                 throw new PcapNgException("TCP sequence wrapped without SYN");
             if(end < start || end > TCP_SEQUENCE_SPACE)
                 throw new PcapNgException("TCP sequence span wraps more than once");
+            if(finOffset >= 0 && end > finOffset)
+                throw new PcapNgException("TCP payload beyond FIN");
 
             ArrayList<PendingSegment> additions = new ArrayList<>();
             long cursor = start;
@@ -102,6 +104,42 @@ public final class YkaTcpReassembler {
             }
         }
 
+        private long offset(long sequence, boolean syn) {
+            long sequencePosition = (sequence + (syn ? 1 : 0)) & 0xFFFFFFFFL;
+            return synSeen ? (sequencePosition - baseSequence) & 0xFFFFFFFFL
+                    : sequencePosition;
+        }
+
+        boolean payloadWithinFin(TcpSegment segment) {
+            return finOffset >= 0 && canAcceptPayload(segment.sequence, segment.syn,
+                    segment.payload.length);
+        }
+
+        boolean matchesControl(TcpSegment segment) {
+            if(segment.syn)
+                return synSeen && ((segment.sequence + 1) & 0xFFFFFFFFL) == baseSequence;
+            long position = offset(segment.sequence, false);
+            return (segment.fin && position == finOffset)
+                    || (segment.rst && position == resetOffset)
+                    || (!segments.isEmpty() && position == lastPayloadEnd());
+        }
+
+        private long lastPayloadEnd() {
+            Map.Entry<Long, byte[]> last = segments.lastEntry();
+            return last == null ? 0 : last.getKey() + last.getValue().length;
+        }
+
+        void noteClose(TcpSegment segment) throws PcapNgException {
+            long position = offset(segment.sequence, segment.syn) + segment.payload.length;
+            if(segment.fin) {
+                if((finOffset >= 0 && position != finOffset) || position < lastPayloadEnd())
+                    throw new PcapNgException("conflicting TCP FIN position");
+                finOffset = position;
+            }
+            if(segment.rst)
+                resetOffset = position;
+        }
+
         private boolean noSynSequenceWrap(long start, long end) {
             if(end > TCP_SEQUENCE_SPACE)
                 return true;
@@ -115,7 +153,7 @@ public final class YkaTcpReassembler {
         byte[] finish() throws PcapNgException {
             checkInterrupted();
             gapBytes = 0;
-            if(segments.isEmpty())
+            if(segments.isEmpty() && (!synSeen || finOffset <= 0))
                 return new byte[0];
             long next = synSeen ? 0 : segments.firstKey();
             for(Map.Entry<Long, byte[]> segment : segments.entrySet()) {
@@ -125,6 +163,8 @@ public final class YkaTcpReassembler {
                 next = Math.max(next,
                         segment.getKey() + segment.getValue().length);
             }
+            if(finOffset > next)
+                gapBytes += finOffset - next;
             if(gapBytes != 0) {
                 if(!synSeen && gapBytes > MAX)
                     throw new PcapNgException("TCP sequence wrapped without SYN "
@@ -158,12 +198,10 @@ public final class YkaTcpReassembler {
         boolean canAcceptPayload(long sequence, boolean syn, int payloadLength) {
             if(payloadLength == 0)
                 return true;
-            long payloadSequence = (sequence + (syn ? 1 : 0)) & 0xFFFFFFFFL;
-            long start = synSeen ? ((payloadSequence - baseSequence) & 0xFFFFFFFFL)
-                    : payloadSequence;
+            long start = offset(sequence, syn);
             long end = start + payloadLength;
             if(end < start || end > TCP_SEQUENCE_SPACE
-                    || (synSeen && end > MAX))
+                    || (synSeen && end > MAX) || (finOffset >= 0 && end > finOffset))
                 return false;
             if(!synSeen && !segments.isEmpty()) {
                 long first = segments.firstKey();
@@ -375,10 +413,10 @@ public final class YkaTcpReassembler {
                     && directionClosed && segment.payload.length != 0;
             if(closedTupleContinuation) {
                 Direction closedDirection = fromClient ? flow.client : flow.server;
-                // Retransmissions on the FIN/RST side stay in that generation;
-                // only a genuinely new sequence starts a mid-stream generation.
+                // FIN may be captured before the last data segments. Keep data
+                // inside its sequence range in the closing connection.
                 if(!closedDirection.matchesKnownPayload(segment.sequence, segment.syn,
-                        segment.payload))
+                        segment.payload) && !closedDirection.payloadWithinFin(segment))
                     tupleGenerationAfterReuse = true;
                 if(tupleGenerationAfterReuse)
                     flow = null;
@@ -426,6 +464,19 @@ public final class YkaTcpReassembler {
             // packet from the previous generation arrives after the new SYN, route
             // it back to that generation instead of corrupting the active flow.
             boolean routedHistorical = false;
+            if(!openingSyn && segment.payload.length == 0
+                    && (segment.syn || segment.fin || segment.rst)
+                    && flow.previousGeneration != null) {
+                Direction direction = fromClient ? flow.client : flow.server;
+                if(!direction.matchesControl(segment)) {
+                    Flow previous = findHistoricalControlFlow(flow, segment);
+                    if(previous != null) {
+                        flow = previous;
+                        fromClient = sameClientDirection(flow, segment);
+                        routedHistorical = true;
+                    }
+                }
+            }
             if(segment.payload.length != 0 && flow != null) {
                 Direction activeDirection = fromClient ? flow.client : flow.server;
                 boolean activeCanAccept = activeDirection.canAcceptPayload(
@@ -433,7 +484,7 @@ public final class YkaTcpReassembler {
                 boolean activeOverlap = activeDirection.overlapsKnownPayload(
                         segment.sequence, segment.syn, segment.payload.length);
                 if(!activeOverlap && !activeDirection.segments.isEmpty()) {
-                    Flow previous = findHistoricalPayloadFlow(flow, segment);
+                    Flow previous = findHistoricalPayloadFlow(flow, segment, !activeCanAccept);
                     if(previous != null) {
                         flow = previous;
                         fromClient = sameClientDirection(flow, segment);
@@ -445,7 +496,7 @@ public final class YkaTcpReassembler {
                         continue;
                     }
                 } else if(!activeCanAccept) {
-                    Flow previous = findHistoricalPayloadFlow(flow, segment);
+                    Flow previous = findHistoricalPayloadFlow(flow, segment, true);
                     if(previous != null) {
                         flow = previous;
                         fromClient = sameClientDirection(flow, segment);
@@ -468,6 +519,8 @@ public final class YkaTcpReassembler {
                         flow.clientSynSequence = segment.sequence;
                 }
                 direction.add(segment.sequence, segment.syn, segment.payload);
+                if(segment.fin || segment.rst)
+                    direction.noteClose(segment);
                 if(segment.payload.length != 0 && !routedHistorical)
                     flow.lastPayloadPacketIndex = packetIndex;
             } catch(PcapNgException error) {
@@ -532,14 +585,29 @@ public final class YkaTcpReassembler {
         return ports;
     }
 
-    private static Flow findHistoricalPayloadFlow(Flow active, TcpSegment segment) {
+    private static Flow findHistoricalPayloadFlow(Flow active, TcpSegment segment,
+                                                    boolean allowFinRange) {
         Flow candidate = active.previousGeneration;
         int generations = 0;
         while(candidate != null && generations++ < 4) {
             boolean fromClient = sameClientDirection(candidate, segment);
             Direction direction = fromClient ? candidate.client : candidate.server;
             if(direction.matchesKnownPayload(segment.sequence, segment.syn,
-                    segment.payload))
+                    segment.payload) || (allowFinRange && direction.payloadWithinFin(segment)))
+                return candidate;
+            candidate = candidate.previousGeneration;
+        }
+        return null;
+    }
+
+    private static Flow findHistoricalControlFlow(Flow active, TcpSegment segment) {
+        Flow candidate = active.previousGeneration;
+        for(int generation = 0; candidate != null && generation < 4; generation++) {
+            Direction direction = sameClientDirection(candidate, segment)
+                    ? candidate.client : candidate.server;
+            // A reused opening sequence cannot distinguish two identical SYN-ACKs.
+            if(direction.matchesControl(segment) && (!segment.syn
+                    || !active.client.synSeen || active.clientSynSequence != candidate.clientSynSequence))
                 return candidate;
             candidate = candidate.previousGeneration;
         }

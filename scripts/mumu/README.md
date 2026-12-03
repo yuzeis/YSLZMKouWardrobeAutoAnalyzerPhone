@@ -49,6 +49,11 @@ identity, starts the launcher activity, and writes a hash manifest.
 
 ## Full VPN capture acceptance
 
+YKAPhone ships `CaptureCtrl` as a private Android activity. The `full` and
+`capture-smoke` modes require an isolated MuMu VM whose ADB shell already runs as
+UID 0. The runner checks this before installing or launching the APK. Use
+`preflight` or `install-smoke` with a regular ADB shell.
+
 The CaptureCtrl API requires an API key for repeatable adb automation. Generate
 one in the app's control-permissions UI and put it in `PCAPDROID_API_KEY`; the
 key is passed to adb but redacted from `commands.jsonl` and all summaries. The

@@ -17,6 +17,8 @@ import android.util.Log;
 public final class YkaClipboard {
     private static final String TAG = "YkaClipboard";
     private static final String IMPORT_LABEL = "YKAPhone raw JSON";
+    // Binder parcels store strings as UTF-16 and share a process-wide buffer.
+    private static final int MAX_TEXT_CHARS = 200_000;
 
     private YkaClipboard() {
     }
@@ -44,10 +46,22 @@ public final class YkaClipboard {
     }
 
     public static boolean isCodeCurrent(Context context, String code) {
-        return code != null && code.equals(readText(context));
+        return code != null && code.equals(readText(context, false));
     }
 
     public static String readText(Context context) {
+        return readText(context, true);
+    }
+
+    public static boolean fitsInline(CharSequence text) {
+        return text != null && fitsInline(text.length());
+    }
+
+    static boolean fitsInline(int length) {
+        return length <= MAX_TEXT_CHARS;
+    }
+
+    private static String readText(Context context, boolean coerce) {
         if(context == null)
             return null;
         try {
@@ -56,7 +70,7 @@ public final class YkaClipboard {
             if(clipboard == null)
                 return null;
             ClipData primary = clipboard.getPrimaryClip();
-            return readText(context, primary);
+            return readText(context, primary, coerce);
         } catch(RuntimeException error) {
             Log.e(TAG, "Clipboard read failed", error);
             return null;
@@ -65,7 +79,7 @@ public final class YkaClipboard {
 
     static boolean copy(Context context, String label, String contents,
                         boolean verifyReadBack) {
-        if(context == null || contents == null || contents.isEmpty())
+        if(context == null || !fitsInline(contents) || contents.isEmpty())
             return false;
         try {
             ClipboardManager clipboard = (ClipboardManager)context.getSystemService(
@@ -77,19 +91,19 @@ public final class YkaClipboard {
             clipboard.setPrimaryClip(clip);
             if(!verifyReadBack)
                 return true;
-            return contents.equals(readText(context));
+            return contents.equals(readText(context, false));
         } catch(RuntimeException error) {
             Log.e(TAG, "Clipboard handoff failed", error);
             return false;
         }
     }
 
-    private static String readText(Context context, ClipData clip) {
+    private static String readText(Context context, ClipData clip, boolean coerce) {
         if(clip == null || clip.getItemCount() == 0)
             return null;
         ClipData.Item item = clip.getItemAt(0);
         CharSequence text = item.getText();
-        if(text == null)
+        if(text == null && coerce)
             text = item.coerceToText(context);
         return text == null ? null : text.toString();
     }

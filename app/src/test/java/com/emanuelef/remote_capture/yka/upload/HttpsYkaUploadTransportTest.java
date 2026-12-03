@@ -83,8 +83,26 @@ public class HttpsYkaUploadTransportTest {
         try {
             transport.initialize(endpoint(), request());
             Assert.fail("expected oversized error response failure");
-        } catch(IOException expected) {
+        } catch(YkaUploadHttpException expected) {
+            Assert.assertEquals(500, expected.status);
+            Assert.assertTrue(expected.canRetry());
             Assert.assertTrue(expected.getMessage().contains("1 MiB"));
+        }
+        Assert.assertTrue(connection.disconnected);
+    }
+
+    @Test public void rateLimitUsesServerDelayEvenWhenBodyIsUnavailable() throws Exception {
+        FakeConnection connection = new FakeConnection(
+                new URL("https://m5.ctymc.cn:23406/v1/uploads/init"));
+        connection.responseCode = 429;
+        connection.retryAfter = "120";
+        HttpsYkaUploadTransport transport = new HttpsYkaUploadTransport(ignored -> connection, TOKEN);
+
+        try {
+            transport.initialize(endpoint(), request());
+            Assert.fail("expected rate-limit response");
+        } catch(YkaUploadRateLimitException expected) {
+            Assert.assertEquals(120, expected.limit().retryAfterSeconds);
         }
         Assert.assertTrue(connection.disconnected);
     }
@@ -191,6 +209,7 @@ public class HttpsYkaUploadTransportTest {
                 + "\"chunk_size_bytes\":16384,\"remaining_daily_uploads\":2}")
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] errorBody = new byte[0];
+        String retryAfter;
         boolean disconnected;
 
         FakeConnection(URL url) { super(url); }
@@ -211,6 +230,10 @@ public class HttpsYkaUploadTransportTest {
 
         @Override public InputStream getErrorStream() {
             return new ByteArrayInputStream(errorBody);
+        }
+
+        @Override public String getHeaderField(String name) {
+            return "Retry-After".equalsIgnoreCase(name) ? retryAfter : null;
         }
 
         @Override public void disconnect() { disconnected = true; }

@@ -52,6 +52,7 @@ import java.util.TimeZone;
 /** Creates the complete, unredacted, app-private source tree for one upload. */
 public final class YkaUploadSession {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson NDJSON = new Gson();
     private static final String ROOT = "yka-upload-sessions";
     static final String PREPARATION_FAILURE_FILE = "preparation-failed.json";
 
@@ -236,13 +237,17 @@ public final class YkaUploadSession {
         writeJson("consent.json", consent(context, settings, analysisSucceeded));
     }
 
-    private void writeFrames(JsonObject capture) throws IOException {
+    void writeFrames(JsonObject capture) throws IOException {
         JsonArray frames = capture.has("frames") && capture.get("frames").isJsonArray()
                 ? capture.getAsJsonArray("frames") : new JsonArray();
-        StringBuilder ndjson = new StringBuilder();
-        for(JsonElement frame : frames)
-            ndjson.append(GSON.toJson(frame)).append('\n');
-        writeText("frames.ndjson", ndjson.toString());
+        writeAtomically("frames.ndjson", output -> {
+            OutputStreamWriter text = new OutputStreamWriter(output, StandardCharsets.UTF_8);
+            for(JsonElement frame : frames) {
+                NDJSON.toJson(frame, text);
+                text.write('\n');
+            }
+            text.flush();
+        });
     }
 
     private void writeRuntimeLog(Context context) throws IOException {

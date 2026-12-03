@@ -27,6 +27,7 @@ public final class YkaCompactCodec {
     public static final int MAX_WIDTH = 1200;
     public static final int MAX_WIRE_BYTES = 16 * 1024 * 1024;
     public static final int FORMAT_VERSION = 1;
+    public static final int FORMAT_VERSION_2 = 2;
 
     private YkaCompactCodec() {
     }
@@ -333,9 +334,20 @@ public final class YkaCompactCodec {
                 alphabetMaxBound, anchorKBuckets, priors);
     }
 
+    /** Encode as format 1. */
     public static byte[] encode(String canonicalJson, Catalog catalog,
                                 Integer targetWidth) {
         return YkaC2Codec.encode(canonicalJson, catalog, targetWidth);
+    }
+
+    /** Encode as the named wire format, 1 or 2. */
+    public static byte[] encode(String canonicalJson, Catalog catalog,
+                                Integer targetWidth, int formatVersion) {
+        if(formatVersion == FORMAT_VERSION)
+            return YkaC2Codec.encode(canonicalJson, catalog, targetWidth);
+        if(formatVersion == FORMAT_VERSION_2)
+            return YkaC2Format2.encode(canonicalJson, catalog, targetWidth);
+        throw failure("C2 format version is unsupported");
     }
 
     public static String decode(byte[] wire, YkaC1Dictionary dictionary) {
@@ -344,15 +356,33 @@ public final class YkaCompactCodec {
         return decode(wire, dictionary.catalogForWire(wire));
     }
 
+    /** Decode a format 1 or format 2 wire; the first byte selects the format. */
     public static String decode(byte[] wire, Catalog catalog) {
+        if(wire != null && wire.length > 0
+                && (wire[0] & 0xFF) == FORMAT_VERSION_2)
+            return YkaC2Format2.decode(wire, catalog);
         return YkaC2Codec.decode(wire, catalog);
     }
 
     public static int wireFormatVersion(byte[] wire) {
-        if(wire == null || wire.length < 7 || wire.length > MAX_WIRE_BYTES
-                || wire.length - 7 < 4)
-            throw failure("C2 wire length is invalid");
+        wireCatalogId(wire);
         return wire[0] & 0xFF;
+    }
+
+    /** The catalog id in the header of a format 1 or format 2 wire. */
+    public static int wireCatalogId(byte[] wire) {
+        if(wire != null && wire.length > 0
+                && (wire[0] & 0xFF) == FORMAT_VERSION_2)
+            return YkaC2Format2.wireCatalogId(wire);
+        if(wire == null || wire.length < YkaC2Codec.MIN_WIRE_BYTES
+                || wire.length > MAX_WIRE_BYTES)
+            throw failure("C2 wire length is invalid");
+        if((wire[0] & 0xFF) != FORMAT_VERSION)
+            throw failure("C2 format version is unsupported");
+        int catalogId = ((wire[1] & 0xFF) << 8) | (wire[2] & 0xFF);
+        if(catalogId == 0)
+            throw failure("C2 catalog_id is invalid");
+        return catalogId;
     }
 
     /**
@@ -418,8 +448,18 @@ public final class YkaCompactCodec {
             this.rows = parseRows(projected, catalog, width);
         }
 
+        /** Encode as format 1. */
         public byte[] encode() {
             return YkaC2Codec.encodeRows(rows, catalog, width);
+        }
+
+        /** Encode as the named wire format, 1 or 2. */
+        public byte[] encode(int formatVersion) {
+            if(formatVersion == FORMAT_VERSION)
+                return YkaC2Codec.encodeRows(rows, catalog, width);
+            if(formatVersion == FORMAT_VERSION_2)
+                return YkaC2Format2.encodeRows(rows, catalog, width);
+            throw failure("C2 format version is unsupported");
         }
 
         public String canonicalJson() {
@@ -499,6 +539,8 @@ public final class YkaCompactCodec {
     }
 
     static List<int[]> slotPoints(OrdinaryPool pool, int width, int scale) {
+        if(pool.sourceWidth == 0 && pool.slotCount != 0)
+            throw failure("slot coordinates require a positive source width: " + pool.key);
         int markerSize = pool.sourceWidth / 20;
         ArrayList<int[]> points = new ArrayList<>(pool.slotCount);
         HashSet<Long> unique = new HashSet<>();
@@ -644,17 +686,13 @@ public final class YkaCompactCodec {
         if(array.size() == 0 && expectedLength != 0)
             throw failure(name + " prior is empty");
         int[] values = new int[array.size()];
-        for(int index = 0; index < values.length; index++)
-            values[index] = jsonInt(array.get(index), 1, Integer.MAX_VALUE,
+        long total = 0;
+        for(int index = 0; index < values.length; index++) {
+            values[index] = jsonInt(array.get(index), 1, YkaRangeCoder.LIMIT,
                     name + " prior value");
-        if(name.equals("slot_weight") || name.equals("bg_weight")
-                || name.equals("alphabet_weight")) {
-            long suffix = 0;
-            for(int index = values.length - 1; index >= 0; index--) {
-                suffix += values[index];
-                if(suffix > YkaRangeCoder.LIMIT)
-                    throw failure(name + " prior suffix is too large");
-            }
+            total += values[index];
+            if(total > YkaRangeCoder.LIMIT)
+                throw failure(name + " prior exceeds the RC-1 total");
         }
         return values;
     }

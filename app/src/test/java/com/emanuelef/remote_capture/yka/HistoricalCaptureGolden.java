@@ -6,8 +6,11 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonParser;
 
 import org.junit.Assert;
+import org.junit.Assume;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /** Catalog 7 exports of the two historical login captures with catalog 1 goldens. */
 public final class HistoricalCaptureGolden {
@@ -17,6 +20,15 @@ public final class HistoricalCaptureGolden {
     private static final int CATALOG_7_ADDITIONAL_DEFAULT_ROW_BYTES = 211;
 
     private HistoricalCaptureGolden() {
+    }
+
+    public static Path requireAvailable(Path path) {
+        boolean available = Files.isRegularFile(path);
+        if(Boolean.getBoolean("yka.integration.requireEvidence"))
+            Assert.assertTrue("required historical fixture is missing: " + path, available);
+        else
+            Assume.assumeTrue("private historical fixture is unavailable", available);
+        return path;
     }
 
     public static void assertAutomaticLogin(YkaAutoCaptureProcessor.Result result) {

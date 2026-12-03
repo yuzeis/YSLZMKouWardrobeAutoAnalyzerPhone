@@ -58,7 +58,12 @@ timeouts and daily quotas still protect the service. At startup, interrupted fin
 publication artifacts are moved into that same retained tree and their associated sessions
 are reopened for an idempotent finalize retry subject to the normal active-session timeout.
 The same rollback runs immediately if a live finalize operation fails before publishing a
-case. Users have no read or delete API, and maintainers remain responsible for capacity and
+case. Finalization checks the free-space floor on the collector and case volumes. If a
+hard link cannot be created, the copy also needs room for a second archive on the case
+volume and in the total storage budget, including space reserved by other uploads.
+Insufficient space returns HTTP 507. The uploaded archive can be finalized again within
+its active-session timeout. Completed receipts are replayed even when space is low.
+Users have no read or delete API, and maintainers remain responsible for capacity and
 compliance handling. Final cases are atomically published.
 
 ## TLS and deployment

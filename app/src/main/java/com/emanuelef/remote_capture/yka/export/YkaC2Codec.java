@@ -11,9 +11,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.zip.CRC32;
 
-/** C2 payload and seven-byte wire codec. */
+/** C2 format 1 payload and seven-byte wire codec. Format 2 is {@link YkaC2Format2}. */
 public final class YkaC2Codec {
     public static final int FORMAT_VERSION = 1;
+    static final int MIN_WIRE_BYTES = 11;
     public static final int MODE_NONE = 0;
     public static final int MODE_ALL = 1;
     public static final int MODE_MIXED = 2;
@@ -66,7 +67,7 @@ public final class YkaC2Codec {
         if(wire == null || wire.length < 7
                 || wire.length > YkaCompactCodec.MAX_WIRE_BYTES)
             throw YkaCompactCodec.failure("C2 wire length is invalid");
-        if(wire.length - 7 < 4)
+        if(wire.length < MIN_WIRE_BYTES)
             throw YkaCompactCodec.failure("C2 payload is too short");
         if((wire[0] & 0xFF) != FORMAT_VERSION)
             throw YkaCompactCodec.failure("C2 format version is unsupported");
@@ -85,6 +86,14 @@ public final class YkaC2Codec {
 
         DecodedPayload decoded = decodePayload(
                 Arrays.copyOfRange(wire, 7, wire.length), catalog);
+        String canonical = rowsJson(catalog, decoded);
+        if(!Arrays.equals(encode(canonical, catalog, decoded.width), wire))
+            throw YkaCompactCodec.failure("C2 wire is not canonical");
+        return canonical;
+    }
+
+    /** Canonical row JSON of a decoded payload, shared by formats 1 and 2. */
+    static String rowsJson(YkaCompactCodec.Catalog catalog, DecodedPayload decoded) {
         JsonArray rows = new JsonArray();
         for(int index = 0; index < catalog.ordinary.size(); index++) {
             YkaCompactCodec.OrdinaryPool pool = catalog.ordinary.get(index);
@@ -113,10 +122,7 @@ public final class YkaC2Codec {
                 rows.add(row);
             }
         }
-        String canonical = YkaExportCodec.canonicalJson(rows);
-        if(!Arrays.equals(encode(canonical, catalog, decoded.width), wire))
-            throw YkaCompactCodec.failure("C2 wire is not canonical");
-        return canonical;
+        return YkaExportCodec.canonicalJson(rows);
     }
 
     private static byte[] encodePayload(YkaCompactCodec.Catalog catalog, int width,
@@ -136,7 +142,7 @@ public final class YkaC2Codec {
         return coder.finish();
     }
 
-    private static void encodeWidth(YkaRangeCoder.Encoder coder, int width,
+    static void encodeWidth(YkaRangeCoder.Encoder coder, int width,
                                     int defaultWidth) {
         int override = width == defaultWidth ? 0 : 1;
         YkaRangeCoder.encodeUniform(coder, override, 2);
@@ -642,7 +648,7 @@ public final class YkaC2Codec {
         return bucket;
     }
 
-    private static int[] slotModes(YkaCompactCodec.Catalog catalog,
+    static int[] slotModes(YkaCompactCodec.Catalog catalog,
                                    List<List<Integer>> subsets) {
         int[] modes = new int[catalog.ordinary.size()];
         for(int index = 0; index < modes.length; index++) {
@@ -674,14 +680,14 @@ public final class YkaC2Codec {
         return result;
     }
 
-    private static boolean hasNonzero(long[] values) {
+    static boolean hasNonzero(long[] values) {
         for(long value : values)
             if(value != 0)
                 return true;
         return false;
     }
 
-    private static void encodeGamma(YkaRangeCoder.Encoder coder, long value) {
+    static void encodeGamma(YkaRangeCoder.Encoder coder, long value) {
         if(value < 1 || value > YkaCompactCodec.MAX_SAFE_INTEGER)
             throw YkaCompactCodec.failure("gamma value is out of range");
         int bitLength = 64 - Long.numberOfLeadingZeros(value);
@@ -693,7 +699,7 @@ public final class YkaC2Codec {
             YkaRangeCoder.encodeUniform(coder, (int)(value >>> shift) & 1, 2);
     }
 
-    private static long decodeGamma(YkaRangeCoder.Decoder coder) {
+    static long decodeGamma(YkaRangeCoder.Decoder coder) {
         int zeros = 0;
         while(YkaRangeCoder.decodeUniform(coder, 2) == 0) {
             zeros++;
@@ -708,21 +714,21 @@ public final class YkaC2Codec {
         return value;
     }
 
-    private static List<Integer> range(int count) {
+    static List<Integer> range(int count) {
         ArrayList<Integer> output = new ArrayList<>(count);
         for(int index = 0; index < count; index++)
             output.add(index);
         return output;
     }
 
-    private static boolean allZero(int[] values) {
+    static boolean allZero(int[] values) {
         for(int value : values)
             if(value != 0)
                 return false;
         return true;
     }
 
-    private static boolean allOne(int[] values) {
+    static boolean allOne(int[] values) {
         for(int value : values)
             if(value != 1)
                 return false;
@@ -751,7 +757,7 @@ public final class YkaC2Codec {
         }
     }
 
-    private static final class DecodedPayload {
+    static final class DecodedPayload {
         final int width;
         final int[] statuses;
         final long[] draws;

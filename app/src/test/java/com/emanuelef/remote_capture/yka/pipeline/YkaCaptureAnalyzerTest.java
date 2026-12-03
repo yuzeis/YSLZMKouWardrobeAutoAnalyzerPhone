@@ -15,7 +15,6 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import org.junit.Assert;
-import org.junit.Assume;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -1618,9 +1617,7 @@ public class YkaCaptureAnalyzerTest {
                     .resolve("YKAPhone-ver1.0-Preview")
                     .resolve("evidence").resolve("mumu")
                     .resolve("instance9-yslzm-20260721").resolve(name);
-        Assume.assumeTrue("private integration evidence is not in the source repository",
-                Files.isRegularFile(selected));
-        return selected;
+        return HistoricalCaptureGolden.requireAvailable(selected);
     }
 
     private static Path finalRuntimeEvidence() {
@@ -1653,9 +1650,7 @@ public class YkaCaptureAnalyzerTest {
                     .resolve("archive").resolve("superseded-runtime-runs")
                     .resolve("runtime-final").resolve(
                             "YKAPhone-live-final.pcapng");
-        Assume.assumeTrue("private integration evidence is not in the source repository",
-                Files.isRegularFile(selected));
-        return selected;
+        return HistoricalCaptureGolden.requireAvailable(selected);
     }
 
     private static String string(JsonObject object, String key) {

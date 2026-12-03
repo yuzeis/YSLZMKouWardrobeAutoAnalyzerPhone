@@ -175,7 +175,17 @@ public final class YkaWechatImport {
         if(expectedOwned>catalogCount)throw err("标准衣柜数量超过服装目录总数");
         if("observed_absent".equals(primitive(wardrobe,"status"))&&expectedOwned!=0)throw err("空衣柜状态与服装列表冲突");
         List<ImportRecord> records=new ArrayList<>();
-        for(Pool p:pools){ if(p.bg){boolean own=false; if(!(p.o.has("unavailable_in_installed_version")&&p.o.get("unavailable_in_installed_version").getAsBoolean())) {if(shotIds!=null)own=matchesOwnedByCatalogIds(shotIds,p.o,"shot_src_ids"); else throw err("命令740背景资源快照不完整，拒绝把未知所有权写成未拥有");} records.add(new ImportRecord(p.key,own?1:0,0,true,null)); continue; }
+        for(Pool p:pools){
+            if(p.bg) {
+                boolean own = false;
+                if(!bool(p.o, "unavailable_in_installed_version")) {
+                    if(shotIds == null)
+                        throw err("命令740背景资源快照不完整，拒绝把未知所有权写成未拥有");
+                    own = matchesOwnedByCatalogIds(shotIds, p.o, "shot_src_ids");
+                }
+                records.add(new ImportRecord(p.key, own ? 1 : 0, 0, true, null));
+                continue;
+            }
             boolean known=p.o.has("mapping_confidence")&&VERIFIED.contains(p.o.get("mapping_confidence").getAsString()); boolean main=mainItemOwned(p.o,owned); boolean metadata=statusMetadataComplete(p.o); Integer status=null; if(main&&metadata) status=inferPoolStatus(p.o,owned,fashionRecords,fullSetOwned(p.o,owned)); else if(!main&&known) status=0; if(status==null&&!allowPartial)throw err("普通池状态无法确定："+p.key); if(status==null){status=0; warnings.add("状态未确定，保守输出0："+p.key);} List<Integer> pts=markCoordinates(p.o,owned,width); records.add(new ImportRecord(p.key,draws.containsKey(p.key)?draws.get(p.key):0,status,false,pts)); }
         JsonArray rows=new JsonArray(); for(ImportRecord r:records)rows.add(r.row()); String code=rows.toString(); validateImportCode(code,new HashSet<>(keys(pools)),true); return new ImportResult(code,records,warnings);
     }

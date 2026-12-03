@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -80,7 +81,8 @@ class CaseLookupTests(unittest.TestCase):
         self.addCleanup(case_root.stop)
 
     def make_case(
-        self, code: str, received_at: str, capture: bytes | None = b"pcapng"
+        self, code: str, received_at: str, capture: bytes | None = b"pcapng",
+        metadata: dict[str, dict] | None = None,
     ) -> Path:
         directory = self.root / code
         directory.mkdir()
@@ -91,6 +93,8 @@ class CaseLookupTests(unittest.TestCase):
         with zipfile.ZipFile(bundle, "w") as archive:
             if capture is not None:
                 archive.writestr("capture.pcapng", capture)
+            for relative, value in (metadata or {}).items():
+                archive.writestr(relative, json.dumps(value), compress_type=zipfile.ZIP_DEFLATED)
         return bundle
 
     def get(self, path: str) -> tuple[HTTPStatus, dict]:
@@ -101,6 +105,18 @@ class CaseLookupTests(unittest.TestCase):
             mock.patch.object(handler, "_send_json") as response,
         ):
             handler.do_GET()
+        response.assert_called_once()
+        return response.call_args.args
+
+    def post(self, path: str, headers: dict) -> tuple[HTTPStatus, dict]:
+        handler = object.__new__(server.ApplicationHandler)
+        handler.path = path
+        handler.headers = headers
+        with (
+            mock.patch.object(handler, "_authorized", return_value=True),
+            mock.patch.object(handler, "_send_json") as response,
+        ):
+            handler.do_POST()
         response.assert_called_once()
         return response.call_args.args
 
@@ -133,9 +149,88 @@ class CaseLookupTests(unittest.TestCase):
                 (HTTPStatus.OK, {"case_code": "YKA-TARGET", "metadata": {"model": "fixture"}}),
                 self.get("/api/cases/YKA-TARGET/metadata/device"),
             )
-            self.assertEqual([mock.call(manifest_path), mock.call(metadata_path)], read_json.call_args_list)
+            self.assertEqual([mock.call(manifest_path), mock.call(metadata_path, server.MAX_METADATA_BYTES)],
+                             read_json.call_args_list)
             scan.assert_not_called()
-            open_zip.assert_not_called()
+            open_zip.assert_called_once_with(target)
+
+    def test_published_zip_exposes_only_allowlisted_metadata(self) -> None:
+        bundle = self.make_case("YKA-PUBLISHED", "2026-08-04T03:21:36Z", metadata={
+            "config/effective.json": {"version": 13},
+            "app.json": {"version": "1.7.0"},
+            "consent.json": {"status": "granted"},
+        })
+        # The collector publishes only a bundle and its external manifest.
+        self.assertEqual({"bundle.zip", "manifest.json"}, {path.name for path in bundle.parent.iterdir()})
+        path = "/api/cases/YKA-PUBLISHED"
+        status, detail = self.get(path)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(["app", "effective-config"], detail["case"]["metadata"])
+        self.assertEqual((HTTPStatus.OK, {"case_code": "YKA-PUBLISHED", "metadata": {"version": 13}}),
+                         self.get(path + "/metadata/effective-config"))
+        self.assertEqual(HTTPStatus.NOT_FOUND, self.get(path + "/metadata/consent")[0])
+
+        # Verify the inclusive boundary using the same small, ordinary payload.
+        with mock.patch.object(server, "MAX_METADATA_BYTES", len(b'{"version": 13}')):
+            self.assertEqual({"version": 13}, self.get(path + "/metadata/effective-config")[1]["metadata"])
+        with mock.patch.object(server, "MAX_METADATA_BYTES", len(b'{"version": 13}') - 1):
+            self.assertEqual({}, self.get(path + "/metadata/effective-config")[1]["metadata"])
+
+    def test_analysis_route_requires_browser_action_and_reports_busy(self) -> None:
+        self.make_case("YKA-PUBLISHED", "2026-08-04T03:21:36Z")
+        path = "/api/cases/YKA-PUBLISHED/analyze"
+        headers = {server.ANALYZE_HEADER: "analyze", "Sec-Fetch-Site": "same-origin"}
+        with mock.patch.object(server, "start_analysis", return_value={"state": "running"}) as start:
+            self.assertEqual(HTTPStatus.NOT_FOUND, self.post("/api/other/YKA-PUBLISHED/analyze", headers)[0])
+            self.assertEqual(HTTPStatus.FORBIDDEN, self.post(path, {})[0])
+            start.assert_not_called()
+            self.assertEqual(HTTPStatus.ACCEPTED, self.post(path, headers)[0])
+            self.assertEqual("YKA-PUBLISHED", start.call_args.args[0].code)
+            start.return_value = {"state": "busy"}
+            self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, self.post(path, headers)[0])
+
+    def test_analysis_uses_one_slot_and_reuses_running_case(self) -> None:
+        self.make_case("YKA-FIRST", "2026-08-04T03:21:36Z")
+        self.make_case("YKA-SECOND", "2026-08-04T03:21:36Z")
+        first = server.find_case("YKA-FIRST")
+        second = server.find_case("YKA-SECOND")
+        assert first is not None and second is not None
+        with (
+            mock.patch.object(server, "read_result", return_value=None),
+            mock.patch.object(server, "JOBS", {}),
+            mock.patch.object(server.threading, "Thread") as thread,
+        ):
+            job = server.start_analysis(first)
+            self.assertEqual("running", job["state"])
+            self.assertEqual(job, server.start_analysis(first))
+            self.assertEqual("busy", server.start_analysis(second)["state"])
+            thread.assert_called_once()
+
+    def test_download_preserves_body_and_closes_after_stream_error(self) -> None:
+        path = "/api/cases/YKA-PUBLISHED/download/capture"
+        self.make_case("YKA-PUBLISHED", "2026-08-04T03:21:36Z", capture=b"ordinary fixture")
+        handler = object.__new__(server.ApplicationHandler)
+        handler.path = path
+        handler.close_connection = False
+        handler.wfile = io.BytesIO()
+        with (
+            mock.patch.object(handler, "_authorized", return_value=True),
+            mock.patch.object(handler, "send_response") as response,
+            mock.patch.object(handler, "send_header"),
+            mock.patch.object(handler, "end_headers"),
+            mock.patch.object(handler, "_send_json") as json_response,
+        ):
+            handler.do_GET()
+            self.assertEqual(b"ordinary fixture", handler.wfile.getvalue())
+            self.assertFalse(handler.close_connection)
+            response.assert_called_once_with(HTTPStatus.OK)
+            response.reset_mock()
+
+            with mock.patch.object(zipfile.ZipFile, "open", return_value=io.BytesIO(b"short")):
+                handler.do_GET()
+            self.assertTrue(handler.close_connection)
+            response.assert_called_once_with(HTTPStatus.OK)
+            json_response.assert_not_called()
 
     def test_list_order_and_status_summary_only_open_zips_for_case_payloads(self) -> None:
         latest = "2026-08-05T00:00:00Z"

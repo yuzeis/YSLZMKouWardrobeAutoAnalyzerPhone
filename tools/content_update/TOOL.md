@@ -6,10 +6,12 @@ A chain that turns a new 抠池记录 package and the installed Windows game int
 1. `python d1_miniprogram_diff.py --out <d1> --catalog <tree>/app/src/main/assets/yka/YKAPoolCatalog.json --base-pools <previous d1>/mp/rev<N>/pools.json --game-root <game>/Azure` decrypts the newest cached `__APP__.wxapkg`, parses the pool table, diffs keys against the pool catalog and fields against the previous release's rows, downloads images for new, changed and still-unresolved pools, and copies the game version files.
 2. `python d2_game_tables.py --out <d2> --game-root <game>/Azure` extracts the six game tables by content signature.
 3. `python gen_release.py --tree <tree> --d1 <d1> --d2-game <d2>/game --labels visual_labels_rev<N>.json --out <gen> [--issued-at <UTC hour>]` writes the unsigned config, the unsigned dictionary (new catalog id only) and every derived asset, plus `report.json`.
-4. `python sign_release.py --tree <tree> --gen-out <gen> --key <private PEM>` installs the derived assets, signs, and writes all copies; `--check` verifies the copies in a tree.
+4. `python sign_release.py --tree <tree> --gen-out <gen> --key <private PEM>` installs the derived assets, signs, and writes all copies and the root `SHA256SUMS.txt` for the two published content-update files. `python sign_release.py --tree <tree> --check` verifies the signatures, matching copies, pair, ordered source-pool subset, derived assets, and checksum manifest.
 5. `python publish_gitee.py --tree <tree> --clone <YKA-Gitee-Publish>` copies the pair into the publish clone and rewrites `release/index.json` and `release/SHA256SUMS.txt`; `python readback_gitee.py --tree <tree> --minutes 10` compares the live raw files byte for byte.
 
 `gen_catalog_release.py` is the rev-26 one-off generator, kept as the record of catalog 2; `gen_release.py` replaces it.
+
+D1 reports a failure when mini-program data cannot be read or yields no pools. Image download issues are recorded individually. A missing optional game-version XML file is allowed. D2 reports a failure when any required table is missing across both package locations or an existing pack fails to process. A missing individual pack is allowed if the other packs supply all required tables. The generator rejects failed extraction runs.
 
 ## 2. What it was derived from
 - Mini-program `wx8a31dd13ac2ab523` revision 27 (embedded 1.1.7), `__APP__.wxapkg` 484,291 B, sha256 `B6205BE549B11D0F8AB099B5F0F4E786E1B95AF78C7481361DC7485D389AE16B`, 351 rows (219 ordinary + 132 background). V1MMWX envelope: PBKDF2-SHA1(appid, "saltiest", 1000), AES-CBC IV "the iv: 16 bytes" over the first 1024 bytes, XOR `appid[-2]` over the rest. Package path `%APPDATA%\Tencent\xwechat\radium\users\<hash>\applet\packages\wx8a31dd13ac2ab523\<rev>\__APP__.wxapkg`.
@@ -18,7 +20,7 @@ A chain that turns a new 抠池记录 package and the installed Windows game int
 - Suite piece order and backgrounds come from the labels printed on the mini-program detail images and thumbnails, read by eye into `visual_labels_rev27.json` (no OCR).
 
 ## 3. How it was built
-All scripts are standalone Python 3 (stdlib + `cryptography`, `Pillow`); `gen_release.py` imports `gamecat.py`, `catalog_ref.py` and `lib/tools/build_release_catalog_v3.py` from this folder.
+All scripts are standalone Python 3 (stdlib + `cryptography`, `Pillow`). The shared BCFG parser lives in `lib/yslzm_audit/catalog.py`. The older `catalog_ref` import still resolves to that parser.
 
 Rev-27 run (YKA-SLOT-F5, inputs from YKA-SLOT-D3 `d1-rev27\` and `d2\`): `gen_release.py --issued-at 2026-10-19T06:00:00Z` → catalog 3 `content_sha256` `c9b721f8e9e59f50e255e83489957c17a10d6acb97cce08f92bcccfcac8f3ef6` (218 ordinary + 132 background), `YKAPoolCatalog.json` sha256 `3DF8658BA73B6EA6B123CBD7EFADD04110EFCAD2531ADDB35D0918E42798C358`, config v9, dictionary v6. Rerunning it on the rev-26 inputs reproduces every rev-26 pool row; only the descriptive `mapping_policy.lottery_count_basis` text differs.
 
@@ -33,9 +35,9 @@ Rev-27 run (YKA-SLOT-F5, inputs from YKA-SLOT-D3 `d1-rev27\` and `d2\`): `gen_re
 - **New wxapkg revision.** Rerun d1 with `--base-pools` = the previous release's `pools.json`. Stale when `[1]` lists a revision newer than `mini_program.package_revision`.
 - **Game resource update.** Rerun d2. Stale when `res_base_version.xml` differs from `game_catalog.resource_version`. `gen_release.py` stops if a mapped suite's membership changed.
 - **New suite pools.** Read the detail-image labels into `visual_labels_rev<N>.json`. Pools without a detail image map by exact suite or fashion name; `_overrides` only after the user confirms a mapping.
-- **New catalog id.** Update the test pins in section 4. `YkaCompatibilityProfile.builtIn()` is unbound since Ver1.6 and needs no change. New catalogs are appended; published catalogs never change.
+- **New catalog id.** Update the test pins in section 4. `YkaCompatibilityProfile.builtIn()` is unbound since Ver1.6 and needs no change. New catalogs include current background names, including newly resolved names in existing pool rows. Previously published catalogs remain in the dictionary.
 - **Part spelling.** `PART_ALIASES` in `gen_release.py` maps image spellings to game spellings (斜挎 → 斜跨). Add an entry when a label's part differs only in spelling.
-- **BCFG schema change.** If `find_index` fails or the fashion row parser rejects rows, re-derive `catalog_ref._parse_fashion` (pinned to table v9).
+- **BCFG schema change.** If `find_index` fails or the fashion row parser rejects rows, re-derive `_parse_fashion` in `lib/yslzm_audit/catalog.py` (pinned to table v9).
 - **Suite main item.** `main_fashion_id` uses the `2 * fashion_index` encoding; `gamecat.load` decodes it.
 - **Pack layout change.** d2 reports `found=[]` and writes raw slices; derive the new layout from them.
 

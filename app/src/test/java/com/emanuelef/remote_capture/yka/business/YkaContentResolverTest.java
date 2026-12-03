@@ -257,6 +257,54 @@ public class YkaContentResolverTest {
                 frame.getTransport().startsWith("content_fallback:")));
     }
 
+    @Test public void configuredEmptySnapshotsAreEvidenceWithAnEmptyValue() {
+        byte[] emptyInventory = proto(field(2, 1), field(3, 0));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.FASHION_INFO,
+                                proto(field(32, 0)), "mppc"),
+                        YkaProtocol.normalizedFrame(5, YkaBusiness.LUCKYDRAW_OPERATE_RE,
+                                emptyInventory, "mppc"),
+                        YkaProtocol.normalizedFrame(10, YkaBusiness.PHOTO_OPERATE_RE,
+                                emptyInventory, "mppc")), Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.FASHION_INFO_ACK,
+                                proto(field(2, 0)), "mppc")),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile", result.mode);
+        JsonObject coverage = YkaBusiness.analyze(result.serverFrames, result.clientFrames)
+                .getAsJsonObject("data_coverage");
+        for(String field : Arrays.asList("wardrobe_presence", "draw_count", "shot_src_unlocks"))
+            assertEquals("observed_absent", coverage.getAsJsonObject(field)
+                    .get("status").getAsString());
+    }
+
+    @Test public void invalidProfileCannotBorrowEarlierValidationFromAnotherFlow() {
+        byte[] good = proto(fieldBytes(2, proto(field(1, 7))), field(32, 0));
+        byte[] bad = proto(field(1, 1));
+        YkaContentResolver.Result result = YkaContentResolver.resolveByFlow(
+                Arrays.asList(
+                        Arrays.asList(YkaProtocol.normalizedFrame(50,
+                                YkaBusiness.FASHION_INFO, good, "mppc")),
+                        Arrays.asList(YkaProtocol.normalizedFrame(0,
+                                YkaBusiness.FASHION_INFO, bad, "mppc"))),
+                Arrays.asList(java.util.Collections.emptyList(), java.util.Collections.emptyList()),
+                YkaCompatibilityProfile.builtIn());
+        assertEquals("profile_unvalidated", result.mode);
+    }
+
+    @Test public void earlierFallbackDoesNotHideAnInvalidLaterSnapshot() {
+        byte[] draw = proto(field(2, 1), fieldBytes(7,
+                proto(field(1, 9), field(5, 1))));
+        byte[] incompleteRefresh = proto(field(2, 1), fieldBytes(7, proto(field(1, 9))));
+        YkaContentResolver.Result result = YkaContentResolver.resolve(Arrays.asList(
+                        YkaProtocol.normalizedFrame(0, YkaBusiness.PHOTO_OPERATE_RE,
+                                draw, "mppc"),
+                        YkaProtocol.normalizedFrame(10, YkaBusiness.LUCKYDRAW_OPERATE_RE,
+                                incompleteRefresh, "mppc")),
+                java.util.Collections.emptyList(), YkaCompatibilityProfile.builtIn());
+        assertEquals(YkaBusiness.LUCKYDRAW_OPERATE_RE, result.serverFrames.get(0).getTypeId());
+        assertEquals("profile_unvalidated", result.mode);
+    }
+
     @Test public void directionDoesNotPolluteConfiguredSemantics() {
         byte[] wardrobe = proto(fieldBytes(2, proto(field(1, 7))), field(32, 0));
         YkaContentResolver.Result clientWrapper = YkaContentResolver.resolve(

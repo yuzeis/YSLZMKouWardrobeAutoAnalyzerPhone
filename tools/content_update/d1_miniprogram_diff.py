@@ -157,6 +157,9 @@ def section_mini_program(out, appdata, catalog_path, base_pools_path):
         r, c, v = parse_pools(files[name].decode("utf-8", "replace"))
         if len(r) > len(rows):
             rows, cdn, app_version = r, c, v
+    if not rows:
+        result["error"] = "no pool rows found in the newest mini-program package"
+        return result
     info.update({"pool_rows": len(rows), "ordinary": sum(1 for r in rows if r["attType"] != "attbg"),
                  "background": sum(1 for r in rows if r["attType"] == "attbg"),
                  "cdn_base": cdn, "embedded_app_version": app_version})
@@ -279,13 +282,15 @@ def main():
     print("[7] game packs: %s error=%s" % (json.dumps(game.get("packs")), (game.get("error") or "")[-300:]), flush=True)
     report["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
     (out / "d1.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-    (out / "d1.exit.txt").write_text("0\n", encoding="ascii")
-    print("D1 DONE " + str(out / "d1.json"), flush=True)
+    status = 1 if mp.get("error") or game.get("error") else 0
+    (out / "d1.exit.txt").write_text(f"{status}\n", encoding="ascii")
+    print(("D1 FAILED " if status else "D1 DONE ") + str(out / "d1.json"), flush=True)
+    return status
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except Exception:
         text = traceback.format_exc()
         print(text, file=sys.stderr)

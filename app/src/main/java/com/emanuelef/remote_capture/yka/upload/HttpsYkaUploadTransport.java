@@ -283,18 +283,34 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
     private static String readSuccessful(HttpsURLConnection connection) throws IOException {
         int code = connection.getResponseCode();
         if (code == 429) throw rateLimit(connection);
-        if (code < 200 || code >= 300) throw new IOException("collector returned HTTP " + code + ": " + read(connection.getErrorStream()));
+        if (code < 200 || code >= 300) {
+            String detail;
+            try {
+                detail = read(connection.getErrorStream());
+            } catch(IOException unreadableBody) {
+                YkaUploadHttpException failure = new YkaUploadHttpException(
+                        code, unreadableBody.getMessage());
+                failure.addSuppressed(unreadableBody);
+                throw failure;
+            }
+            throw new YkaUploadHttpException(code, detail);
+        }
         return read(connection.getInputStream());
     }
 
-    private static YkaUploadRateLimitException rateLimit(HttpsURLConnection connection)
-            throws IOException {
+    private static YkaUploadRateLimitException rateLimit(HttpsURLConnection connection) {
         long retry = parseLong(connection.getHeaderField("Retry-After"), -1);
+        if(retry < 0) {
+            long date = connection.getHeaderFieldDate("Retry-After", -1L);
+            if(date >= 0) {
+                long delay = Math.max(0L, date - System.currentTimeMillis());
+                retry = delay / 1000 + (delay % 1000 == 0 ? 0 : 1);
+            }
+        }
         long remaining = -1;
-        String errorBody = read(connection.getErrorStream());
         try {
-            JsonObject response = parseObject(errorBody);
-            retry = optionalLong(response, "retry_after_seconds", retry);
+            JsonObject response = parseObject(read(connection.getErrorStream()));
+            retry = Math.max(retry, optionalLong(response, "retry_after_seconds", -1));
             remaining = optionalLong(response, "remaining_daily_uploads", -1);
         } catch (IOException ignored) { }
         return new YkaUploadRateLimitException(new YkaUploadProtocol.DailyLimit(retry, remaining));
@@ -365,7 +381,7 @@ public final class HttpsYkaUploadTransport implements YkaUploadTransport {
     }
 
     private static long parseLong(String value, long fallback) {
-        try { return value == null ? fallback : Long.parseLong(value); }
+        try { return value == null ? fallback : Long.parseLong(value.trim()); }
         catch (NumberFormatException ignored) { return fallback; }
     }
 

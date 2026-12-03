@@ -1,0 +1,11 @@
+# Include these directives inside the existing public HTTPS site.
+# On a dedicated assets hostname, add: redir / /yka/ 302
+# For direct connections the TCP peer is authoritative. A CDN needs a
+# source-range-checked override before forwarding its client IP.
+log_skip /yka/*
+redir /yka /yka/ 308
+handle /yka/* {
+    reverse_proxy 127.0.0.1:23140 {
+        header_up X-Real-IP {remote_host}
+    }
+}

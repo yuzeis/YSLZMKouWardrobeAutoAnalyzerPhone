@@ -9,48 +9,40 @@ await yka.ready();
 const rows = input.trim()[0] === '[' ? JSON.parse(input) : await yka.decode(input);
 ```
 
-`decode` 返回现有原生 JSON 行数组；不改渲染层。普通池行是 `[key, draw, status]` 或 `[key, draw, status, '', coordinates]`，背景行是 `[key, enabled]`。C2 wire 的默认宽度来自 catalog；`await yka.decode(code, {width: 120..1200})` 可覆盖坐标输出宽度。`inspect` 返回 `{formatVersion, catalogId, rowCount, outOfScope}`，当前 `outOfScope` 为 `['xmcl5']`。
+`decode` 接受格式 1 和格式 2 的 C2 导入码，返回现有原生 JSON 行数组。普通池行是 `[key, draw, status]` 或 `[key, draw, status, '', coordinates]`，背景行是 `[key, enabled]`。目录给出默认坐标输出宽度，`await yka.decode(code, {width: 480})` 可覆盖为 120 至 1200 的整数。`inspect` 返回 `{formatVersion, catalogId, rowCount, outOfScope}`，当前 `outOfScope` 为 `['xmcl5']`。两个入口都以 Promise 返回结果或错误，并在查找目录前校验完整的 Base64、版本及 CRC。
 
-Ver1.7.0-beta1 Gratwanderung 随附的离线字典为 v10，包含目录 1 至 7，默认目录为
+Ver1.7.0-beta2 Gratwanderung 随附的离线字典为 v10，包含目录 1 至 7，默认目录为
 7（223 个普通池、144 个背景）。解码按导入码头部选择目录，旧目录 1
 （209 个普通池、126 个背景）仍可离线使用。衣柜结果以 APP 侧为准。
 
-## 文件与体积
+## 文件与构建
 
-运行期文件合计 78,244 B（按仓库中的 LF 文件计算）。
+| 运行期文件 | 职责 |
+| --- | --- |
+| `pako_inflate.umd.min.js` | pako 3.0.1 的解压构建。 |
+| `yka-c2.js` | C2 格式 1 与格式 2 解码、规范性校验、行数组恢复和公开 API。 |
+| `catalog-store.js` | 内置、缓存和远程字典路由、摘要与版本校验。 |
+| `dictionary.js` | 内置字典 v10。gzip 为 9,309 B，Base64 为 12,412 个字符。 |
 
-| 文件 | 实际体积 | 职责 |
-| --- | ---: | --- |
-| `pako_inflate.umd.min.js` | 32,233 B | npm `pako@3.0.1` 的 inflate-only UMD 构建。 |
-| `yka-c2.js` | 17,477 B | C2 Base64 头路由、RC-1、行数组恢复和公开 API。 |
-| `catalog-store.js` | 16,086 B | bundled/persisted/refresh 路由、`payload_sha256`/`content_sha256` 校验、分片文件缓存与自动更新。 |
-| `dictionary.js` | 12,448 B | 单一 Base64 字符串。v10 pack 的 gzip 为 9,309 B，包含 12,412 个 Base64 字符。 |
+`tools/build_mp_sdk.sh` 用 Terser 5.39.0 将 `dev/*.src.js` 构建为两个运行期文件，并打印文件大小。可向脚本传入本地 Terser CLI 的路径。小程序包只需表中的四个文件。
 
-交付开发材料不进小程序包：`vectors.json` 54,743 B，示例 `demo.js` 689 B、`demo.wxml` 387 B、`demo.wxss` 505 B，构建脚本 `tools/build_mp_dictionary.py` 10,926 B。
+`dictionary.js` 由构建脚本生成。它保存完整目录历史，按 `pool_table`、`bg_table` 和目录本地引用组织，整体经过 JSON 序列化、gzip 压缩与 Base64 编码。加载时复核 pack 的 `payload_sha256`，展开时复核对应目录的 `content_sha256`。当前 SDK 仅支持空 priors。
 
-`dictionary.js` 由构建脚本生成，不手工维护。它保存完整 catalog 历史，按 `pool_table`、`bg_table` 与 catalog 本地引用组织，整体 `JSON.stringify -> gzip -> Base64`。加载时复核 pack 的 `payload_sha256`，展开时复核对应 catalog 的 `content_sha256`；priors 只能为空，非空会拒绝。
+SDK 解码时逐次核对 RangeCoder 归一化输出和结尾字节，并验证抽数字母表的分支选择。开发检查使用仓库中的冻结向量和 Python 参考实现。
+
+```sh
+node sdk/miniprogram/dev/check_vectors.js
+node sdk/miniprogram/dev/check_catalog_store.js
+python tools/make_cross_cases.py cases.json --count 250
+node sdk/miniprogram/dev/run_cases.js cases.json
+```
 
 ## 更新与缓存
 
-仅使用随包目录时，直接调用 `ready()`。接入方拥有可用的 MP pack 地址后，
-可传入 `ready({updateUrl, autoUpdate: true})`。仓库当前未提供已发布的 MP pack
-更新地址。
+仅使用随包目录时直接调用 `ready()`。启用远程更新需调用 `ready({updateUrl, verifySignature, autoUpdate: true})`。当前仓库未提供远程 MP pack 地址。
 
-`updateUrl` 由接入方配置。更新源必须返回 gzip 后 Base64 C2 MP pack 的原始文本，而不是 `dictionary.js` 的 CommonJS 源码，也不是签名原子字典 JSON。`verifySignature(pack)` 是可选钩子，默认返回 `true`；提供时必须返回或 resolve 为 `true`。冷启动的 `autoUpdate: true` 只触发一次，下载或校验失败时静默继续使用已有内容。
+`updateUrl` 必须使用 HTTPS，服务返回 gzip 后 Base64 C2 MP pack 的原始文本。`verifySignature(pack, input, source)` 由接入方提供，使用该发布源信任的身份验签，返回或 resolve 为 `true` 才会接收更新与持久缓存。`source` 为 `refresh` 或 `persisted`。内置包通过摘要验证，`signatureVerified` 为 `false`。同版本必须具有相同内容，更新须保留已接受的目录 ID 和摘要。
 
-catalog 路由顺序为内置 pack、`wx.env.USER_DATA_PATH` 下持久分片、刷新、`UNKNOWN_CATALOG`。缓存只使用 `wx.getFileSystemManager()` 的 `manifest.json` 与 `dictionary.N.txt`，不使用 `wx.setStorage`。
+目录按内置、持久缓存、远程的顺序查找，找不到时拒绝 Promise，错误码为 `UNKNOWN_CATALOG`。缓存使用 `wx.getFileSystemManager()` 在用户数据目录保存两套分片，每次先写非活跃一套的分片再写提交清单。下次启动会验签并核对清单和摘要，写入中断时可读取之前提交的一套。一次自动刷新失败后可再次调用 `ready({autoUpdate: true})`。启用自动更新时，将发布源使用的域名配置到小程序请求白名单。
 
-启用自动更新时，需要把实际更新源涉及的域名加入小程序 request 合法域名。Gitee 当前 `main` 路径会从 `gitee.com` 跳转到 `raw.giteeusercontent.com`，两个域名都需要加入；若换成不跳转的 HTTPS 静态源，只需加入该源的实际域名。当前公开的 `YKAC1Dictionary.json` 是签名原子字典 JSON，不是本 SDK 的 refresh pack，不能直接填作 `updateUrl`。
-
-## 初始目录接入验证
-
-以下记录来自目录 1 的初始接入。
-
-1. 向量逐字节：PASS。`vectors.json` 含五份样本和一条真码；五份 canonical JSON 均严格相等。真码解出 335 行、`JSON.stringify` 后 9,714 B，`inspect` 为 format 1/catalog 1。
-2. 兜底字典可逆：PASS。`dictionary.js` 展开后与 `data/YKACompactCatalog.json` 严格相等，catalog 1 为 209 个普通池和 126 个背景。
-3. 多版本容量：PASS。16/48/150 个合成版本均按 oracle 重算各自 `content_sha256`，再由 SDK 实际展开并复核 pack `payload_sha256`；`dictionary.js` 分别为 12,592 B、15,200 B、22,876 B，对应 gzip 为 9,416 B、11,372 B、17,128 B。
-4. 分片缓存：PASS。host fake `wx.getFileSystemManager()` 覆盖 builtin 命中、persisted 分片命中、refresh 写回和 `UNKNOWN_CATALOG` 拒绝四条路径；另以延迟 `mkdir` 与既有目录的 `EEXIST` 回调复核刷新写回。
-5. Gitee 直连：PARTIAL。主机实测 `https://gitee.com/yuzeis/yka/raw/main/config/YKAC1Dictionary.json` 为 `302 -> raw.giteeusercontent.com -> 200`；`master` 同路径为 `404`。该响应是签名原子字典 JSON，不能直接供本 SDK refresh。未找到微信开发者工具的标准安装路径或卸载注册信息，故未把主机 HTTP 结果冒充为 `wx.request` 运行证明。备选是发布 gzip+Base64 C2 MP pack 到不重定向的 HTTPS 静态源。
-6. 代码包 `readFileSync` 二进制：BLOCKED。没有微信开发者工具/运行时，不能证明代码包内路径的真实 `wx.getFileSystemManager().readFileSync` 行为；SDK 保留 Base64 路径，不依赖此优化。
-
-内置 dictionary 的离线解码没有产品交付阻塞。运行时自动更新的真实阻塞是尚无已发布的 gzip+Base64 C2 MP pack 更新源；其后还需配置该源的 request 白名单。第 5、6 项的真实微信运行时结论另受本机缺少开发者工具阻塞。
+仓库验收使用 Node 和本地 `wx` 模拟。正式接入前还需在目标微信运行时核验 HTTPS 和文件系统。

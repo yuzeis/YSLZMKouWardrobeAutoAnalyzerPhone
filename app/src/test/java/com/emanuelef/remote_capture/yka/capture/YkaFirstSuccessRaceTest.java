@@ -3,7 +3,9 @@ package com.emanuelef.remote_capture.yka.capture;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -78,6 +80,46 @@ public class YkaFirstSuccessRaceTest {
                     () -> null,
                     () -> null));
         } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test public void preferredAccountConflictVetoesReadyFallback() {
+        ExecutorService executor = YkaFirstSuccessRace.newCandidateExecutor();
+        CountDownLatch fallbackReady = new CountDownLatch(1);
+        try {
+            YkaAutoCaptureProcessor.AccountIdentityFailure failure = Assert.assertThrows(
+                    YkaAutoCaptureProcessor.AccountIdentityFailure.class,
+                    () -> YkaFirstSuccessRace.firstNonNull(executor, () -> {
+                        Assert.assertTrue(fallbackReady.await(1, TimeUnit.SECONDS));
+                        throw new YkaAutoCaptureProcessor.AccountIdentityFailure(false);
+                    }, () -> {
+                        fallbackReady.countDown();
+                        return "built_in";
+                    }));
+            Assert.assertTrue(YkaAutoCaptureProcessor.isAccountIdentityConflicted(failure));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test public void configuredIdentityDecisionCannotBeSkippedAtDeadline() {
+        ExecutorService executor = YkaFirstSuccessRace.newCandidateExecutor();
+        CountDownLatch configuredActive = new CountDownLatch(1);
+        CountDownLatch configuredRelease = new CountDownLatch(1);
+        try {
+            RuntimeException timeout = Assert.assertThrows(RuntimeException.class,
+                    () -> YkaFirstSuccessRace.firstNonNull(executor, () -> {
+                        configuredActive.countDown();
+                        configuredRelease.await();
+                        return "configured";
+                    }, () -> {
+                        Assert.assertTrue(configuredActive.await(1, TimeUnit.SECONDS));
+                        return "built_in";
+                    }, 300, TimeUnit.MILLISECONDS, true));
+            Assert.assertTrue(YkaFirstSuccessRace.isTimeout(timeout));
+        } finally {
+            configuredRelease.countDown();
             executor.shutdownNow();
         }
     }
@@ -284,7 +326,7 @@ public class YkaFirstSuccessRaceTest {
                     largestQueue <= 2);
 
             releaseSlowPreferred.countDown();
-            Assert.assertTrue(slowPreferredStopped.await(1, TimeUnit.SECONDS));
+            awaitCandidateWorkers(executor);
             Assert.assertEquals("configuration-recovered",
                     YkaFirstSuccessRace.firstNonNull(executor,
                             () -> "configuration-recovered",
@@ -355,7 +397,7 @@ public class YkaFirstSuccessRaceTest {
                     largestQueue <= 2);
 
             releaseSlowFallback.countDown();
-            Assert.assertTrue(slowFallbackStopped.await(1, TimeUnit.SECONDS));
+            awaitCandidateWorkers(executor);
             Assert.assertEquals("fallback-recovered",
                     YkaFirstSuccessRace.firstNonNull(executor,
                             () -> null,
@@ -376,33 +418,24 @@ public class YkaFirstSuccessRaceTest {
             for(int round = 0; round < 5; round++) {
                 CountDownLatch started = new CountDownLatch(2);
                 CountDownLatch release = new CountDownLatch(1);
-                CountDownLatch stopped = new CountDownLatch(2);
                 try {
-                    YkaFirstSuccessRace.firstNonNull(executor,
-                            () -> awaitReleaseIgnoringInterrupts(
-                                    started, release, stopped),
-                            () -> awaitReleaseIgnoringInterrupts(
-                                    started, release, stopped),
-                            2, TimeUnit.SECONDS);
-                    Assert.fail("expected race timeout");
-                } catch(IllegalStateException expected) {
-                    Assert.assertTrue(YkaFirstSuccessRace.isTimeout(expected));
-                }
-                Assert.assertTrue(started.await(1, TimeUnit.SECONDS));
+                    Callable<String> worker = () -> awaitReleaseIgnoringInterrupts(started, release);
+                    IllegalStateException timeout = Assert.assertThrows(IllegalStateException.class,
+                            () -> YkaFirstSuccessRace.firstNonNull(executor, worker, worker,
+                                    2, TimeUnit.SECONDS));
+                    Assert.assertTrue(YkaFirstSuccessRace.isTimeout(timeout));
+                    Assert.assertTrue(started.await(1, TimeUnit.SECONDS));
 
-                try {
-                    YkaFirstSuccessRace.firstNonNull(executor,
-                            () -> "unused-preferred",
-                            () -> "unused-fallback",
-                            1, TimeUnit.SECONDS);
-                    Assert.fail("expected capacity exhaustion");
-                } catch(IllegalStateException expected) {
-                    Assert.assertTrue(YkaFirstSuccessRace.isCapacityExhausted(expected));
-                    Assert.assertFalse(YkaFirstSuccessRace.isTimeout(expected));
+                    IllegalStateException exhausted = Assert.assertThrows(IllegalStateException.class,
+                            () -> YkaFirstSuccessRace.firstNonNull(executor, () -> "unused-preferred",
+                                    () -> "unused-fallback", 1, TimeUnit.SECONDS));
+                    Assert.assertTrue(YkaFirstSuccessRace.isCapacityExhausted(exhausted));
+                    Assert.assertFalse(YkaFirstSuccessRace.isTimeout(exhausted));
                 } finally {
                     release.countDown();
                 }
-                Assert.assertTrue(stopped.await(1, TimeUnit.SECONDS));
+
+                awaitCandidateWorkers(executor);
             }
 
             Assert.assertEquals("recovered", YkaFirstSuccessRace.firstNonNull(
@@ -414,20 +447,26 @@ public class YkaFirstSuccessRaceTest {
         }
     }
 
+    private static void awaitCandidateWorkers(ExecutorService executor) throws Exception {
+        // A lease releases its slot after the candidate returns. Both pool
+        // threads must reach this barrier before the next race starts.
+        CyclicBarrier workersFinished = new CyclicBarrier(3);
+        Callable<Integer> checkpoint = workersFinished::await;
+        executor.submit(checkpoint);
+        executor.submit(checkpoint);
+        workersFinished.await(2, TimeUnit.SECONDS);
+    }
+
     private static String awaitReleaseIgnoringInterrupts(
-            CountDownLatch started, CountDownLatch release, CountDownLatch stopped) {
+            CountDownLatch started, CountDownLatch release) {
         started.countDown();
-        try {
-            while(true) {
-                try {
-                    release.await();
-                    return "finished";
-                } catch(InterruptedException ignored) {
-                    // Finish-style worker: cancellation is observed but ignored.
-                }
+        while(true) {
+            try {
+                release.await();
+                return "finished";
+            } catch(InterruptedException ignored) {
+                // Finish-style worker: cancellation is observed but ignored.
             }
-        } finally {
-            stopped.countDown();
         }
     }
 }

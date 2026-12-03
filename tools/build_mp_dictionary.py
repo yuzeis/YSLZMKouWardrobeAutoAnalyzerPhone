@@ -13,7 +13,7 @@ source and the release-time size check are recorded here:
     https://registry.npmjs.org/pako/-/pako-3.0.1.tgz
     package/dist/browser/pako_inflate.umd.min.js
     https://unpkg.com/pako@3.0.1/dist/browser/pako_inflate.umd.min.js
-    expected byte length: 32233
+    expected byte length with LF line endings: 32233
 
 No whole-file checksum is generated or printed by this tool.
 """
@@ -40,6 +40,7 @@ PAKO_INFLATE_URL = (
     "https://unpkg.com/pako@3.0.1/dist/browser/pako_inflate.umd.min.js"
 )
 PAKO_INFLATE_BYTES = 32_233
+PAKO_INFLATE_SHA256 = "06369c401bc587bc850690329920acc993d20a752c169b49785b0365b5db3fdf"
 
 
 def compact_json(value: Any) -> bytes:
@@ -208,15 +209,13 @@ def render_module(encoded: str) -> bytes:
     return ("'use strict';\n\nmodule.exports = " + literal + ";\n").encode("ascii")
 
 
-def verify_pako_size(path: Path) -> None:
-    if not path.is_file():
-        raise ValueError(f"pako inflate-only file is missing: {path}")
-    actual = path.stat().st_size
-    if actual != PAKO_INFLATE_BYTES:
-        raise ValueError(
-            "pako inflate-only file has an unexpected size: "
-            f"expected {PAKO_INFLATE_BYTES}, got {actual} ({path})"
-        )
+def verify_pako(path: Path) -> None:
+    try:
+        content = path.read_bytes().replace(b"\r\n", b"\n")
+    except OSError as error:
+        raise ValueError(f"cannot read the pako inflate-only file: {path}") from error
+    if len(content) != PAKO_INFLATE_BYTES or hashlib.sha256(content).hexdigest() != PAKO_INFLATE_SHA256:
+        raise ValueError(f"pako inflate-only file does not match the pinned vendor build: {path}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -250,7 +249,7 @@ def parse_args() -> argparse.Namespace:
         "--pako",
         type=Path,
         default=root / "sdk" / "miniprogram" / "pako_inflate.umd.min.js",
-        help="copied pako_inflate.umd.min.js to size-check",
+        help="copied pako_inflate.umd.min.js to verify against the pinned vendor build",
     )
     parser.add_argument(
         "--no-verify-signature",
@@ -273,7 +272,7 @@ def main() -> int:
         reference_dir,
         not args.no_verify_signature,
     )
-    verify_pako_size(args.pako.resolve())
+    verify_pako(args.pako.resolve())
     pack, pool_count, bg_count = build_pack(dictionary)
     document = compact_json(pack)
     compressed = gzip_deterministic(document)

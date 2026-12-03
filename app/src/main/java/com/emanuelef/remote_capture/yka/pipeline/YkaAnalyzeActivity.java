@@ -5,7 +5,6 @@
  */
 package com.emanuelef.remote_capture.yka.pipeline;
 
-import android.content.ClipData;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -16,16 +15,15 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.core.content.FileProvider;
 import androidx.preference.PreferenceManager;
 
-import com.emanuelef.remote_capture.BuildConfig;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
+import com.emanuelef.remote_capture.yka.export.YkaShareFiles;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -34,8 +32,6 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -46,7 +42,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.UUID;
 
 /** Offline PCAPNG analysis and report handoff for YKAPhone captures. */
 public final class YkaAnalyzeActivity extends AppCompatActivity {
@@ -238,6 +233,8 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                 PreferenceManager.getDefaultSharedPreferences(this));
         try {
             Utils.UriStat stat = Utils.getUriStat(this, uri);
+            // This viewer opens a transient grant or a grant already owned by the app.
+            // The URI can be used again when Android recreates the Activity.
             try(InputStream input = getContentResolver().openInputStream(uri)) {
                 if(input == null)
                     throw new IOException("content provider returned no stream");
@@ -252,20 +249,16 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         } catch(Throwable error) {
             failure = error;
             if(error instanceof OutOfMemoryError) {
-                releasePersistableGrant(uri);
                 postOperationError(R.string.yka_analyze_export_failed, error);
                 return;
             }
             try {
                 report = YkaCaptureAnalyzer.instrumentationUnreadable(error);
             } catch(Throwable reportError) {
-                releasePersistableGrant(uri);
                 postOperationError(R.string.yka_analyze_export_failed, reportError);
                 return;
             }
         }
-        releasePersistableGrant(uri);
-
         final String summary;
         final String status;
         final boolean exportAllowed;
@@ -334,30 +327,13 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         setBusyStatus(R.string.yka_analyze_sharing);
         mWorker.execute(() -> {
             try {
-                File shareDirectory = new File(getCacheDir(), "yka-share");
-                if(!shareDirectory.isDirectory() && !shareDirectory.mkdirs())
-                    throw new IOException("cannot create report share directory");
-                String suffix = System.currentTimeMillis() + "-" + UUID.randomUUID();
-                File reportFile = new File(shareDirectory,
-                        "YKAPhone-analysis-report-" + suffix + ".json");
-                try(FileOutputStream output = new FileOutputStream(reportFile, false)) {
-                    try(Writer writer = new OutputStreamWriter(output, StandardCharsets.UTF_8)) {
-                        REPORT_GSON.toJson(compatibilityMode
-                                ? YkaCompatibilityMode.apply(report, true) : report, writer);
-                        writer.flush();
-                    }
-                }
-                Uri uri = FileProvider.getUriForFile(this,
-                        BuildConfig.APPLICATION_ID + ".fileprovider", reportFile);
+                Uri uri = YkaShareFiles.write(this, "YKAPhone-analysis-report-", ".json",
+                        writer -> REPORT_GSON.toJson(compatibilityMode
+                                ? YkaCompatibilityMode.apply(report, true) : report, writer));
                 postToUi(() -> {
-                    Intent intent = new Intent(Intent.ACTION_SEND);
-                    intent.setType("application/json");
-                    intent.putExtra(Intent.EXTRA_STREAM, uri);
-                    intent.setClipData(ClipData.newRawUri("YKAPhone report", uri));
-                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     restoreStatus();
-                    startActivity(Intent.createChooser(intent,
-                            getString(R.string.yka_analyze_share)));
+                    Utils.startActivity(this, YkaShareFiles.chooser(uri,
+                            "application/json", getString(R.string.yka_analyze_share)));
                 });
             } catch(Throwable error) {
                 postOperationError(R.string.yka_analyze_share_failed, error);
@@ -386,31 +362,17 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                         YkaWechatImport.generateImportCodeFromReport(report,
                                 configBundle.poolCatalogJson(),
                                 compatibilityMode);
-                Intent intent = new Intent(this, YkaExportActivity.class);
-                intent.putExtra(YkaExportActivity.EXTRA_CANONICAL_JSON, result.code);
-                intent.putExtra(YkaExportActivity.EXTRA_SOURCE_NAME, sourceName);
-                intent.putExtra(YkaExportActivity.EXTRA_CONFIG_ID,
-                        configBundle.configId());
-                intent.putExtra(YkaExportActivity.EXTRA_CONFIG_VERSION,
-                        configBundle.configVersion());
-                if(configPair != null) {
-                    intent.putExtra(YkaExportActivity.EXTRA_CONFIG_PAYLOAD_SHA256,
-                            configBundle.signedPayloadSha256());
-                    intent.putExtra(YkaExportActivity.EXTRA_DICTIONARY_ID,
-                            configPair.dictionary().dictionaryId());
-                    intent.putExtra(YkaExportActivity.EXTRA_DICTIONARY_VERSION,
-                            configPair.dictionary().dictionaryVersion());
-                    intent.putExtra(YkaExportActivity.EXTRA_DICTIONARY_PAYLOAD_SHA256,
-                            configPair.dictionary().payloadSha());
-                }
                 JsonObject identity = report.has("account_identity")
                         && report.get("account_identity").isJsonObject()
                         ? report.getAsJsonObject("account_identity") : null;
-                if(identity != null && identity.has("account_id"))
-                    intent.putExtra(YkaExportActivity.EXTRA_ACCOUNT_ID,
-                            identity.get("account_id").getAsString());
-                intent.putStringArrayListExtra(YkaExportActivity.EXTRA_WARNINGS,
-                        new ArrayList<>(result.warnings));
+                String accountId = identity != null && identity.has("account_id")
+                        ? identity.get("account_id").getAsString() : "";
+                Intent intent = YkaExportActivity.createIntent(this, result.code, sourceName,
+                        new ArrayList<>(result.warnings), accountId, configBundle.configId(),
+                        configBundle.configVersion(), configBundle.signedPayloadSha256(),
+                        configPair == null ? "" : configPair.dictionary().dictionaryId(),
+                        configPair == null ? 0 : configPair.dictionary().dictionaryVersion(),
+                        configPair == null ? "" : configPair.dictionary().payloadSha());
                 postToUi(() -> {
                     restoreStatus();
                     mExportButton.setEnabled(true);
@@ -512,15 +474,6 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
             setReportActions(mReport != null,
                     mReport != null && mConfigBundle != null && mReportExportAllowed);
         });
-    }
-
-    private void releasePersistableGrant(Uri uri) {
-        try {
-            getContentResolver().releasePersistableUriPermission(uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch(SecurityException ignored) {
-            // The URI may only have a transient grant, which needs no release.
-        }
     }
 
     private void postToUi(Runnable action) {

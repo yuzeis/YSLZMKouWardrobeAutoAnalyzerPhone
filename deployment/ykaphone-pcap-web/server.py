@@ -14,11 +14,12 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,16 @@ METADATA_FILES = {
     "effective-config": "config/effective.json",
 }
 DISPLAY_TIME_ZONE = ZoneInfo("Asia/Shanghai")
+ALLOWED_ZIP_METHODS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+# Match the collector's hard limits so every normally published artifact can be read.
+MAX_METADATA_BYTES = 16 * 1024 * 1024
+MAX_CAPTURE_BYTES = 112 * 1024 * 1024
+MAX_ANALYSIS_JOBS = 1
+MAX_HTTP_CONNECTIONS = 16
+HTTP_SOCKET_TIMEOUT_SECONDS = 15
+ANALYZE_HEADER = "X-YKAPWEB-Action"
+CACHE_TOOL_OUTPUT_BYTES = 2 * 1024 * 1024
+STREAM_BLOCK_BYTES = 1024 * 1024
 
 
 def utc_now() -> str:
@@ -69,12 +80,20 @@ def human_bytes(value: int | None) -> str:
     return f"{number:.1f} TiB"
 
 
-def read_json(path: Path) -> dict[str, Any]:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return {}
+def parse_json(data: bytes) -> dict[str, Any]:
+    value = json.loads(data.decode("utf-8"))
     return value if isinstance(value, dict) else {}
+
+
+def read_json(path: Path, maximum_bytes: int | None = None) -> dict[str, Any]:
+    try:
+        with path.open("rb") as file:
+            data = file.read() if maximum_bytes is None else file.read(maximum_bytes + 1)
+        if maximum_bytes is not None and len(data) > maximum_bytes:
+            return {}
+        return parse_json(data)
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 @dataclass(frozen=True)
@@ -96,12 +115,63 @@ class CaseRecord:
         }
 
 
-def capture_size(bundle: Path) -> int | None:
+def bounded_member(info: zipfile.ZipInfo, maximum_bytes: int) -> bool:
+    return (not info.is_dir()
+            and info.compress_type in ALLOWED_ZIP_METHODS
+            and 0 <= info.file_size <= maximum_bytes)
+
+
+def loose_metadata(record: CaseRecord, relative: str) -> Path | None:
+    path = record.directory / relative
     try:
-        with zipfile.ZipFile(bundle) as archive:
-            return archive.getinfo("capture.pcapng").file_size
-    except (FileNotFoundError, OSError, KeyError, zipfile.BadZipFile):
-        return None
+        if path.resolve(strict=True) == path and path.is_file() and path.stat().st_size <= MAX_METADATA_BYTES:
+            return path
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def bundle_artifacts(record: CaseRecord) -> tuple[int | None, list[str]]:
+    capture_bytes = None
+    members: dict[str, zipfile.ZipInfo] = {}
+    try:
+        with zipfile.ZipFile(record.bundle) as archive:
+            members = {info.filename: info for info in archive.infolist()}
+    except (OSError, zipfile.BadZipFile):
+        pass
+    capture = members.get("capture.pcapng")
+    if capture is not None and bounded_member(capture, MAX_CAPTURE_BYTES):
+        capture_bytes = capture.file_size
+    metadata = []
+    for name, relative in METADATA_FILES.items():
+        info = members.get(relative)
+        if info is not None:
+            available = bounded_member(info, MAX_METADATA_BYTES)
+        else:
+            available = loose_metadata(record, relative) is not None
+        if available:
+            metadata.append(name)
+    return capture_bytes, sorted(metadata)
+
+
+def read_metadata(record: CaseRecord, name: str) -> dict[str, Any]:
+    relative = METADATA_FILES[name]
+    try:
+        with zipfile.ZipFile(record.bundle) as archive:
+            try:
+                info = archive.getinfo(relative)
+            except KeyError:
+                info = None
+            if info is not None:
+                if not bounded_member(info, MAX_METADATA_BYTES):
+                    return {}
+                with archive.open(info) as source:
+                    data = source.read(MAX_METADATA_BYTES + 1)
+                return parse_json(data) if len(data) <= MAX_METADATA_BYTES else {}
+    except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error):
+        return {}
+    path = loose_metadata(record, relative)
+    return read_json(path, MAX_METADATA_BYTES) if path is not None else {}
 
 
 def _case_record(root: Path, code: str) -> CaseRecord | None:
@@ -113,8 +183,8 @@ def _case_record(root: Path, code: str) -> CaseRecord | None:
         directory = candidate.resolve(strict=True)
         if directory.parent != root:
             return None
-        # Keep case-code matching exact on case-insensitive filesystems.
-        if directory == candidate and directory.name != code:
+        # Keep the published path and code exact, including on Windows.
+        if directory.name != code:
             return None
         bundle = (directory / "bundle.zip").resolve(strict=True)
         if bundle.parent != directory or not bundle.is_file():
@@ -163,7 +233,7 @@ def find_case(code: str) -> CaseRecord | None:
 
 def case_payload(record: CaseRecord) -> dict[str, Any]:
     received_at = record.manifest.get("received_at")
-    capture_bytes = capture_size(record.bundle)
+    capture_bytes, metadata = bundle_artifacts(record)
     return {
         "code": record.code,
         "received_at": received_at,
@@ -176,9 +246,7 @@ def case_payload(record: CaseRecord) -> dict[str, Any]:
         "capture_size": capture_bytes,
         "capture_size_human": human_bytes(capture_bytes),
         "has_capture": capture_bytes is not None,
-        "metadata": sorted(
-            name for name, relative in METADATA_FILES.items() if (record.directory / relative).is_file()
-        ),
+        "metadata": metadata,
     }
 
 
@@ -353,24 +421,30 @@ def atomic_json(path: Path, value: dict[str, Any]) -> None:
 
 def run_tool(arguments: list[str]) -> dict[str, Any]:
     try:
-        completed = subprocess.run(
-            arguments,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            timeout=300,
-            check=False,
-        )
+        with tempfile.TemporaryFile(dir=WORK_ROOT) as output_file:
+            completed = subprocess.run(
+                arguments,
+                stdin=subprocess.DEVNULL,
+                stdout=output_file,
+                stderr=subprocess.STDOUT,
+                timeout=300,
+                check=False,
+            )
+            output_file.seek(0)
+            raw = output_file.read(CACHE_TOOL_OUTPUT_BYTES + 1)
     except FileNotFoundError:
         return {"ok": False, "output": "", "error": arguments[0] + " is not installed"}
     except subprocess.TimeoutExpired:
         return {"ok": False, "output": "", "error": arguments[0] + " timed out"}
-    output = completed.stdout
-    if completed.stderr:
-        output = output + ("\n" if output else "") + completed.stderr
-    return {"ok": completed.returncode == 0, "output": output, "error": "" if completed.returncode == 0 else "exit " + str(completed.returncode)}
+    truncated = len(raw) > CACHE_TOOL_OUTPUT_BYTES
+    if truncated:
+        raw = raw[:CACHE_TOOL_OUTPUT_BYTES].rpartition(b"\n")[0]
+    return {
+        "ok": completed.returncode == 0,
+        "output": raw.decode("utf-8", errors="replace"),
+        "output_truncated": truncated,
+        "error": "" if completed.returncode == 0 else "exit " + str(completed.returncode),
+    }
 
 
 def unique_lines(output: str) -> list[str]:
@@ -386,8 +460,10 @@ def unique_lines(output: str) -> list[str]:
 def extract_capture(record: CaseRecord, destination: Path) -> int:
     with zipfile.ZipFile(record.bundle) as archive:
         info = archive.getinfo("capture.pcapng")
+        if not bounded_member(info, MAX_CAPTURE_BYTES):
+            raise ValueError("capture artifact is unsupported")
         with archive.open(info) as source, destination.open("wb") as target:
-            shutil.copyfileobj(source, target, length=1024 * 1024)
+            shutil.copyfileobj(source, target, length=STREAM_BLOCK_BYTES)
         return info.file_size
 
 
@@ -430,14 +506,15 @@ def analyze_case(record: CaseRecord) -> dict[str, Any]:
 
 
 def start_analysis(record: CaseRecord) -> dict[str, Any]:
-    cached = read_result(record)
-    if cached is not None:
-        return {"state": "completed", "cached": True, "result": cached}
-
     with JOB_LOCK:
         existing = JOBS.get(record.code)
         if existing and existing.get("state") == "running":
             return dict(existing)
+        cached = read_result(record)
+        if cached is not None:
+            return {"state": "completed", "cached": True, "result": cached}
+        if sum(job["state"] == "running" for job in JOBS.values()) >= MAX_ANALYSIS_JOBS:
+            return {"state": "busy", "error": "analysis capacity reached"}
         job = {"state": "running", "started_at": utc_now(), "case_code": record.code}
         JOBS[record.code] = job
 
@@ -451,7 +528,12 @@ def start_analysis(record: CaseRecord) -> dict[str, Any]:
         with JOB_LOCK:
             JOBS[record.code] = final
 
-    threading.Thread(target=worker, name="analysis-" + record.code, daemon=True).start()
+    try:
+        threading.Thread(target=worker, name="analysis-" + record.code, daemon=True).start()
+    except RuntimeError:
+        with JOB_LOCK:
+            JOBS.pop(record.code, None)
+        raise
     return dict(job)
 
 
@@ -540,8 +622,8 @@ function renderPackageNotice(items){
  var isNew=pendingNewCaseCode===latest.code;
  banner.className=isNew?'notice new':'notice';
  banner.textContent=isNew
-  ? '新诊断包已接收，时间：'+esc(latest.received_at_display)+'；当前共 '+items.length+' 个包。'
-  : '已连接，当前共 '+items.length+' 个包；最新接收时间：'+esc(latest.received_at_display)+'。';
+  ? '新诊断包已接收，时间：'+latest.received_at_display+'；当前共 '+items.length+' 个包。'
+  : '已连接，当前共 '+items.length+' 个包；最新接收时间：'+latest.received_at_display+'。';
  if(isNew){document.title='新包已接收 | YKAPhone PCAP Vault';}
  newestCaseCode=latest.code;
 }
@@ -551,7 +633,7 @@ function renderCases(items){
  items.forEach(function(item){
   var tr=document.createElement('tr');
   if(item.code===pendingNewCaseCode){tr.className='new-case';}
-  function cell(text){var td=document.createElement('td');td.textContent=esc(text);tr.appendChild(td);}
+  function cell(text){var td=document.createElement('td');td.textContent=text==null?'':String(text);tr.appendChild(td);}
   cell(item.code);cell(item.received_at_display);cell(item.bundle_size_human);cell(item.capture_size_human);cell(item.archive_sha256);
   var actions=document.createElement('td');var wrap=document.createElement('div');wrap.className='actions';
   wrap.appendChild(makeButton('Open',function(){openCase(item.code);},false));
@@ -583,7 +665,7 @@ async function openCase(code){
  }catch(error){detail.textContent='Case error: '+error.message;}
 }
 async function runAnalysis(code){
- try{await api('/api/cases/'+encodeURIComponent(code)+'/analyze',{method:'POST'});await refreshAnalysis(code);}
+ try{await api('/api/cases/'+encodeURIComponent(code)+'/analyze',{method:'POST',headers:{'X-YKAPWEB-Action':'analyze'}});await refreshAnalysis(code);}
  catch(error){document.getElementById('detail').textContent='Analysis start error: '+error.message;}
 }
 async function refreshAnalysis(code){
@@ -619,7 +701,8 @@ class ApplicationHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             self._deny()
             return False
-        if not hmac.compare_digest(username, USERNAME) or not hmac.compare_digest(password, PASSWORD):
+        if (not hmac.compare_digest(username.encode("utf-8"), USERNAME.encode("utf-8"))
+                or not hmac.compare_digest(password.encode("utf-8"), PASSWORD.encode("utf-8"))):
             self._deny()
             return False
         return True
@@ -653,34 +736,44 @@ class ApplicationHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_file(self, path: Path, content_type: str, filename: str) -> None:
-        stat = path.stat()
+        with path.open("rb") as source:
+            self._send_download(source, os.fstat(source.fileno()).st_size, content_type, filename)
+
+    def _send_download(self, source: BinaryIO, size: int, content_type: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(stat.st_size))
+        self.send_header("Content-Length", str(size))
         self.send_header("Content-Disposition", 'attachment; filename="' + filename + '"')
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        with path.open("rb") as source:
-            shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
+        try:
+            self.end_headers()
+            remaining = size
+            while remaining:
+                block = source.read(min(STREAM_BLOCK_BYTES, remaining))
+                if not block:
+                    self.close_connection = True
+                    return
+                self.wfile.write(block)
+                remaining -= len(block)
+        except (OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error):
+            # Headers may already be on the wire. Close the incomplete response.
+            self.close_connection = True
 
     def _send_capture(self, record: CaseRecord) -> None:
         with zipfile.ZipFile(record.bundle) as archive:
             info = archive.getinfo("capture.pcapng")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/vnd.tcpdump.pcap")
-            self.send_header("Content-Length", str(info.file_size))
-            self.send_header("Content-Disposition", 'attachment; filename="' + record.code + '-capture.pcapng"')
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+            if not bounded_member(info, MAX_CAPTURE_BYTES):
+                raise KeyError("unsupported capture artifact")
             with archive.open(info) as source:
-                shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
+                self._send_download(source, info.file_size, "application/vnd.tcpdump.pcap",
+                                    record.code + "-capture.pcapng")
 
     @staticmethod
     def _segments(path: str) -> list[str]:
         return [unquote(segment) for segment in urlparse(path).path.split("/") if segment]
 
     def _record_from_segments(self, segments: list[str]) -> CaseRecord | None:
-        if len(segments) < 3:
+        if len(segments) < 3 or segments[:2] != ["api", "cases"]:
             return None
         return find_case(segments[2])
 
@@ -715,8 +808,8 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, analysis_payload(record))
                 return
             if len(segments) == 5 and segments[3] == "metadata" and segments[4] in METADATA_FILES:
-                path = record.directory / METADATA_FILES[segments[4]]
-                self._send_json(HTTPStatus.OK, {"case_code": record.code, "metadata": read_json(path)})
+                self._send_json(HTTPStatus.OK, {"case_code": record.code,
+                                               "metadata": read_metadata(record, segments[4])})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
         except (FileNotFoundError, KeyError, zipfile.BadZipFile):
@@ -728,16 +821,23 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
 
     def do_POST(self) -> None:
+        self.close_connection = True
         if not self._authorized():
             return
-        self.close_connection = True
         try:
             segments = self._segments(self.path)
             record = self._record_from_segments(segments)
             if record is None or segments[3:] != ["analyze"]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
                 return
-            self._send_json(HTTPStatus.ACCEPTED, start_analysis(record))
+            # A cross-origin browser cannot set this header without a CORS preflight.
+            if self.headers.get(ANALYZE_HEADER) != "analyze" or self.headers.get(
+                    "Sec-Fetch-Site", "same-origin") not in {"same-origin", "none"}:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "analysis action header required"})
+                return
+            job = start_analysis(record)
+            status = HTTPStatus.SERVICE_UNAVAILABLE if job["state"] == "busy" else HTTPStatus.ACCEPTED
+            self._send_json(status, job)
         except Exception as exc:
             print(utc_now() + " analysis request error " + type(exc).__name__, flush=True)
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "could not start analysis"})
@@ -746,6 +846,31 @@ class ApplicationHandler(BaseHTTPRequestHandler):
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        self.connection_slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+        super().__init__(server_address, handler)
+
+    def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
+        connection, address = super().get_request()
+        connection.settimeout(HTTP_SOCKET_TIMEOUT_SECONDS)
+        return connection, address
+
+    def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
 
 
 def main() -> None:

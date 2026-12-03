@@ -51,6 +51,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
     private AppToggleListener mListener;
     private String mFilter = "";
     private boolean mShowSystemApps = false;
+    private boolean mSingleSelection;
     private List<AppDescriptor> mApps = new ArrayList<>();
     private final List<AppDescriptor> mFilteredApps = new ArrayList<>();
     private @Nullable RecyclerView mRecyclerView;
@@ -172,7 +173,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
         return getApps().get(pos);
     }
 
-    private void handleToggle(int old_pos, boolean checked) {
+    void handleToggle(int old_pos, boolean checked) {
         AppDescriptor app = getItem(old_pos);
         if(app == null)
             return;
@@ -180,6 +181,21 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
 
         if(checked == mCheckedItems.contains(packageName))
             return; // nothing changed
+
+        if(mSingleSelection) {
+            if(checked) {
+                mCheckedItems.clear();
+                mCheckedItems.add(packageName);
+            } else {
+                mCheckedItems.remove(packageName);
+            }
+            refreshFilteredApps();
+            if(checked && mRecyclerView != null)
+                mRecyclerView.scrollToPosition(0);
+            if(mListener != null)
+                mListener.onAppToggled(app, checked);
+            return;
+        }
 
         if(checked)
             mCheckedItems.add(packageName);
@@ -241,7 +257,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
     }
 
     @SuppressLint("NotifyDataSetChanged")
-    private void refreshedFiteredApps() {
+    private void refreshFilteredApps() {
         mFilteredApps.clear();
 
         if(isFiltering()) {
@@ -260,17 +276,17 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
 
     public void setApps(List<AppDescriptor> apps) {
         mApps = apps != null ? apps : new ArrayList<>();
-        refreshedFiteredApps();
+        refreshFilteredApps();
     }
 
     public void setFilter(String text) {
         mFilter = text;
-        refreshedFiteredApps();
+        refreshFilteredApps();
     }
 
     public void setShowSystemApps(boolean show) {
         mShowSystemApps = show;
-        refreshedFiteredApps();
+        refreshFilteredApps();
     }
 
     public void setAppToggleListener(final AppToggleListener listener) {
@@ -278,11 +294,7 @@ public class AppsTogglesAdapter extends RecyclerView.Adapter<AppsTogglesAdapter.
     }
 
     /** Used by YKA's target picker, which intentionally permits one package only. */
-    public void setSingleSelection(String packageName) {
-        if(packageName == null)
-            return;
-        mCheckedItems.clear();
-        mCheckedItems.add(packageName);
-        refreshedFiteredApps();
+    public void setSingleSelectionMode(boolean enabled) {
+        mSingleSelection = enabled;
     }
 }

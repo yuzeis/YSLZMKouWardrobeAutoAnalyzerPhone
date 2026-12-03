@@ -61,6 +61,7 @@ public final class YkaProtocol {
     public static final int MAX_FRAME_SIZE = 64 * 1024 * 1024;
     // A byte ceiling alone does not bound the object count for short or empty frames.
     private static final int MAX_COMPACT_FRAMES = 256 * 1024;
+    private static final int MAX_PROTOBUF_FIELDS = 256 * 1024;
     private static final String FRAME_COUNT_LIMIT_ERROR =
             "compact frame count exceeds limit: " + MAX_COMPACT_FRAMES;
     private static final byte[] EMPTY_FRAME_PAYLOAD = new byte[0];
@@ -682,6 +683,10 @@ public final class YkaProtocol {
     }
 
     public static ProtobufParseResult parseProtobuf(byte[] data) {
+        return parseProtobuf(data, MAX_PROTOBUF_FIELDS);
+    }
+
+    static ProtobufParseResult parseProtobuf(byte[] data, int maxFields) {
         Objects.requireNonNull(data, "data");
         if(data.length > MAX_FRAME_SIZE) {
             throw new ProtocolDecodeException("protobuf input exceeds the 64 MiB limit");
@@ -692,6 +697,9 @@ public final class YkaProtocol {
         try {
             while (position < data.length) {
                 checkInterrupted();
+                if(fields.size() >= maxFields)
+                    throw new ProtocolDecodeException(
+                            "protobuf field count exceeds limit: " + maxFields);
                 varintReadCount++;
                 VarintRead key = readProtobufVarint(data, position);
                 position = key.nextOffset;

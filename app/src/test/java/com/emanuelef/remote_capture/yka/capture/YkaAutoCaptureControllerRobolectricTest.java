@@ -419,7 +419,7 @@ public class YkaAutoCaptureControllerRobolectricTest {
         return constructor.newInstance(new JsonObject(), "{}", "AQAB",
                 Collections.emptyList(), "123456", hash, hash, hash, hash,
                 parserMode, "configuration", analysisSource, "config-id", 1L,
-                hash, "dictionary-id", 1L, hash, 1, hash);
+                hash, "dictionary-id", 1L, hash, 1, 1, hash);
     }
 
     private static final class InputFailureListener implements YkaAutoCaptureController.Listener {

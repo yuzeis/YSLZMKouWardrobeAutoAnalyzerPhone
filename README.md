@@ -15,11 +15,21 @@ https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzer
 3. 点击开始，随后打开或重新进入游戏。
 4. 解析成功后应用会自动断开本地 VPN、恢复游戏网络，并在后台尝试复制原始 JSON；回到 YKAPhone 后会在得到窗口焦点后进行最多 5 次延迟读回校验，仍失败时保留结果并提供“复制导入码”重试。
 
+在侧栏打开「我的资产」，或在导出页点「查看本次资产」，即可离线查看衣柜、卡池、场景、套装、礼包和拍照观测。页面按本次记录标明覆盖范围。礼包页显示可核对的时装部件，拍照页显示本次收到的观测数量。可以在资产页手动更新展示目录。
+
+确认发布后，持有链接的人即可查看快照。可以填写公开备注，访客复制 C2 导入码须另外勾选。更新会覆盖原链接上的内容，链接没有闲置到期日，可以在应用内撤销。旧 IP 创建的链接也可以在升级后管理。侧栏中的爱发电赞助通过外部浏览器打开，所有功能免费。[公开资产站](https://yslzm.nyarot.com/yka/)
+
 设置中的“YKA 兼容模式”默认开启：已捕获到真实衣柜证据时，冲突项采用最后一次成功解析的值，缺失项在导出层填 `0`；账号冲突、目录不兼容或协议不可读仍会拒绝导出。
 
 默认“无转储”只在本机边捕获边解析，成功后断开 VPN，不保留 PCAP。“PCAP 文件”会把所选 Android UID 的原始 PCAPNG 写入 Downloads。“上传到服务器”只在用户另行勾选当次风险告知后启用，会上传完整且不脱敏的 PCAPNG、设备/游戏/配置身份、协议帧、日志和异常；分析成功包还包含原始 canonical JSON 与 C2 Base64 导入码，分析失败包明确记录失败原因且不伪造这两项结果。上传完成后，应用会持久显示服务器分配的 `YKA-...` 名称、大小、时间、剩余次数和 SHA-256，并允许经校验后复制该名称。其中可能含有隐私信息，仅应在需要作者协助时使用。单个上传 ZIP 与未压缩内容均不超过 128 MiB，其中 PCAPNG 最多 112 MiB，其余文件（含清单）合计保留 16 MiB；超限会明确失败而不会静默裁剪诊断证据。客户端未完成会话不再按固定时长清理，但仍受应用私有存储容量上限约束；服务器已接收分片和完成诊断包不设置 24/72 小时自动到期，维护人员仍可按容量、合规或故障处理需要管理数据。用户不能通过 APP、单次码或接口删除服务器数据。
 
 YKAPhone 不读取联系人、短信或相册，也不安装系统 CA；内置 collector CA 只作为本应用 HTTPS 连接的私有信任锚。抓包范围由 Android 的应用 UID 决定，通常只包含明确选择的目标应用，但所选应用与其他包共用 UID 时可能同时包含该 UID 下其他包的流量，程序会在开始时明确提示。远程解析配置会经签名/哈希校验，读取失败不影响内置配置与内容分析。错误日志只保存在本地，只有用户主动点击复制或分享才会离开应用，可用于确定是否卡在 VPN、目标应用、协议帧或导出阶段。
+
+## C2 导入和导出
+
+App 和随仓库提供的小程序 SDK 可以读取格式 1 和格式 2 的 C2 码。App 按已验签字典声明的格式导出。内置字典 v10 使用目录 7，默认写格式 1，已有接收端可以继续使用。若日后签名字典声明格式 2，请先更新接收端。历史结果保留保存时的 C2 码。
+
+可用 Python 参考实现对照格式 2。运行 `python c2.py encode examples/catalog7.json catalog7.b64` 编码合成样例，运行 `python c2.py decode catalog7.b64 decoded.json` 解码。编码时加 `--format 1` 可生成旧格式。字典验签依赖 `cryptography`。[线格式规范](spec/C2-WIRE-SPEC.md) · [小程序接入说明](sdk/miniprogram/dev/README.md)
 
 ## 从源码构建
 
@@ -43,6 +53,8 @@ Windows 下可运行：
 .\gradlew.bat testStandardDebugUnitTest testStandardReleaseUnitTest
 .\gradlew.bat lintStandardRelease assembleStandardRelease
 ```
+
+公开测试使用仓库中的合成数据。发布验收时为单测命令加上 `"-Dyka.integration.requireEvidence=true"`，缺少所需私有历史样本会使测试失败。需要三端逐字节比对时，用 `python tools/make_cross_cases.py cases.json` 生成用例，将同一个文件交给 `node sdk/miniprogram/dev/run_cases.js cases.json`，并为 Gradle 单测加上 `"-Dyka.c2.cases=cases.json"`。
 
 项目仅保留带 uShark 的 `standard` 变体，构建时需要 `PCAPdroid-ushark-bin` 子模块。
 

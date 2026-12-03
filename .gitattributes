@@ -1,0 +1,3 @@
+*.sh text eol=lf
+/sdk/miniprogram/pako_inflate.umd.min.js text eol=lf
+/app/src/main/assets/yka/assets/* text eol=lf

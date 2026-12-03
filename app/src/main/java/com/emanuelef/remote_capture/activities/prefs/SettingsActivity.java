@@ -28,15 +28,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.LocaleList;
 import android.provider.Settings;
-import android.system.Os;
-import android.system.OsConstants;
 import android.text.InputType;
 import android.util.AttributeSet;
 import android.view.View;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.appcompat.app.AlertDialog;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -48,29 +45,19 @@ import androidx.preference.EditTextPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceManager;
-import androidx.preference.SwitchPreference;
 
-import com.emanuelef.remote_capture.Billing;
 import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.PCAPdroid;
 import com.emanuelef.remote_capture.Utils;
-import com.emanuelef.remote_capture.MitmAddon;
-import com.emanuelef.remote_capture.VpnReconnectService;
 import com.emanuelef.remote_capture.activities.BaseActivity;
 import com.emanuelef.remote_capture.activities.MainActivity;
-import com.emanuelef.remote_capture.activities.MitmSetupWizard;
 import com.emanuelef.remote_capture.fragments.prefs.DnsSettings;
 import com.emanuelef.remote_capture.fragments.prefs.GeoipSettings;
-import com.emanuelef.remote_capture.fragments.prefs.Socks5Settings;
 import com.emanuelef.remote_capture.interfaces.FragmentViewCreatedListener;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.upload.YkaCollectorEndpoint;
 import com.emanuelef.remote_capture.R;
 
-import java.net.NetworkInterface;
-import java.net.SocketException;
-import java.util.ArrayList;
-import java.util.Enumeration;
 import java.util.Locale;
 
 public class SettingsActivity extends BaseActivity implements PreferenceFragmentCompat.OnPreferenceStartFragmentCallback,
@@ -129,9 +116,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
         } else if(prefKey.equals("dns_settings")) {
             targetFragment = new DnsSettings();
             setTitle(R.string.dns_servers);
-        } else if(prefKey.equals("socks5_settings")) {
-            targetFragment = new Socks5Settings();
-            setTitle(R.string.socks5_proxy);
         }
 
         if(targetFragment != null) {
@@ -181,41 +165,12 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
     }
 
     public static class SettingsFragment extends PreferenceFragmentCompat {
-        private SwitchPreference mTlsDecryption;
-        private SwitchPreference mFullPayloadEnabled;
-        private SwitchPreference mRootCaptureEnabled;
-        private SwitchPreference mAutoBlockPrivateDNS;
-        private EditTextPreference mMitmproxyOpts;
-        private DropDownPreference mIpMode;
-        private DropDownPreference mCapInterface;
-        private DropDownPreference mBlockQuic;
-        private Preference mVpnExceptions;
-        private Preference mSocks5Settings;
-        private Preference mDnsSettings;
-        private Preference mPortMapping;
-        private Preference mMitmWizard;
-        private SwitchPreference mMalwareDetectionEnabled;
-        private SwitchPreference mPcapngEnabled;
-        private SwitchPreference mRestartOnDisconnect;
-        private Billing mIab;
-        private boolean mHasStartedMitmWizard;
-        private boolean mRootDecryptionNoticeShown = false;
-
         @Override
         public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
             setPreferencesFromResource(R.xml.root_preferences, rootKey);
-            mIab = Billing.newInstance(requireContext());
-
             setupExporterPrefs();
-            setupHttpServerPrefs();
-            setupTrafficInspectionPrefs();
-            setupCapturePrefs();
-            setupSecurityPrefs();
+            setupVpnExceptionsPref();
             setupOtherPrefs();
-
-            socks5ProxyHideShow(mTlsDecryption.isChecked(), rootCaptureEnabled());
-            mBlockQuic.setVisible(!rootCaptureEnabled());
-            rootCaptureHideShow(rootCaptureEnabled());
 
             Intent intent = requireActivity().getIntent();
             if(intent != null) {
@@ -238,18 +193,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
             });
         }
 
-        @Override
-        public void onResume() {
-            super.onResume();
-
-            if(mHasStartedMitmWizard && !MitmAddon.needsSetup(requireContext())) {
-                Log.d(TAG, "mitm setup complete, enabling");
-                mTlsDecryption.setChecked(true);
-                mFullPayloadEnabled.setChecked(true);
-            }
-            mHasStartedMitmWizard = false;
-        }
-
         private @NonNull <T extends Preference> T requirePreference(String key) {
             T pref = findPreference(key);
             if(pref == null)
@@ -257,202 +200,45 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
             return pref;
         }
 
-        @SuppressWarnings("deprecation")
         private void setupExporterPrefs() {
-            DropDownPreference mYkaRemoteCollectorRoute = requirePreference(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE);
-            /* Collector IP validation */
-            EditTextPreference mRemoteCollectorIp = requirePreference(Prefs.PREF_COLLECTOR_IP_KEY);
-            mRemoteCollectorIp.setOnPreferenceChangeListener((preference, newValue) -> {
-                boolean valid = YkaCollectorEndpoint.isValidHostname(newValue.toString());
-                if(!valid)
-                    return false;
-                return PreferenceManager.getDefaultSharedPreferences(requireContext()).edit()
-                        .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
-                                Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
-                        .putString(Prefs.PREF_COLLECTOR_IP_KEY,
-                                newValue.toString().trim())
-                        .commit();
+            DropDownPreference routePref = requirePreference(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE);
+            EditTextPreference hostPref = requirePreference(Prefs.PREF_COLLECTOR_IP_KEY);
+            EditTextPreference portPref = requirePreference(Prefs.PREF_COLLECTOR_PORT_KEY);
+            hostPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                String host = newValue.toString().trim();
+                if(YkaCollectorEndpoint.isValidHostname(host))
+                    hostPref.setText(host);
+                // setText has already saved the normalized value and updated the summary.
+                return false;
+            });
+            portPref.setOnBindEditTextListener(editText -> editText.setInputType(InputType.TYPE_CLASS_NUMBER));
+            portPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                String port = newValue.toString().trim();
+                if(Utils.validatePort(port))
+                    portPref.setText(port);
+                return false;
             });
 
-            /* Collector port validation */
-            EditTextPreference mRemoteCollectorPort = requirePreference(Prefs.PREF_COLLECTOR_PORT_KEY);
-            mRemoteCollectorPort.setOnBindEditTextListener(editText -> editText.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED));
-            mRemoteCollectorPort.setOnPreferenceChangeListener((preference, newValue) -> {
-                boolean valid = Utils.validatePort(newValue.toString());
-                if(!valid)
-                    return false;
-                return PreferenceManager.getDefaultSharedPreferences(requireContext()).edit()
-                        .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE,
-                                Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL)
-                        .putString(Prefs.PREF_COLLECTOR_PORT_KEY,
-                                newValue.toString().trim())
-                        .commit();
-            });
-
-            String currentRoute = Prefs.resolveYkaRemoteCollector(
-                    PreferenceManager.getDefaultSharedPreferences(requireContext())).route;
-            boolean manual = Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(currentRoute);
-            mRemoteCollectorIp.setVisible(manual);
-            mRemoteCollectorPort.setVisible(manual);
-            mYkaRemoteCollectorRoute.setOnPreferenceChangeListener((preference, newValue) -> {
+            boolean manual = Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(routePref.getValue());
+            hostPref.setVisible(manual);
+            portPref.setVisible(manual);
+            routePref.setOnPreferenceChangeListener((preference, newValue) -> {
                 String route = newValue.toString();
-                if(Prefs.getYkaRemoteCollectorHost(route) == null
-                        && !Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route))
+                boolean custom = Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route);
+                if(!custom && Prefs.getYkaRemoteCollectorHost(route) == null)
                     return false;
-                boolean saved = PreferenceManager.getDefaultSharedPreferences(requireContext())
-                        .edit()
-                        .putString(Prefs.PREF_YKA_REMOTE_COLLECTOR_ROUTE, route)
-                        .commit();
-                if(saved) {
-                    boolean showManualEndpoint =
-                            Prefs.YKA_REMOTE_COLLECTOR_ROUTE_MANUAL.equals(route);
-                    mRemoteCollectorIp.setVisible(showManualEndpoint);
-                    mRemoteCollectorPort.setVisible(showManualEndpoint);
-                }
-                return saved;
-            });
-        }
-
-        private void setupHttpServerPrefs() {
-            /* HTTP Server port validation */
-            EditTextPreference mHttpServerPort = requirePreference(Prefs.PREF_HTTP_SERVER_PORT);
-            mHttpServerPort.setOnPreferenceChangeListener((preference, newValue) -> Utils.validatePort(newValue.toString()));
-        }
-
-        private boolean rootCaptureEnabled() {
-            return Utils.isRootAvailable() && mRootCaptureEnabled.isChecked();
-        }
-
-        private boolean isPcapngEnabled() {
-            return mIab.isPurchased(Billing.PCAPNG_SKU) && mPcapngEnabled.isChecked();
-        }
-
-        private void refreshInterfaces() {
-            ArrayList<String> labels = new ArrayList<>();
-            ArrayList<String> values = new ArrayList<>();
-
-            labels.add(getString(R.string.internet));
-            values.add("@inet");
-            labels.add(getString(R.string.all_interfaces));
-            values.add("any");
-
-            try {
-                Enumeration<NetworkInterface> ifaces = Utils.getNetworkInterfaces();
-
-                while (ifaces.hasMoreElements()) {
-                    NetworkInterface iface = ifaces.nextElement();
-                    if(!iface.isUp())
-                        continue;
-
-                    String name = iface.getName();
-                    labels.add(name);
-                    values.add(name);
-                }
-            } catch (SocketException e) {
-                e.printStackTrace();
-            }
-
-            mCapInterface.setEntryValues(values.toArray(new String[0]));
-            mCapInterface.setEntries(labels.toArray(new String[0]));
-        }
-
-        private void setupCapturePrefs() {
-            mCapInterface = requirePreference(Prefs.PREF_CAPTURE_INTERFACE);
-            refreshInterfaces();
-
-            mRootCaptureEnabled = requirePreference(Prefs.PREF_ROOT_CAPTURE);
-            if(Utils.isRootAvailable()) {
-                mRootCaptureEnabled.setOnPreferenceChangeListener((preference, newValue) -> {
-                    rootCaptureHideShow((Boolean) newValue);
-                    return checkDecrpytionWithRoot((Boolean) newValue, mTlsDecryption.isChecked());
-                });
-            } else
-                mRootCaptureEnabled.setVisible(false);
-
-            mRestartOnDisconnect = requirePreference(Prefs.PREF_RESTART_ON_DISCONNECT);
-            mRestartOnDisconnect.setVisible(VpnReconnectService.isAvailable());
-
-            mDnsSettings = requirePreference("dns_settings");;
-            mVpnExceptions = requirePreference(Prefs.PREF_VPN_EXCEPTIONS);
-            mVpnExceptions.setOnPreferenceClickListener(preference -> {
-                Intent intent = new Intent(requireContext(), VpnExemptionsActivity.class);
-                startActivity(intent);
+                hostPref.setVisible(custom);
+                portPref.setVisible(custom);
                 return true;
             });
         }
 
-        private void setupSecurityPrefs() {
-            mMalwareDetectionEnabled = requirePreference(Prefs.PREF_MALWARE_DETECTION);
-
-            if(!mIab.isAvailable(Billing.MALWARE_DETECTION_SKU)) {
-                getPreferenceScreen().removePreference(requirePreference("security"));
-                return;
-            }
-
-            // Billing code here
-        }
-
-        @SuppressWarnings("deprecation")
-        private void setupTrafficInspectionPrefs() {
-            mAutoBlockPrivateDNS = requirePreference("auto_block_private_dns");
-
-            mTlsDecryption = requirePreference(Prefs.PREF_TLS_DECRYPTION_KEY);
-            mTlsDecryption.setOnPreferenceChangeListener((preference, newValue) -> {
-                boolean enabled = (boolean) newValue;
-                Context ctx = requireContext();
-
-                if (enabled && (Os.sysconf(OsConstants._SC_PAGE_SIZE) == 16384)) {
-                    Utils.showToastLong(ctx, R.string.tls_decryption_not_supported_16KB);
-                    return false;
-                }
-
-                if(!checkDecrpytionWithRoot(rootCaptureEnabled(), (boolean) newValue))
-                    return false;
-
-                if(enabled && MitmAddon.needsSetup(ctx)) {
-                    mHasStartedMitmWizard = true;
-                    Intent intent = new Intent(ctx, MitmSetupWizard.class);
-                    startActivity(intent);
-                    return false;
-                }
-
-                mMitmWizard.setVisible((boolean) newValue);
-                mMitmproxyOpts.setVisible((boolean) newValue);
-                socks5ProxyHideShow((boolean) newValue, rootCaptureEnabled());
+        private void setupVpnExceptionsPref() {
+            Preference vpnExceptions = requirePreference(Prefs.PREF_VPN_EXCEPTIONS);
+            vpnExceptions.setOnPreferenceClickListener(preference -> {
+                startActivity(new Intent(requireContext(), VpnExemptionsActivity.class));
                 return true;
             });
-
-            mPcapngEnabled = requirePreference("pcapng_format");
-
-            if(mIab.isAvailable(Billing.PCAPNG_SKU)) {
-                mPcapngEnabled.setOnPreferenceClickListener((preference -> {
-                    // Billing code here
-
-                    return false;
-                }));
-                if(!mIab.isPurchased(Billing.PCAPNG_SKU))
-                    mPcapngEnabled.setChecked(false);
-            } else
-                mPcapngEnabled.setVisible(false);
-
-            mFullPayloadEnabled = requirePreference(Prefs.PREF_FULL_PAYLOAD);
-            mBlockQuic = requirePreference(Prefs.PREF_BLOCK_QUIC);
-            mMitmproxyOpts = requirePreference(Prefs.PREF_MITMPROXY_OPTS);
-            mMitmproxyOpts.setVisible(mTlsDecryption.isChecked());
-            mMitmWizard = requirePreference("mitm_setup_wizard");
-            mMitmWizard.setVisible(mTlsDecryption.isChecked());
-            mMitmWizard.setOnPreferenceClickListener(preference -> {
-                mHasStartedMitmWizard = true;
-                Intent intent = new Intent(requireContext(), MitmSetupWizard.class);
-                startActivity(intent);
-                return true;
-            });
-
-            mSocks5Settings = requirePreference("socks5_settings");
-        }
-
-        private void socks5ProxyHideShow(boolean tlsDecryption, boolean rootEnabled) {
-            mSocks5Settings.setVisible(!tlsDecryption && !rootEnabled);
         }
 
         private void setupAppLanguagePref() {
@@ -521,14 +307,12 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
         private void setupOtherPrefs() {
             setupAppLanguagePref();
 
-            mPortMapping = requirePreference(Prefs.PREF_PORT_MAPPING);
-            mPortMapping.setOnPreferenceClickListener(preference -> {
+            Preference portMapping = requirePreference(Prefs.PREF_PORT_MAPPING);
+            portMapping.setOnPreferenceClickListener(preference -> {
                 Intent intent = new Intent(requireContext(), PortMapActivity.class);
                 startActivity(intent);
                 return true;
             });
-
-            mIpMode = requirePreference(Prefs.PREF_IP_MODE);
 
             Preference ctrlPerm = requirePreference("control_permissions");
             ctrlPerm.setOnPreferenceClickListener(preference -> {
@@ -536,44 +320,6 @@ public class SettingsActivity extends BaseActivity implements PreferenceFragment
                 startActivity(intent);
                 return true;
             });
-        }
-
-        private void rootCaptureHideShow(boolean enabled) {
-            if(enabled) {
-                mAutoBlockPrivateDNS.setVisible(false);
-                mBlockQuic.setVisible(false);
-                mSocks5Settings.setVisible(false);
-            } else {
-                mAutoBlockPrivateDNS.setVisible(true);
-                mBlockQuic.setVisible(true);
-                socks5ProxyHideShow(mTlsDecryption.isChecked(), false);
-            }
-
-            if (VpnReconnectService.isAvailable())
-                mRestartOnDisconnect.setVisible(!enabled);
-
-            mIpMode.setVisible(!enabled);
-            mCapInterface.setVisible(enabled);
-            mVpnExceptions.setVisible(!enabled);
-            mDnsSettings.setVisible(!enabled);
-            mPortMapping.setVisible(!enabled);
-        }
-
-        private boolean checkDecrpytionWithRoot(boolean rootEnabled, boolean tlsDecryption) {
-            if(mRootDecryptionNoticeShown || !rootEnabled || !tlsDecryption)
-                return true;
-
-            new AlertDialog.Builder(requireContext())
-                    .setMessage(R.string.tls_decryption_with_root_msg)
-                    .setPositiveButton(R.string.ok, (dialog, whichButton) -> {
-                        mRootCaptureEnabled.setChecked(true);
-                        mTlsDecryption.setChecked(true);
-
-                        mRootDecryptionNoticeShown = true;
-                    })
-                    .show();
-
-            return false;
         }
     }
 }

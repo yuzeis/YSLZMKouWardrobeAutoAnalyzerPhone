@@ -15,8 +15,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 try:
+    from yka_c2 import wire_header
     from yka_c2_codec import CodecError, load_catalog
 except ImportError:  # pragma: no cover
+    from .yka_c2 import wire_header
     from .yka_c2_codec import CodecError, load_catalog
 
 
@@ -58,6 +60,9 @@ WIRE_CONTRACT = {
     "transport": ["base64"],
 }
 FORMAT_VERSIONS = [{"version": 1, "profile": "C1-D3-AC-v1"}]
+# A dictionary signed after format 2 may list it as well.  Both lists are
+# accepted; the codec decodes formats 1 and 2 whichever list is present.
+FORMAT_VERSIONS_WITH_2 = FORMAT_VERSIONS + [{"version": 2, "profile": "C2-F2-AC-v1"}]
 
 
 class DictionaryError(ValueError):
@@ -186,9 +191,10 @@ def trusted_key(
 def wire_catalog_id(wire: bytes) -> int:
     if not isinstance(wire, bytes) or len(wire) < 3:
         raise DictionaryError("C2 wire is too short")
-    if wire[0] != 1:
-        raise DictionaryError("C2 format version is unsupported")
-    return int.from_bytes(wire[1:3], "big")
+    try:
+        return wire_header(wire)[1]
+    except CodecError as error:
+        raise DictionaryError("C2 wire header is invalid") from error
 
 
 def unsigned_root(root: dict[str, Any]) -> dict[str, Any]:
@@ -329,7 +335,7 @@ def load_dictionary_bytes(document: bytes, trust_document: bytes) -> C2Dictionar
         raise DictionaryError("dictionary payload format is unsupported")
     if payload.get("wire_contract") != WIRE_CONTRACT:
         raise DictionaryError("dictionary wire contract does not match the parser")
-    if payload.get("format_versions") != FORMAT_VERSIONS:
+    if payload.get("format_versions") not in (FORMAT_VERSIONS, FORMAT_VERSIONS_WITH_2):
         raise DictionaryError("dictionary format versions do not match the parser")
     active_catalog_id = _catalog_id(payload.get("active_catalog_id"), "active_catalog_id")
     entries = payload.get("catalogs")
@@ -367,6 +373,7 @@ __all__ = [
     "DICTIONARY_VERSION",
     "DictionaryError",
     "FORMAT_VERSIONS",
+    "FORMAT_VERSIONS_WITH_2",
     "SIGNATURE_ALGORITHM",
     "SIGNATURE_DOMAIN",
     "WIRE_CONTRACT",

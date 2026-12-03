@@ -287,7 +287,10 @@ public class YkaConfigVerifierTest {
         store.saveEtag("\"verified-v3\"");
         Assert.assertEquals("\"verified-v3\"", store.etag());
         store.saveEtag("\"bad\r\ntag\"");
-        Assert.assertEquals("\"verified-v3\"", store.etag());
+        Assert.assertNull(store.etag());
+        store.saveEtag("\"verified-v3\"");
+        store.saveEtag(null);
+        Assert.assertNull(store.etag());
         store.saveEtag("W/\"weak-v3\"");
         Assert.assertEquals("W/\"weak-v3\"", store.etag());
 

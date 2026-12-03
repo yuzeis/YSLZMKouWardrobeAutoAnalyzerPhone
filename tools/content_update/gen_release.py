@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
 sys.path.insert(0, str(HERE))
 import gamecat  # noqa: E402
+from catalog_contract import validate_pool_subset  # noqa: E402
 from tools.build_release_catalog_v3 import parse_lottery_cfg, parse_shot_cfg, parse_shot_unlock_names  # noqa: E402
 
 SCALE, DEFAULT_WIDTH = 1_000_000, 261
@@ -192,9 +193,19 @@ def build_background(raw, name, lock_names, scene_to_cfg, cfg_to_lock, used_scen
             "unavailable_in_installed_version": False}
 
 
-def pick(game, name):
-    out = game / "output" / name
-    return out if out.is_file() else game / "res_base" / name
+def check_batch(out, batch):
+    status_path = out / f"{batch}.exit.txt"
+    if status_path.is_file() and status_path.read_text(encoding="utf-8").strip() != "0":
+        raise SystemExit(f"{batch} failed; see {out / (batch + '.json')}")
+
+
+def pick(game, name, extracted):
+    for folder in ("output", "res_base"):
+        rel = f"{folder}/{name}"
+        path = game / rel
+        if path.is_file() and (extracted is None or rel in extracted):
+            return path
+    raise SystemExit(f"required game table missing in {game}: {name}")
 
 
 def main():
@@ -211,14 +222,27 @@ def main():
     stamp = issued.replace("-", "").replace(":", "")
     assets = args.tree / "app/src/main/assets/yka"
 
-    game = args.d2_game
-    fashion_blob = pick(game, "fashion_essence.bcfg")
-    entries, suites, meta = gamecat.load(fashion_blob.read_bytes(), pick(game, "fashion_suite_essence.bcfg").read_bytes())
-    lottery = parse_lottery_cfg(pick(game, "lottery_cfg.lua"))
-    scene_to_cfg, cfg_to_lock = parse_shot_cfg(pick(game, "shot_cfg.lua"))
-    lock_names = parse_shot_unlock_names(pick(game, "shot_src_unlock_config.bcfg"))
-
+    check_batch(args.d1, "d1")
     d1 = json.loads((args.d1 / "d1.json").read_text(encoding="utf-8"))
+    if d1["mini_program"].get("error"):
+        raise SystemExit("D1 did not produce usable mini-program data")
+
+    game = args.d2_game
+    check_batch(game.parent, "d2")
+    d2_report = game.parent / "d2.json"
+    extracted = None
+    if d2_report.is_file():
+        d2 = json.loads(d2_report.read_text(encoding="utf-8"))
+        if d2.get("missing") or any(p.get("error") for p in d2.get("packs", {}).values()):
+            raise SystemExit(f"D2 did not extract the required data; see {d2_report}")
+        if "extracted" in d2:
+            extracted = set(d2["extracted"])
+    fashion_blob = pick(game, "fashion_essence.bcfg", extracted)
+    entries, suites, meta = gamecat.load(fashion_blob.read_bytes(), pick(game, "fashion_suite_essence.bcfg", extracted).read_bytes())
+    lottery = parse_lottery_cfg(pick(game, "lottery_cfg.lua", extracted))
+    scene_to_cfg, cfg_to_lock = parse_shot_cfg(pick(game, "shot_cfg.lua", extracted))
+    lock_names = parse_shot_unlock_names(pick(game, "shot_src_unlock_config.bcfg", extracted))
+
     rev = int(json.loads((args.d1 / "mp/mp_diff.json").read_text(encoding="utf-8"))["newest_revision"])
     rows = json.loads((args.d1 / ("mp/rev%d/pools.json" % rev)).read_text(encoding="utf-8"))
     app_version = d1["mini_program"]["revisions"].get(str(rev), {}).get("embedded_app_version")
@@ -339,10 +363,10 @@ def main():
     pc = copy.deepcopy(base)
     pc["mini_program"].update({"package_revision": rev,
                                "embedded_app_version": app_version or pc["mini_program"].get("embedded_app_version")})
-    versions = {f.name: re.findall(r"(?:revision|value)='(\d+)'", f.read_text(encoding="utf-8", errors="replace"))
-                for f in (args.d1 / "game").glob("*.xml")}
-    branch = next((int(v) for v in versions.get("version.xml", []) if len(v) >= 5), pc["game_catalog"].get("branch_revision"))
-    resource = next((int(v) for v in versions.get("res_base_version.xml", []) if len(v) >= 5),
+    versions = d1.get("game", {}).get("versions", {})
+    branch = next((int(v) for v in versions.get("version.xml", {}).get("values", []) if len(v) >= 5),
+                  pc["game_catalog"].get("branch_revision"))
+    resource = next((int(v) for v in versions.get("res_base_version.xml", {}).get("values", []) if len(v) >= 5),
                     pc["game_catalog"].get("resource_version"))
     suite_items = sum(len(s["items"]) for s in suites.values())
     pc["game_catalog"] = {"channel": pc["game_catalog"].get("channel", 504), "branch_revision": branch,
@@ -377,7 +401,8 @@ def main():
     src["lottery_cfg"] = {"file": "lottery_cfg.lua", "active_pool_count": len(lottery)}
     src["shot_src_unlock_config"] = {"file": "shot_src_unlock_config.bcfg", "named_lock_count": len(lock_names)}
 
-    grows = bool(included or new_bg or newly_included)
+    compact_background = [{"key": p["key"], "name": p["name"]} for p in bgp]
+    grows = bool(included or newly_included or compact_background != active["background"])
     cfg = copy.deepcopy(config)
     cfg["config_version"] += 1
     cfg["config_id"] = "%s-v%08d" % (stamp, cfg["config_version"])
@@ -392,13 +417,11 @@ def main():
     if grows:
         new_id = max(c["catalog_id"] for c in dictionary["payload"]["catalogs"]) + 1
         by_key = {e["key"]: e for e in active["ordinary"]}
-        by_bg = {e["key"]: e for e in active["background"]}
         cat = copy.deepcopy(active)
         cat["catalog_id"] = new_id
         cat["ordinary"] = [copy.deepcopy(by_key[k]) if k in by_key else compact_entry(new_rows.get(k) or replaced[k])
                            for k in paired + [e["key"] for e in active["ordinary"]] + newly_included + unpaired]
-        cat["background"] = [copy.deepcopy(by_bg[k]) if k in by_bg else {"key": k, "name": new_rows[k]["name"]}
-                             for k in bg_order]
+        cat["background"] = compact_background
         if max(e["n"] for e in cat["ordinary"]) > cat["params"]["max_n"]:
             raise SystemExit("a new pool exceeds max_n %d" % cat["params"]["max_n"])
         cat["content_sha256"] = ""
@@ -410,7 +433,7 @@ def main():
         cfg["compact_catalog"], cfg["compact_registry"] = cat, registry
         dic = copy.deepcopy(dictionary)
         dic["dictionary_version"] += 1
-        dic["dictionary_id"] = "%s-v%08d" % (stamp, dic["dictionary_version"] + 1)
+        dic["dictionary_id"] = "%s-v%08d" % (stamp, dic["dictionary_version"])
         dic["issued_at"] = issued
         dic["payload"]["catalogs"].append(cat)
         dic["payload"]["active_catalog_id"] = new_id
@@ -423,6 +446,7 @@ def main():
                        "catalog_counts": [len(cat["ordinary"]), len(cat["background"])],
                        "REMINDER": "new catalog id %d: update the test pins in README section 6 before building an APK"
                                    % new_id})
+    validate_pool_subset(cfg["pool_catalog"], cfg["compact_catalog"])
     cfg["content_sha256"] = {k: sha(canonical(cfg[k])).upper() for k in
                              ("compatibility_profiles", "compact_catalog", "compact_registry", "pool_catalog")}
     outputs["config.unsigned.json"] = cfg

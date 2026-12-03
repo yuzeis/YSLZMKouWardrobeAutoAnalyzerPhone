@@ -12,7 +12,9 @@ from copy import deepcopy
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT / "tools" / "content_update"))
 
+from catalog_contract import validate_pool_subset
 import yka_c2_codec as codec
 from yka_c2_rc import (
     AdaptiveModel,
@@ -188,23 +190,7 @@ class C2RebaseValidation(unittest.TestCase):
         self.assertEqual(["xmcl5"], [pool["key"] for pool in excluded])
         self.assertTrue(excluded[0]["c2_excluded_reason"].strip())
 
-        def validate(source_value: dict[str, object], compact_value: dict[str, object]) -> None:
-            pools = source_value["pools"]
-            compact_entries = compact_value["ordinary"] + compact_value["background"]
-            compact_keys = [entry["key"] for entry in compact_entries]
-            expected_keys = [pool["key"] for pool in pools
-                             if not pool.get("c2_excluded_reason")]
-            if len(pools) != 368 or len(compact_value["ordinary"]) != 223 \
-                    or len(compact_value["background"]) != 144:
-                raise AssertionError("source/C2 catalog dimensions differ")
-            for pool in pools:
-                reason = pool.get("c2_excluded_reason")
-                if reason is not None and (not isinstance(reason, str) or not reason.strip()):
-                    raise AssertionError("exclusion marker is not a non-empty string")
-            if compact_keys != expected_keys:
-                raise AssertionError("C2 keys are not an ordered source-pool subset")
-
-        validate(source, compact)
+        validate_pool_subset(source, compact)
 
         shuffled = deepcopy(compact)
         shuffled["ordinary"][0], shuffled["ordinary"][1] = (
@@ -220,8 +206,20 @@ class C2RebaseValidation(unittest.TestCase):
                 ("unknown-key", source, unknown),
                 ("missing-exclusion", unmarked, compact)):
             with self.subTest(label=label):
-                with self.assertRaises(AssertionError):
-                    validate(source_value, compact_value)
+                with self.assertRaisesRegex(ValueError, "ordered source-pool subset"):
+                    validate_pool_subset(source_value, compact_value)
+
+    def test_ordered_subset_accepts_smaller_catalog_and_checks_categories(self) -> None:
+        source = {"pools": [
+            {"key": "a"},
+            {"key": "b", "c2_excluded_reason": "no match"},
+            {"key": "c", "pool_type": "background"},
+        ]}
+        compact = {"ordinary": [{"key": "a"}], "background": [{"key": "c"}]}
+        validate_pool_subset(source, compact)
+        with self.assertRaisesRegex(ValueError, "ordered source-pool subset"):
+            validate_pool_subset(source, {"ordinary": compact["ordinary"] + compact["background"],
+                                          "background": []})
 
     def test_verified_suite_main_item_is_suite_member(self) -> None:
         for pool in SOURCE_CATALOG["pools"]:

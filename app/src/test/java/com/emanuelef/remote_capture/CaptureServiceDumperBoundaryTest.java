@@ -1,12 +1,14 @@
 package com.emanuelef.remote_capture;
 
 import android.content.Context;
+import android.net.Uri;
 
 import androidx.preference.PreferenceManager;
 import androidx.test.core.app.ApplicationProvider;
 
 import com.emanuelef.remote_capture.interfaces.PcapDumper;
 import com.emanuelef.remote_capture.model.CaptureSettings;
+import com.emanuelef.remote_capture.pcap_dump.FileDumper;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -14,6 +16,8 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
 import java.io.IOException;
+import java.io.File;
+import java.nio.file.Files;
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -21,6 +25,25 @@ import java.util.concurrent.TimeUnit;
 
 @RunWith(RobolectricTestRunner.class)
 public class CaptureServiceDumperBoundaryTest {
+    @Test public void localFileWritesItsSessionHeaderOnceEvenIfNoPacketsArrive() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        byte[] header = {1, 2, 3};
+        File file = new File(context.getCacheDir(), "capture-output.pcap");
+        FileDumper dumper = new FileDumper(context, Uri.fromFile(file));
+        dumper.startDumper();
+        dumper.setHeader(header);
+        dumper.stopDumper();
+        Assert.assertArrayEquals(header, Files.readAllBytes(file.toPath()));
+
+        FileDumper next = new FileDumper(context, Uri.fromFile(file));
+        next.startDumper();
+        next.setHeader(new byte[] {4, 5});
+        next.dumpData(new byte[] {6});
+        next.dumpData(new byte[] {7});
+        next.stopDumper();
+        Assert.assertArrayEquals(new byte[] {4, 5, 6, 7}, Files.readAllBytes(file.toPath()));
+    }
+
     @Test public void firstTargetNotificationRequiresAnUnseenMatch() {
         Assert.assertTrue(CaptureService.shouldReportFirstTargetPacket(false, true));
         Assert.assertFalse(CaptureService.shouldReportFirstTargetPacket(true, true));

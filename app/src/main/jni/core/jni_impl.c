@@ -756,10 +756,10 @@ Java_com_emanuelef_remote_1capture_CaptureService_setDnsServer(JNIEnv *env, jcla
 /* ******************************************************* */
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_emanuelef_remote_1capture_CaptureService_getPcapHeader(JNIEnv *env, jclass clazz) {
+Java_com_emanuelef_remote_1capture_CaptureService_readNativePcapHeader(JNIEnv *env, jclass clazz) {
     pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
-    if(!pd || !pd->pcap_dump.dumper) {
+    if(!pd || pd->pcap_dump.closing || !pd->pcap_dump.dumper) {
         pd_unlock_runtime();
         log_e("NULL pd/dumper instance");
         return NULL;
@@ -1423,7 +1423,7 @@ Java_com_emanuelef_remote_1capture_CaptureService_dumpMasterSecret(JNIEnv *env, 
 
     pd_lock_runtime();
     pcapdroid_t *pd = global_pd;
-    if(pd && pd->pcap_dump.dumper)
+    if(pd && !pd->pcap_dump.closing && pd->pcap_dump.dumper)
         pcap_dump_secret(pd->pcap_dump.dumper, sec_data, sec_len);
     pd_unlock_runtime();
 

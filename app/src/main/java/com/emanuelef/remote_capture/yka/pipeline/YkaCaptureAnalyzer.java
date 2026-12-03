@@ -45,6 +45,10 @@ public final class YkaCaptureAnalyzer {
     private static final int MAX_UNKNOWN_PORT_PROBE_FLOWS = 32;
     private static final int MAX_UNKNOWN_PORT_PROBE_TOTAL_BYTES = 2 * 1024 * 1024;
     private static final int MAX_DECODE_CACHE_ENTRIES = 8;
+    private static final long MAX_DECODE_CACHE_BYTES = 16L * 1024 * 1024;
+    // Leave room for the largest currently supported single capture and its decoded stream.
+    private static final long MAX_CANDIDATE_DECODE_BYTES =
+            (long)MAX_CAPTURE_BYTES + YkaProtocol.MAX_MPPC_OUTPUT;
     private static final int MAX_BUSINESS_CACHE_ENTRIES = 2;
     private static final int MAX_FRAME_EVIDENCE = 4096;
     private static final int MAX_OPCODE_EVIDENCE = 4096;
@@ -127,6 +131,7 @@ public final class YkaCaptureAnalyzer {
                 new LinkedHashMap<String, DecodedPair>(MAX_DECODE_CACHE_ENTRIES,
                         0.75f, true);
         private int decodeCacheHits;
+        private long decodeCacheBytes;
         private final YkaProtocol.ProtobufParseCache protobufParseCache =
                 new YkaProtocol.ProtobufParseCache();
         /**
@@ -278,10 +283,17 @@ public final class YkaCaptureAnalyzer {
                                 flow.clientConflictBytes)),
                         YkaProtocol.decodeServerStream(stream(flow.connectionIndex,
                                 flow.serverToClient, flow.serverGapBytes,
-                                flow.serverConflictBytes), profile));
-                decodeCache.put(key, decoded);
-                while(decodeCache.size() > MAX_DECODE_CACHE_ENTRIES)
-                    decodeCache.remove(decodeCache.entrySet().iterator().next().getKey());
+                                flow.serverConflictBytes), profile), flow.clientToServer.length);
+                long bytes = decoded.retainedBytes();
+                if(bytes <= MAX_DECODE_CACHE_BYTES) {
+                    decodeCache.put(key, decoded);
+                    decodeCacheBytes += bytes;
+                    while(decodeCache.size() > MAX_DECODE_CACHE_ENTRIES
+                            || decodeCacheBytes > MAX_DECODE_CACHE_BYTES) {
+                        String oldest = decodeCache.keySet().iterator().next();
+                        decodeCacheBytes -= decodeCache.remove(oldest).retainedBytes();
+                    }
+                }
                 return decoded;
             } finally {
                 decodeCacheLock.unlock();
@@ -301,11 +313,17 @@ public final class YkaCaptureAnalyzer {
     private static final class DecodedPair {
         final YkaProtocol.DecodedClientStream client;
         final YkaProtocol.DecodedServerStream server;
+        final int clientBytes;
 
         DecodedPair(YkaProtocol.DecodedClientStream client,
-                    YkaProtocol.DecodedServerStream server) {
+                    YkaProtocol.DecodedServerStream server, int clientBytes) {
             this.client = client;
             this.server = server;
+            this.clientBytes = clientBytes;
+        }
+
+        long retainedBytes() {
+            return (long)clientBytes + server.getPlaintextBytes() + server.getDecompressedBytes();
         }
     }
 
@@ -323,7 +341,7 @@ public final class YkaCaptureAnalyzer {
                         flow.serverConflictBytes));
         if(hasResolvedWardrobeEvidence(plaintext.getFrames(), decoded.client.getFrames(),
                 profile, prepared.protobufParseCache()))
-            return new DecodedPair(decoded.client, plaintext);
+            return new DecodedPair(decoded.client, plaintext, flow.clientToServer.length);
         return decoded;
     }
 
@@ -750,6 +768,7 @@ public final class YkaCaptureAnalyzer {
             addError(decodeErrors, -1, "packet", "packet_skipped", packetError);
         }
         boolean hasIdentityBearingFlow = false;
+        long candidateDecodeBytes = 0;
         Set<Integer> unknownPortProbeFlows = selectUnknownPortProbeFlows(
                 observedFlows, profile);
 
@@ -772,6 +791,9 @@ public final class YkaCaptureAnalyzer {
             if(!isCandidate(observed, client, server, profile,
                     carriesWardrobeEvidence))
                 continue;
+            candidateDecodeBytes += decoded.retainedBytes();
+            if(candidateDecodeBytes > MAX_CANDIDATE_DECODE_BYTES)
+                throw new PcapNgException("combined decoded candidate streams exceed the analysis budget");
             YkaTcpFlow flow = observed;
             JsonObject evidence = new JsonObject();
             evidence.addProperty("stream_id", flow.connectionIndex);
@@ -1049,6 +1071,8 @@ public final class YkaCaptureAnalyzer {
                 checkCancelled();
                 normalizeWardrobeCounts(report);
                 catalogLoaded = true;
+            } catch(CancellationException cancelled) {
+                throw cancelled;
             } catch(RuntimeException error) {
                 addUnavailableCatalogs(report, safeMessage(error));
                 return markInstrumentationUnreadable(report,
@@ -1412,7 +1436,17 @@ public final class YkaCaptureAnalyzer {
             for(YkaProtocol.CompactFrame frame : inferred.serverFrames) {
                 checkCancelled();
                 long typeId = frame.getTypeId();
+                String evidence = frame.getTransport();
+                if(evidence.startsWith("profile_ignored_error:"))
+                    continue;
+                boolean validated = evidence.startsWith("profile:")
+                        || evidence.startsWith("content_fallback:");
                 if(typeId == YkaBusiness.FASHION_INFO) {
+                    if(!validated) {
+                        if(!evidence.startsWith("profile_recovered:"))
+                            terminalCursor = false;
+                        continue;
+                    }
                     wardrobe = true;
                     YkaProtocol.ProtobufParseResult parsed = cache == null
                             ? YkaProtocol.parseProtobuf(frame.getPayload())
@@ -1426,9 +1460,12 @@ public final class YkaCaptureAnalyzer {
                 } else if(typeId == YkaBusiness.PHOTO_INFO) {
                     photoInfo = true;
                 } else if(typeId == YkaBusiness.LUCKYDRAW_OPERATE_RE) {
-                    drawCount = true;
+                    if(!evidence.startsWith("profile_recovered:"))
+                        drawCount = validated;
                 } else if(typeId == YkaBusiness.PHOTO_OPERATE_RE) {
-                    shotUnlocks = true;
+                    if(!evidence.startsWith("profile_operation:")
+                            && !evidence.startsWith("profile_recovered:"))
+                        shotUnlocks = validated;
                 }
             }
             if(!wardrobe)
@@ -1436,6 +1473,9 @@ public final class YkaCaptureAnalyzer {
             for(YkaProtocol.CompactFrame frame : inferred.clientFrames) {
                 checkCancelled();
                 if(frame.getTypeId() != YkaBusiness.FASHION_INFO_ACK)
+                    continue;
+                if(!frame.getTransport().startsWith("profile:")
+                        && !frame.getTransport().startsWith("content_fallback:"))
                     continue;
                 YkaProtocol.ProtobufParseResult parsed = cache == null
                         ? YkaProtocol.parseProtobuf(frame.getPayload())

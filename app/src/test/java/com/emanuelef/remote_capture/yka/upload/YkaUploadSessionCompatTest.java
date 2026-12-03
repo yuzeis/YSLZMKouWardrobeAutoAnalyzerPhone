@@ -25,7 +25,6 @@ import org.robolectric.shadows.ShadowPackageManager;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
-import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -35,6 +34,28 @@ import java.util.HashSet;
 
 @RunWith(RobolectricTestRunner.class)
 public class YkaUploadSessionCompatTest {
+    @Test public void eachDiagnosticFrameOccupiesExactlyOneLine() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaUploadSession session = YkaUploadSession.create(context,
+                "ndjson-session-" + System.nanoTime());
+        try {
+            JsonObject capture = JsonParser.parseString(
+                    "{\"frames\":[{\"id\":1,\"values\":[2,3]},{\"id\":4,\"detail\":\"a\\nb\"}]}")
+                    .getAsJsonObject();
+            session.writeFrames(capture);
+
+            java.util.List<String> lines = Files.readAllLines(
+                    new File(session.directory(), "frames.ndjson").toPath(), StandardCharsets.UTF_8);
+            Assert.assertEquals(2, lines.size());
+            for(int index = 0; index < lines.size(); index++) {
+                Assert.assertEquals(capture.getAsJsonArray("frames").get(index),
+                        JsonParser.parseString(lines.get(index)));
+            }
+        } finally {
+            deleteTree(session.directory());
+        }
+    }
+
     @Test
     public void failedAnalysisSessionKeepsRawEvidenceWithoutInventingAnImportCode()
             throws Exception {

@@ -180,10 +180,11 @@ public final class YkaConfigUpdater {
                 if(source.dictionaryUrl == null || source.dictionaryUrl.isEmpty())
                     throw new IOException("C1 dictionary URL is unavailable");
                 byte[] dictionary = download(source.dictionaryUrl, source);
+                // Discard the previous validator before replacing the committed pair.
+                store.clearEtag();
                 activateDownloadedPair(pairStore, HttpURLConnection.HTTP_OK,
                         document, dictionary);
-                String responseEtag = connection.getHeaderField("ETag");
-                if(responseEtag != null) store.saveEtag(responseEtag);
+                store.saveEtag(connection.getHeaderField("ETag"));
                 return;
             } finally {
                 connection.disconnect();

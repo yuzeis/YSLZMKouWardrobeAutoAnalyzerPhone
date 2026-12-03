@@ -49,6 +49,7 @@ public final class YkaDiagnosticRepository {
     private final Gson gson = new Gson();
     private boolean writeScheduled;
     private Future<?> lastWrite;
+    private volatile boolean persistenceFailed;
 
     public YkaDiagnosticRepository() {
         this(DEFAULT_LIMIT, (File) null, 0L);
@@ -113,6 +114,10 @@ public final class YkaDiagnosticRepository {
         persist();
     }
 
+    boolean persistenceFailed() {
+        return persistenceFailed;
+    }
+
     /** Blocks until every write requested so far has reached the file. */
     void flush() throws Exception {
         Future<?> pending;
@@ -152,11 +157,18 @@ public final class YkaDiagnosticRepository {
                         Thread.currentThread().interrupt();
                     }
                 }
-                writeNow();
+                try {
+                    writeNow();
+                    persistenceFailed = false;
+                } catch (IOException | RuntimeException error) {
+                    persistenceFailed = true;
+                    throw error;
+                }
                 return null;
             });
         } catch (RuntimeException rejected) {
             writeScheduled = false;
+            persistenceFailed = true;
         }
     }
 

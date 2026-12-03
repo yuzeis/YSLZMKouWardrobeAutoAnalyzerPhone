@@ -220,8 +220,8 @@ public final class YkaValueModel {
         long result = 0;
         for(int value : values)
             result += value;
-        if(result > Integer.MAX_VALUE)
-            throw new IllegalArgumentException("value total is too large");
+        if(result > YkaRangeCoder.LIMIT)
+            throw YkaCompactCodec.failure("F11 value model exceeds the RC-1 total");
         return (int)result;
     }
 

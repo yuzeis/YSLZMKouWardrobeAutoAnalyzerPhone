@@ -8,7 +8,7 @@
         <item
             android:id="@+id/yka_assets"
             android:title="@string/yka_assets_title"
-            android:icon="@drawable/ic_text_snippet" />
+            android:icon="@drawable/ic_stacked_bar_chart" />
         <item
             android:id="@+id/yka_export"
             android:title="@string/yka_export_title"
@@ -35,6 +35,10 @@
             android:icon="@drawable/ic_text_snippet" />
     </group>
     <group android:id="@+id/group_social">
+        <item
+            android:id="@+id/action_yka_sponsor"
+            android:title="@string/yka_assets_sponsor"
+            android:icon="@drawable/ic_yka_sponsor" />
         <item
             android:id="@+id/action_about"
             android:title="@string/about"

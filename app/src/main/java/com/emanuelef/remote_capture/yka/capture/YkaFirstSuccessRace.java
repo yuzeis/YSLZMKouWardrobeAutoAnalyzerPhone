@@ -57,8 +57,14 @@ final class YkaFirstSuccessRace {
     static <T> T firstNonNull(ExecutorService executor,
                               Callable<T> first,
                               Callable<T> second) {
+        return firstNonNull(executor, first, second, false);
+    }
+
+    static <T> T firstNonNull(ExecutorService executor,
+                              Callable<T> first,
+                              Callable<T> second, boolean preferredMustFinish) {
         return firstNonNull(executor, first, second,
-                DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS, preferredMustFinish);
     }
 
     static <T> T firstNonNull(ExecutorService executor,
@@ -66,6 +72,15 @@ final class YkaFirstSuccessRace {
                               Callable<T> second,
                               long timeout,
                               TimeUnit timeoutUnit) {
+        return firstNonNull(executor, first, second, timeout, timeoutUnit, false);
+    }
+
+    static <T> T firstNonNull(ExecutorService executor,
+                              Callable<T> first,
+                              Callable<T> second,
+                              long timeout,
+                              TimeUnit timeoutUnit,
+                              boolean preferredMustFinish) {
         if(executor == null || first == null || second == null)
             throw new IllegalArgumentException("race arguments are required");
         if(timeout <= 0 || timeoutUnit == null)
@@ -103,7 +118,8 @@ final class YkaFirstSuccessRace {
         boolean fallbackDone = fallback == null;
         T deferredFallback = null;
         long deadlineNanos = System.nanoTime() + timeoutUnit.toNanos(timeout);
-        long preferenceDeadlineNanos = Math.min(deadlineNanos,
+        long preferenceDeadlineNanos = preferredMustFinish ? deadlineNanos
+                : Math.min(deadlineNanos,
                 System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
                         PREFERRED_PRIORITY_MILLIS));
 
@@ -113,7 +129,7 @@ final class YkaFirstSuccessRace {
                 if(deferredFallback != null && (preferredDone
                         || now >= preferenceDeadlineNanos))
                     return drainPreferredOrFallback(completions, preferred,
-                            deferredFallback);
+                            deferredFallback, preferredMustFinish);
                 long waitDeadline = deferredFallback == null
                         ? deadlineNanos : Math.min(deadlineNanos,
                         preferenceDeadlineNanos);
@@ -121,7 +137,7 @@ final class YkaFirstSuccessRace {
                 if(remainingNanos <= 0) {
                     if(deferredFallback != null)
                         return drainPreferredOrFallback(completions, preferred,
-                                deferredFallback);
+                                deferredFallback, preferredMustFinish);
                     throw new AnalysisRaceTimeoutException();
                 }
 
@@ -130,7 +146,7 @@ final class YkaFirstSuccessRace {
                 if(completed == null) {
                     if(deferredFallback != null)
                         return drainPreferredOrFallback(completions, preferred,
-                                deferredFallback);
+                                deferredFallback, preferredMustFinish);
                     throw new AnalysisRaceTimeoutException();
                 }
                 boolean isPreferred = completed == preferred;
@@ -149,6 +165,7 @@ final class YkaFirstSuccessRace {
                     if(isPreferred) {
                         preferredDone = true;
                         preferredFailure = unwrap(failure);
+                        rejectConflictedIdentity(preferredFailure);
                     } else {
                         fallbackDone = true;
                         fallbackFailure = unwrap(failure);
@@ -169,8 +186,11 @@ final class YkaFirstSuccessRace {
             }
         }
 
-        if(deferredFallback != null)
+        if(deferredFallback != null && (!preferredMustFinish || preferred != null))
             return deferredFallback;
+        if(deferredFallback != null)
+            throw new AnalysisRaceCapacityException(
+                    "configured account identity candidate was unavailable", null);
         Throwable failure = preferredFailure != null ? preferredFailure : fallbackFailure;
         if(failure instanceof RuntimeException)
             throw (RuntimeException)failure;
@@ -184,7 +204,11 @@ final class YkaFirstSuccessRace {
     private static <T> T drainPreferredOrFallback(
             ExecutorCompletionService<T> completions,
             Future<T> preferred,
-            T deferredFallback) {
+            T deferredFallback,
+            boolean preferredMustFinish) throws InterruptedException {
+        if(preferredMustFinish && preferred == null)
+            throw new AnalysisRaceCapacityException(
+                    "configured account identity candidate was unavailable", null);
         // A preferred completion can be queued at the exact priority
         // deadline. Drain the queue before committing to the fallback.
         Future<T> completed;
@@ -195,11 +219,8 @@ final class YkaFirstSuccessRace {
                 T value = completed.get();
                 if(value != null)
                     return value;
-            } catch(ExecutionException | CancellationException ignored) {
-                // Keep the already validated fallback when preferred failed.
-            } catch(InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                return deferredFallback;
+            } catch(ExecutionException | CancellationException failure) {
+                rejectConflictedIdentity(unwrap(failure));
             }
         }
         // FutureTask publishes completion before CompletionService enqueues
@@ -209,15 +230,21 @@ final class YkaFirstSuccessRace {
                 T value = preferred.get(0, TimeUnit.NANOSECONDS);
                 if(value != null)
                     return value;
-            } catch(ExecutionException | CancellationException ignored) {
-                // Keep the already validated fallback when preferred failed.
-            } catch(InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+            } catch(ExecutionException | CancellationException failure) {
+                rejectConflictedIdentity(unwrap(failure));
             } catch(java.util.concurrent.TimeoutException ignored) {
-                // The completion became visible between isDone and get.
+                if(preferredMustFinish)
+                    throw new AnalysisRaceTimeoutException();
             }
+        } else if(preferredMustFinish) {
+            throw new AnalysisRaceTimeoutException();
         }
         return deferredFallback;
+    }
+
+    private static void rejectConflictedIdentity(Throwable failure) {
+        if(YkaAutoCaptureProcessor.isAccountIdentityConflicted(failure))
+            throw (YkaAutoCaptureProcessor.AccountIdentityFailure)failure;
     }
 
     private static Throwable unwrap(Throwable failure) {

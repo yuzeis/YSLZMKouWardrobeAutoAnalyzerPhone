@@ -1047,16 +1047,22 @@ static int check_blacklisted_conn_cb(pcapdroid_t *pd, const zdtun_5tuple_t *tupl
 
 static void stop_pcap_dump(pcapdroid_t *pd, pcap_dump_stop_reason_t reason) {
     pd_lock_runtime();
-    if(!pd || !pd->pcap_dump.dumper) {
+    if(!pd || pd->pcap_dump.closing || !pd->pcap_dump.dumper) {
         pd_unlock_runtime();
         return;
     }
-    if(pcap_max_dump_size_reached(pd->pcap_dump.dumper))
+    pcap_dumper_t *dumper = pd->pcap_dump.dumper;
+    if(pcap_max_dump_size_reached(dumper))
         reason = PCAP_DUMP_STOP_MAX_SIZE;
-    pcap_destroy_dumper(pd->pcap_dump.dumper);
-    pd->pcap_dump.dumper = NULL;
+    pd->pcap_dump.closing = true;
     pd_unlock_runtime();
 
+    /* Final synchronous callbacks may still inspect the dumper's preamble.
+     * Exclude JNI users before flushing, without holding their runtime lock. */
+    pcap_destroy_dumper(dumper);
+    pd_lock_runtime();
+    pd->pcap_dump.dumper = NULL;
+    pd_unlock_runtime();
     if(pd->cb.stop_pcap_dump)
         pd->cb.stop_pcap_dump(pd, reason);
 }
@@ -1304,6 +1310,7 @@ int pd_run(pcapdroid_t *pd) {
 
         log_d("dump_mode: %d - extensions: %u", dump_fmt, dump_extensions);
         pd_lock_runtime();
+        pd->pcap_dump.closing = false;
         pd->pcap_dump.dumper = pcap_new_dumper(dump_fmt, dump_extensions,
                                                pd->pcap_dump.snaplen,
                                                pd->pcap_dump.max_dump_size,

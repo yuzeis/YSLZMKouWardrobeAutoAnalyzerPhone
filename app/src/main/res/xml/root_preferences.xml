@@ -16,17 +16,7 @@
 
 <PreferenceScreen
     xmlns:app="http://schemas.android.com/apk/res-auto"
-    xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
-
-    <PreferenceCategory app:title="@string/http_server" app:iconSpaceReserved="false">
-        <EditTextPreference
-            app:key="http_server_port"
-            app:title="@string/http_server_port"
-            app:defaultValue="8080"
-            app:iconSpaceReserved="false"
-            app:useSimpleSummaryProvider="true" />
-    </PreferenceCategory>
+    xmlns:android="http://schemas.android.com/apk/res/android">
 
     <PreferenceCategory app:title="@string/tcp_udp_exporter" app:iconSpaceReserved="false">
         <DropDownPreference
@@ -54,21 +44,6 @@
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/traffic_inspection" app:iconSpaceReserved="false"  app:key="traffic_inspection">
-        <SwitchPreference
-            android:key="auto_block_private_dns"
-            app:title="@string/block_private_dns"
-            app:summary="@string/block_private_dns_summary"
-            app:iconSpaceReserved="false"
-            app:defaultValue="true" />
-
-        <Preference
-            app:key="dnscrypt_link"
-            app:title="@string/dnscrypt_how_to"
-            app:iconSpaceReserved="false">
-            <intent android:action="android.intent.action.VIEW"
-                android:data="https://emanuele-f.github.io/PCAPdroid/advanced_features#42-doh-support" />
-        </Preference>
-
         <Preference
             android:key="geolocation"
             app:title="@string/geolocation"
@@ -77,98 +52,19 @@
             app:fragment="com.emanuelef.remote_capture.fragments.GeoipSettings" />
 
         <SwitchPreference
-            app:key="tls_decryption"
-            app:title="@string/tls_decryption"
-            app:iconSpaceReserved="false"
-            app:summary="@string/tls_decryption_summary"
-            app:defaultValue="false" />
-
-        <Preference
-            app:key="mitm_setup_wizard"
-            app:title="@string/mitm_setup_wizard"
-            app:summary="@string/mitm_wizard_description"
-            app:iconSpaceReserved="false" />
-
-        <EditTextPreference
-            app:key="mitmproxy_opts"
-            app:title="@string/mitmproxy_opts"
-            app:summary="@string/mitmproxy_opts_description"
-            app:iconSpaceReserved="false"
-            app:useSimpleSummaryProvider="true" />
-
-        <DropDownPreference
-            app:key="block_quic_mode"
-            app:title="@string/block_quick"
-            android:entries="@array/block_quic_labels"
-            android:entryValues="@array/block_quic"
-            app:iconSpaceReserved="false"
-            app:defaultValue="never"
-            app:useSimpleSummaryProvider="true" />
-
-        <SwitchPreference
             app:key="full_payload"
             app:title="@string/full_payload"
             app:iconSpaceReserved="false"
             app:summary="@string/full_payload_summary"
             app:defaultValue="false" />
-
-        <Preference
-            android:key="socks5_settings"
-            app:title="@string/socks5_proxy"
-            app:summary="@string/socks5_summary"
-            app:iconSpaceReserved="false"
-            app:fragment="com.emanuelef.remote_capture.fragments.prefs.Socks5Settings" />
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/capture_prefs" app:iconSpaceReserved="false" >
-        <SwitchPreference
-            app:key="root_capture"
-            app:title="@string/root_capture"
-            app:iconSpaceReserved="false"
-            app:summary="@string/root_capture_summary"
-            app:defaultValue="false" />
-
-        <DropDownPreference
-            app:key="capture_interface"
-            app:title="@string/capture_interface"
-            app:iconSpaceReserved="false"
-            app:useSimpleSummaryProvider="true"
-            app:defaultValue="\@inet" />
-
         <Preference
             android:key="vpn_exceptions"
             app:title="@string/vpn_exemptions"
             app:summary="@string/vpn_exemptions_summary"
             app:iconSpaceReserved="false" />
-
-        <SwitchPreference
-            app:key="restart_on_disconnect"
-            app:title="@string/restart_on_disconnection"
-            app:summary="@string/restart_on_disconnection_summary"
-            app:defaultValue="false"
-            app:iconSpaceReserved="false" />
-
-        <SwitchPreference
-            app:key="pcapng_format"
-            app:title="@string/pcapng_format"
-            app:iconSpaceReserved="false"
-            app:summary="@string/pcapng_format_summary"
-            app:defaultValue="true" />
-
-        <SwitchPreference
-            app:key="dump_extensions"
-            app:title="@string/dump_extensions"
-            app:iconSpaceReserved="false"
-            app:summary="@string/dump_extensions_summary"
-            app:defaultValue="false" />
-
-        <Preference
-            app:key="dump_extensions_how_to"
-            app:title="@string/dump_extensions_how_to"
-            app:iconSpaceReserved="false">
-            <intent android:action="android.intent.action.VIEW"
-                android:data="https://emanuele-f.github.io/PCAPdroid/advanced_features#45-pcapdroid-extensions" />
-        </Preference>
 
         <Preference
             android:key="dns_settings"
@@ -177,23 +73,6 @@
             app:iconSpaceReserved="false"
             app:fragment="com.emanuelef.remote_capture.fragments.prefs.DnsSettings" />
 
-    </PreferenceCategory>
-
-    <PreferenceCategory app:title="@string/security" app:iconSpaceReserved="false" app:key="security">
-        <SwitchPreference
-            app:key="malware_detection"
-            app:title="@string/malware_detection"
-            app:iconSpaceReserved="false"
-            app:summary="@string/malware_detection_summary"
-            app:defaultValue="false" />
-
-        <Preference
-            app:key="malware_detection_docs"
-            app:title="@string/malware_detection_learn_more"
-            app:iconSpaceReserved="false">
-            <intent android:action="android.intent.action.VIEW"
-                android:data="https://emanuele-f.github.io/PCAPdroid/paid_features#51-malware-detection" />
-        </Preference>
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/other_prefs" app:iconSpaceReserved="false" >
@@ -216,15 +95,6 @@
             app:title="@string/port_mapping"
             app:summary="@string/port_mapping_summary"
             app:iconSpaceReserved="false" />
-
-        <DropDownPreference
-            app:key="ip_mode"
-            app:title="@string/ip_mode"
-            android:entries="@array/ip_mode_labels"
-            android:entryValues="@array/ip_mode"
-            app:iconSpaceReserved="false"
-            app:defaultValue="ipv4"
-            app:useSimpleSummaryProvider="true" />
 
         <EditTextPreference
             app:key="filename_prefix"

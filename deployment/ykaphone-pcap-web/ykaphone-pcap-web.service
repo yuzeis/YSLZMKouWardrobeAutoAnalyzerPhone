@@ -1,16 +1,42 @@
 [Unit]
 Description=YKAPhone private PCAP web viewer
-After=network.target
+After=network.target ykaphone-pcap-tls.service
 
 [Service]
 Type=simple
-User=ykapcap
-Group=ykapcap
+User=ykapweb
+Group=ykapweb
+SupplementaryGroups=ykapcap-cases
+Environment=YKAPWEB_CASE_DIR=/run/ykaphone-pcap-web-cases
 EnvironmentFile=/etc/ykaphone-pcap-web.env
 WorkingDirectory=/opt/ykaphone-pcap-web
 ExecStart=/usr/bin/python3 /opt/ykaphone-pcap-web/server.py
 Restart=on-failure
 RestartSec=3
+StateDirectory=ykaphone-pcap-web
+StateDirectoryMode=0700
+UMask=0077
+BindReadOnlyPaths=/var/lib/ykaphone-pcap/cases:/run/ykaphone-pcap-web-cases:norbind
+InaccessiblePaths=-/etc/ykaphone-pcap
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=32
+LimitNOFILE=128
+LimitFSIZE=128M
 
 [Install]
 WantedBy=multi-user.target
