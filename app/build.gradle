@@ -15,8 +15,8 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10702
-        versionName "Ver1.7.0-beta2-Gratwanderung"
+        versionCode 10703
+        versionName "Ver1.7.0-beta3-Gratwanderung"
 
         // only include full translations
         // NOTE: keep in sync with locales_config.xml

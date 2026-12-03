@@ -1,0 +1,23 @@
+[Unit]
+Description=Back up published YKA asset snapshots
+After=yka-assets.service
+
+[Service]
+Type=oneshot
+User=ykaassets
+DynamicUser=yes
+StateDirectory=yka-assets
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/yka-assets.env
+WorkingDirectory=/opt/yka-assets/current
+ExecStart=/usr/bin/python3 -B /opt/yka-assets/current/app.py backup
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/ykaphone-pcap -/var/lib/ykaphone-pcap -/var/lib/ykaphone-pcap-web
+CapabilityBoundingSet=
+MemoryMax=48M
+TasksMax=8

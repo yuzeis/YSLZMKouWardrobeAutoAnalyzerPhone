@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import json
@@ -474,6 +475,133 @@ class CollectorTests(unittest.TestCase):
                                      hashlib.sha256(data).hexdigest(),
                                      {"X-YKA-Install-Token": "t" * 32})
         self.assertEqual(507, raised.exception.status)
+
+    def _upload_complete_archive(self) -> tuple[bytes, str, dict[str, str], dict[str, str]]:
+        data, archive_hash, manifest_hash = self.bundle()
+        upload_id = self.initialize(data, archive_hash, manifest_hash)["upload_id"]
+        body = {"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
+        headers = {"X-YKA-Install-Token": "t" * 32}
+        self.store.put_chunk(upload_id, 0, 0, data, archive_hash, headers)
+        return data, upload_id, body, headers
+
+    def test_finalize_retries_after_root_waterline_recovers(self) -> None:
+        data, upload_id, body, headers = self._upload_complete_archive()
+        self.settings.min_free_bytes = 4096
+        part = self.settings.parts / upload_id
+        with mock.patch.object(collector.shutil, "disk_usage",
+                               return_value=mock.Mock(free=4095)):
+            with self.assertRaisesRegex(collector.ApiError, "disk waterline") as raised:
+                self.store.finalize(upload_id, body, headers)
+        self.assertEqual(507, raised.exception.status)
+        self.assertEqual("uploading", collector.read_json(part / "state.json", {})["status"])
+        self.assertEqual(data, (part / "archive.zip.part").read_bytes())
+        self.assertEqual([], list(self.settings.cases.iterdir()))
+
+        ack = self.store.finalize(upload_id, body, headers)
+        published = self.settings.cases / ack["case_code"] / "bundle.zip"
+        self.assertEqual(data, published.read_bytes())
+        with mock.patch.object(collector.shutil, "disk_usage",
+                               return_value=mock.Mock(free=0)):
+            self.assertEqual(ack, self.store.finalize(upload_id, body, headers))
+
+    def test_finalize_copy_checks_destination_space_and_is_resumable(self) -> None:
+        data, upload_id, body, headers = self._upload_complete_archive()
+        self.settings.min_free_bytes = 4096
+        part = self.settings.parts / upload_id
+
+        def disk_usage(path: Path) -> mock.Mock:
+            if path == self.settings.cases:
+                return mock.Mock(free=self.settings.min_free_bytes + len(data) - 1)
+            self.assertEqual(self.settings.root, path)
+            return mock.Mock(free=1024 * 1024)
+
+        with mock.patch.object(collector.os, "link",
+                               side_effect=OSError(errno.EXDEV, "different filesystem")):
+            with mock.patch.object(collector.shutil, "disk_usage", side_effect=disk_usage):
+                with mock.patch.object(collector.shutil, "copy2") as copy:
+                    with self.assertRaisesRegex(collector.ApiError, "disk waterline") as raised:
+                        self.store.finalize(upload_id, body, headers)
+                    copy.assert_not_called()
+            self.assertEqual(507, raised.exception.status)
+            self.assertEqual("uploading", collector.read_json(part / "state.json", {})["status"])
+            self.assertEqual(data, (part / "archive.zip.part").read_bytes())
+            self.assertEqual([], list(self.settings.cases.iterdir()))
+            ack = self.store.finalize(upload_id, body, headers)
+
+        self.assertEqual(data, (self.settings.cases / ack["case_code"] / "bundle.zip").read_bytes())
+        self.assertFalse(part.exists())
+
+    def test_finalize_rejects_copy_that_would_use_another_upload_reservation(self) -> None:
+        data, upload_id, body, headers = self._upload_complete_archive()
+        self.settings.daily_sessions = 2
+        reservation_size = len(data)
+        other = {"idempotency_key": "other_12345678", "session_id": "other_session_12345678",
+                 "archive_size_bytes": reservation_size, **body}
+        self.store.initialize(other, {**headers, "Idempotency-Key": other["idempotency_key"]})
+        self.assertEqual(reservation_size, self.store._reserved_storage_bytes())
+        self.settings.max_storage_bytes = self.store._storage_usage_bytes() + len(data) + 512
+
+        with mock.patch.object(collector.os, "link",
+                               side_effect=OSError(errno.EXDEV, "different filesystem")):
+            with mock.patch.object(collector.shutil, "copy2") as copy:
+                with self.assertRaisesRegex(collector.ApiError, "storage limit") as raised:
+                    self.store.finalize(upload_id, body, headers)
+                copy.assert_not_called()
+        self.assertEqual(507, raised.exception.status)
+        self.assertEqual(reservation_size, self.store._reserved_storage_bytes())
+        self.assertEqual([], list(self.settings.cases.iterdir()))
+
+        with mock.patch.object(collector.shutil, "copy2") as copy:
+            ack = self.store.finalize(upload_id, body, headers)
+            copy.assert_not_called()
+        self.assertEqual(data, (self.settings.cases / ack["case_code"] / "bundle.zip").read_bytes())
+        self.assertEqual(reservation_size, self.store._reserved_storage_bytes())
+
+    def test_finalize_rechecks_waterline_after_staging_before_publication(self) -> None:
+        data, upload_id, body, headers = self._upload_complete_archive()
+        self.settings.min_free_bytes = 4096
+        part = self.settings.parts / upload_id
+
+        def disk_usage(path: Path) -> mock.Mock:
+            if path == self.settings.cases and list(path.glob(".*.part/bundle.zip")):
+                return mock.Mock(free=4095)
+            return mock.Mock(free=1024 * 1024)
+
+        with mock.patch.object(collector.shutil, "disk_usage", side_effect=disk_usage):
+            with self.assertRaisesRegex(collector.ApiError, "disk waterline") as raised:
+                self.store.finalize(upload_id, body, headers)
+        self.assertEqual(507, raised.exception.status)
+        self.assertEqual([], list(self.settings.cases.iterdir()))
+        self.assertEqual(data, (part / "archive.zip.part").read_bytes())
+        self.assertEqual("uploading", collector.read_json(part / "state.json", {})["status"])
+
+    def test_finalize_discards_partial_copy_after_destination_runs_out_of_space(self) -> None:
+        data, upload_id, body, headers = self._upload_complete_archive()
+        part = self.settings.parts / upload_id
+
+        def partial_copy(source: Path, target: Path) -> None:
+            target.write_bytes(source.read_bytes()[:12])
+            raise OSError(errno.ENOSPC, "destination is full")
+
+        with mock.patch.object(collector.os, "link",
+                               side_effect=OSError(errno.EXDEV, "different filesystem")):
+            with mock.patch.object(collector.shutil, "copy2", side_effect=partial_copy):
+                with self.assertRaisesRegex(collector.ApiError, "could not stage case") as raised:
+                    self.store.finalize(upload_id, body, headers)
+        self.assertEqual(507, raised.exception.status)
+        self.assertEqual([], list(self.settings.cases.iterdir()))
+        self.assertEqual(data, (part / "archive.zip.part").read_bytes())
+        self.assertEqual("uploading", collector.read_json(part / "state.json", {})["status"])
+        self.assertEqual(body["archive_sha256"], self.store.finalize(upload_id, body, headers)["archive_sha256"])
+
+    def test_storage_counts_one_inode_for_two_links_and_counts_a_separate_copy(self) -> None:
+        data = b"archive payload"
+        original = self.settings.parts / "original"
+        original.write_bytes(data)
+        os.link(original, self.settings.cases / "hardlink")
+        (self.settings.retained / "copy").write_bytes(data)
+
+        self.assertEqual(len(data) * 2, self.store._storage_usage_bytes())
 
     def test_slow_header_has_hard_deadline_and_releases_connection_slot(self) -> None:
         self.settings.max_connections = 1

@@ -176,6 +176,7 @@ public class CaptureService extends VpnService implements Runnable {
     private PcapDumper mDumper;
     private volatile YkaAutoCaptureController mYkaAutoCapture;
     private volatile YkaConfigDictionaryPairStore.Snapshot mYkaConfigPair;
+    private volatile long mYkaSelectedGameVersion;
     private volatile long mYkaAutoCaptureGeneration;
     private volatile boolean mYkaCaptureCompleted;
     private volatile YkaUploadSession mYkaUploadSession;
@@ -705,6 +706,7 @@ public class CaptureService extends VpnService implements Runnable {
         mPcapFname = null;
         mYkaUploadSession = null;
         mYkaConfigPair = null;
+        mYkaSelectedGameVersion = 0;
         HAS_ERROR = false;
 
         if(!mSettings.readFromPcap() && mSettings.yka_capture) {
@@ -917,10 +919,11 @@ public class CaptureService extends VpnService implements Runnable {
             }
             try {
                 android.content.pm.PackageInfo targetInfo = getPackageManager().getPackageInfo(selectedPackage, 0);
-                CharSequence targetLabel = targetInfo.applicationInfo == null ? ""
-                        : getPackageManager().getApplicationLabel(targetInfo.applicationInfo);
                 long targetVersion = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
                         ? targetInfo.getLongVersionCode() : targetInfo.versionCode;
+                mYkaSelectedGameVersion = targetVersion;
+                CharSequence targetLabel = targetInfo.applicationInfo == null ? ""
+                        : getPackageManager().getApplicationLabel(targetInfo.applicationInfo);
                 YkaDiagnosticManager.setTargetIdentity(this,
                         mSettings.yka_target_source, selectedPackage,
                         targetLabel == null ? "" : targetLabel.toString(), targetVersion);
@@ -2383,6 +2386,7 @@ public class CaptureService extends VpnService implements Runnable {
     private void completeYkaAutoCapture(YkaAutoCaptureProcessor.Result result,
                                         long generation) {
         final YkaConfigDictionaryPairStore.Snapshot pair;
+        final long selectedGameVersion;
         synchronized(mYkaDumpBoundaryLock) {
             if(generation != mYkaAutoCaptureGeneration
                     || mYkaAutoCapture == null || mYkaCaptureCompleted)
@@ -2390,6 +2394,7 @@ public class CaptureService extends VpnService implements Runnable {
             // Seal before clipboard/UI work: each chunk is either queued and analyzed or rejected.
             mYkaCaptureCompleted = true;
             pair = mYkaConfigPair;
+            selectedGameVersion = mYkaSelectedGameVersion;
         }
         mHandler.removeCallbacks(mYkaZeroByteWatchdog);
         mHandler.removeCallbacks(mYkaWardrobeHint);
@@ -2403,7 +2408,7 @@ public class CaptureService extends VpnService implements Runnable {
         mYkaExportWorker.execute(() -> {
             try {
                 YkaAutoCaptureStore.PreparedArtifacts prepared =
-                        YkaAutoCaptureStore.prepareArtifacts(this, result, pair);
+                        YkaAutoCaptureStore.prepareArtifacts(this, result, pair, selectedGameVersion);
                 if(!mHandler.post(() -> completeYkaAutoCaptureOnMain(result, prepared,
                         generation, diagnosticSessionId, handoff))) {
                     prepared.close();

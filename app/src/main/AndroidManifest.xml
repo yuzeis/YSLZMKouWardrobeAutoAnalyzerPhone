@@ -58,6 +58,12 @@
             android:exported="false" />
 
         <activity
+            android:name=".yka.assets.YkaAssetsActivity"
+            android:parentActivityName=".activities.MainActivity"
+            android:theme="@style/AppTheme.NoActionBar"
+            android:exported="false" />
+
+        <activity
             android:name=".yka.help.YkaCompressionGuideActivity"
             android:parentActivityName=".activities.MainActivity"
             android:exported="false" />

@@ -1,0 +1,111 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later. YKA 资产页布局参考 tulis123 的 PR #1 原型。 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>YKA 资产页</title>
+  <link rel="stylesheet" href="/yka/style.css">
+  <script src="/yka/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap masthead">
+      <div>
+        <h1>YKA 资产页</h1>
+        <p id="metadata" class="metadata" hidden></p>
+      </div>
+      <button type="button" id="theme" aria-label="切换深色主题" aria-pressed="false">深色</button>
+    </div>
+  </header>
+
+  <main class="wrap content">
+    <section id="notice" class="notice" role="status" aria-live="polite">
+      <p id="notice-text">正在读取资产数据…</p>
+      <button type="button" id="retry" hidden>重试</button>
+    </section>
+
+    <div id="report" hidden>
+      <nav class="overview" aria-label="资产分类">
+        <button type="button" class="summary" data-view="wardrobe" aria-controls="entries" aria-pressed="true">
+          <span>时装</span><strong id="wardrobe-summary">—</strong><small id="wardrobe-detail"></small>
+        </button>
+        <button type="button" class="summary" data-view="suits" aria-controls="entries" aria-pressed="false">
+          <span>套装</span><strong id="suits-summary">—</strong><small id="suits-detail"></small>
+        </button>
+        <button type="button" class="summary" data-view="pools" aria-controls="entries" aria-pressed="false">
+          <span>卡池</span><strong id="pools-summary">—</strong><small id="pools-detail"></small>
+        </button>
+        <button type="button" class="summary" data-view="gifts" aria-controls="entries" aria-pressed="false">
+          <span>礼包</span><strong id="gifts-summary">—</strong><small id="gifts-detail"></small>
+        </button>
+        <button type="button" class="summary" data-view="scenes" aria-controls="entries" aria-pressed="false">
+          <span>场景</span><strong id="scenes-summary">—</strong><small id="scenes-detail"></small>
+        </button>
+        <button type="button" class="summary" data-view="photos" aria-controls="entries" aria-pressed="false">
+          <span>拍照</span><strong id="photos-summary">—</strong><small id="photos-detail"></small>
+        </button>
+      </nav>
+
+      <section class="panel" id="entries" aria-labelledby="entries-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="entries-title">时装</h2>
+            <p id="coverage"></p>
+          </div>
+          <button type="button" id="export-toggle" aria-controls="export" aria-expanded="false">导出列表</button>
+        </div>
+        <div class="filters">
+          <label class="search">搜索
+            <input type="search" id="search" maxlength="80" placeholder="名称或 ID" autocomplete="off">
+          </label>
+          <label>分类
+            <select id="category"><option value="">全部</option></select>
+          </label>
+          <label>状态
+            <select id="state"><option value="">全部</option></select>
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table aria-labelledby="entries-title">
+            <thead><tr><th scope="col">名称</th><th scope="col">分类</th><th scope="col">记录</th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <p id="no-rows" class="empty">没有匹配的记录</p>
+        <div class="paging" id="paging" hidden>
+          <button type="button" id="previous">上一页</button>
+          <p id="range" aria-live="polite"></p>
+          <button type="button" id="next">下一页</button>
+        </div>
+      </section>
+
+      <section class="panel export" id="export" aria-labelledby="export-title" hidden>
+        <div class="panel-heading">
+          <div><h2 id="export-title">导出当前列表</h2><p>导出包含筛选后的所有页。</p></div>
+          <div class="actions">
+            <button type="button" id="copy">复制文本</button>
+            <button type="button" id="save">保存 .txt</button>
+          </div>
+        </div>
+        <label class="visually-hidden" for="export-text">导出预览</label>
+        <textarea id="export-text" rows="6" readonly spellcheck="false"></textarea>
+        <p class="feedback" id="download-hint" hidden>微信内可复制文本。保存文件请用系统浏览器打开此页。</p>
+        <p class="feedback" id="export-feedback" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="panel code" id="code" aria-labelledby="code-title" hidden>
+        <div class="panel-heading">
+          <div><h2 id="code-title">C2 导入码</h2><p>分享者已允许复制导入码。</p></div>
+          <button type="button" id="copy-code">复制 C2</button>
+        </div>
+        <label class="visually-hidden" for="code-text">C2 导入码</label>
+        <textarea id="code-text" rows="3" readonly spellcheck="false"></textarea>
+        <p class="feedback" id="code-feedback" role="status" aria-live="polite"></p>
+      </section>
+    </div>
+  </main>
+  <footer class="wrap footer">页面原型由 tulis123 提供 · GPLv3 或更高版本 <a id="public-source" href="/yka/source.tar.gz" hidden>下载此版本服务源码</a></footer>
+</body>
+</html>

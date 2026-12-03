@@ -90,6 +90,7 @@ import com.emanuelef.remote_capture.model.ListInfo;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
+import com.emanuelef.remote_capture.yka.assets.YkaAssetsActivity;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureController;
 import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
@@ -186,6 +187,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
     public static final String GITHUB_PROJECT_URL =
             "https://github.com/yuzeis/YSLZMKouWardrobeAutoAnalyzerPhone";
+    private static final String AFDIAN_SPONSOR_URL = "https://ifdian.net/a/yuzeis";
     public static final String DOCS_URL = "https://emanuele-f.github.io/PCAPdroid";
     public static final String PRIVACY_POLICY_URL = DOCS_URL + "/privacy";
     public static final String TLS_DECRYPTION_DOCS_URL = DOCS_URL + "/tls_decryption";
@@ -767,6 +769,8 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         if(id == R.id.yka_analyze) {
             startActivity(new Intent(MainActivity.this, YkaAnalyzeActivity.class));
+        } else if(id == R.id.yka_assets) {
+            startActivity(new Intent(this, YkaAssetsActivity.class));
         } else if(id == R.id.yka_export) {
             openLatestYkaExport();
         } else if(id == R.id.yka_compression_guide) {
@@ -798,6 +802,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 startActivity(intent);
             } else
                 Utils.showToast(this, R.string.start_capture_first);
+        } else if (id == R.id.action_yka_sponsor) {
+            Utils.startActivity(this, new Intent(Intent.ACTION_VIEW, Uri.parse(AFDIAN_SPONSOR_URL))
+                    .addCategory(Intent.CATEGORY_BROWSABLE));
         } else if (id == R.id.action_about) {
             Intent intent = new Intent(MainActivity.this, AboutActivity.class);
             startActivity(intent);
@@ -1143,6 +1150,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                         result.accountId, result.configId, result.configVersion,
                         result.configPayloadSha256, result.dictionaryId, result.dictionaryVersion,
                         result.dictionaryPayloadSha256, result.c2Base64);
+                intent.putExtra(YkaExportActivity.EXTRA_AUTOMATIC_REPORT_SHA256, result.reportSha256);
                 runOnUiThread(() -> {
                     if(isFinishing() || isDestroyed() || !mYkaResultUiActive) return;
                     startActivity(intent);

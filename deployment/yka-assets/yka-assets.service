@@ -1,0 +1,35 @@
+[Unit]
+Description=YKA published asset snapshots
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=ykaassets
+StateDirectory=yka-assets
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/yka-assets.env
+WorkingDirectory=/opt/yka-assets/current
+ExecStart=/usr/bin/python3 -B /opt/yka-assets/current/app.py serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+InaccessiblePaths=-/etc/ykaphone-pcap -/var/lib/ykaphone-pcap -/var/lib/ykaphone-pcap-web
+CapabilityBoundingSet=
+MemoryHigh=96M
+MemoryMax=160M
+CPUQuota=50%
+TasksMax=16
+LimitNOFILE=128
+
+[Install]
+WantedBy=multi-user.target

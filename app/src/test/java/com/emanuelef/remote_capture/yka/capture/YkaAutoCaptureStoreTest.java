@@ -11,6 +11,7 @@ import androidx.preference.PreferenceManager;
 import androidx.test.core.app.ApplicationProvider;
 
 import com.emanuelef.remote_capture.model.Prefs;
+import com.emanuelef.remote_capture.yka.assets.YkaAssetSnapshot;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.emanuelef.remote_capture.yka.export.YkaExportCodec;
@@ -45,6 +46,7 @@ import java.util.List;
 @Config(sdk = 27, shadows = YkaAutoCaptureStoreTest.ShadowRename.class)
 public class YkaAutoCaptureStoreTest {
     private static final String FILE_COMMITTED = "yka-auto-result.json";
+    private static final String ASSET_CATALOG_VERSION = "a".repeat(64);
 
     @Test public void stagesAndVerifiesNewResultBeforeReplacingCommittedResult()
             throws Exception {
@@ -56,7 +58,7 @@ public class YkaAutoCaptureStoreTest {
 
         commit(context, pair, first);
         try(YkaAutoCaptureStore.PreparedArtifacts prepared =
-                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair)) {
+                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair, 0)) {
             Assert.assertEquals(first.canonicalJson,
                     YkaAutoCaptureStore.readVerifiedArtifacts(context).canonicalJson);
             Assert.assertEquals(second.canonicalJson, prepared.commit().canonicalJson);
@@ -82,7 +84,7 @@ public class YkaAutoCaptureStoreTest {
         commit(context, pair, first);
 
         try(YkaAutoCaptureStore.PreparedArtifacts prepared =
-                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair)) {
+                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair, 0)) {
             Assert.assertEquals(first.canonicalJson,
                     YkaAutoCaptureStore.readVerifiedArtifacts(context).canonicalJson);
         }
@@ -90,7 +92,7 @@ public class YkaAutoCaptureStoreTest {
                 YkaAutoCaptureStore.readVerifiedArtifacts(context).canonicalJson);
 
         try(YkaAutoCaptureStore.PreparedArtifacts prepared =
-                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair)) {
+                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair, 0)) {
             // An I/O failure at publication must not rename or remove the previous result.
             ShadowRename.failNext = true;
             Assert.assertThrows(IOException.class, prepared::commit);
@@ -112,7 +114,7 @@ public class YkaAutoCaptureStoreTest {
 
         YkaAutoCaptureStore.VerifiedArtifacts committedFirst;
         try(YkaAutoCaptureStore.PreparedArtifacts prepared =
-                    YkaAutoCaptureStore.prepareArtifacts(context, first, pair)) {
+                    YkaAutoCaptureStore.prepareArtifacts(context, first, pair, 0)) {
             committedFirst = prepared.commit();
         }
         Assert.assertFalse(YkaAutoCaptureStore.isPendingFor(context, committedFirst));
@@ -124,7 +126,7 @@ public class YkaAutoCaptureStoreTest {
         // before its result file did: the file on disk is still the first result.
         YkaAutoCaptureStore.VerifiedArtifacts lost;
         try(YkaAutoCaptureStore.PreparedArtifacts prepared =
-                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair)) {
+                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair, 0)) {
             lost = ReflectionHelpers.getField(prepared, "verified");
         }
         YkaAutoCaptureStore.markSuccess(context, "second.pcapng", lost);
@@ -172,11 +174,118 @@ public class YkaAutoCaptureStoreTest {
         Assert.assertEquals(original.accountBindingSha256, stored.accountBindingSha256);
         Assert.assertEquals("", stored.c2Base64);
         Assert.assertEquals("", stored.c2Base64Sha256);
+        YkaAssetSnapshot.Result assets = YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION);
+        Assert.assertEquals(original.canonicalJson, assets.canonicalJson);
+        Assert.assertEquals("", assets.c2Base64);
+        Assert.assertEquals("", assets.reportSha256);
+        Assert.assertNull(assets.snapshot());
 
         metadata.addProperty("export_binding_sha256", "0".repeat(64));
         writeLegacyFiles(context, envelope, metadata);
         Assert.assertThrows(IOException.class, () ->
                 YkaAutoCaptureStore.readVerifiedArtifacts(context));
+    }
+
+    @Test public void assetReportAndExportComeFromTheSameCommit() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaConfigDictionaryPairStore.Snapshot pair =
+                YkaConfigDictionaryPairStore.open(context).snapshot();
+        // Both captures have the same import rows. The report's scene evidence is different.
+        YkaAutoCaptureProcessor.Result first = result(pair, 2, 2);
+        YkaAutoCaptureProcessor.Result second = result(pair, 2, 2);
+        setSceneEvidence(first.report, 101);
+        setSceneEvidence(second.report, 202);
+
+        Assert.assertNull(YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION));
+        commit(context, pair, first);
+        try(YkaAutoCaptureStore.PreparedArtifacts prepared =
+                    YkaAutoCaptureStore.prepareArtifacts(context, second, pair, 504)) {
+            YkaAssetSnapshot.Result before = YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION);
+            Assert.assertEquals(first.canonicalJson, before.canonicalJson);
+            Assert.assertEquals(first.c2Base64, before.c2Base64);
+            Assert.assertEquals("", before.localOwnerKey);
+            Assert.assertEquals(101, firstScene(before.snapshot()));
+            Assert.assertTrue(before.snapshot().get("game_version_code").isJsonNull());
+            Assert.assertTrue(before.snapshot().get("captured_at_epoch_ms").getAsLong() > 0);
+            JsonObject copy = before.snapshot();
+            copy.remove("scenes");
+            Assert.assertEquals(101, firstScene(before.snapshot()));
+            Assert.assertFalse(before.snapshot().getAsJsonObject("exports").has("c2_base64"));
+
+            YkaAutoCaptureStore.VerifiedArtifacts published = prepared.commit();
+            YkaAssetSnapshot.Result after = YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION);
+            Assert.assertEquals(before.canonicalSha256, after.canonicalSha256);
+            Assert.assertNotEquals(before.reportSha256, after.reportSha256);
+            Assert.assertEquals(published.reportSha256, after.reportSha256);
+            Assert.assertEquals(202, firstScene(after.snapshot()));
+            Assert.assertEquals(504L, after.snapshot().get("game_version_code").getAsLong());
+        }
+    }
+
+    @Test public void assetReportDigestRejectsChangedReportAndNeverFallsBackToLegacy() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaConfigDictionaryPairStore.Snapshot pair =
+                YkaConfigDictionaryPairStore.open(context).snapshot();
+        YkaAutoCaptureProcessor.Result original = result(pair, 2, 2);
+        setSceneEvidence(original.report, 101);
+        commit(context, pair, original);
+
+        JsonObject envelope = readCommitted(context);
+        writeLegacyFiles(context, envelope, envelope.getAsJsonObject("metadata"));
+        setSceneEvidence(envelope.getAsJsonObject("report"), 202);
+        Files.write(new File(context.getFilesDir(), FILE_COMMITTED).toPath(),
+                envelope.toString().getBytes(StandardCharsets.UTF_8));
+        Assert.assertThrows(IOException.class, () ->
+                YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION));
+        // The previous export screen still uses the independently verified JSON and C2.
+        Assert.assertEquals(original.canonicalJson,
+                YkaAutoCaptureStore.readVerifiedArtifacts(context).canonicalJson);
+    }
+
+    @Test public void betaTwoEnvelopeSuppliesItsSameReportWithoutInventingATimestamp()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaConfigDictionaryPairStore.Snapshot pair =
+                YkaConfigDictionaryPairStore.open(context).snapshot();
+        YkaAutoCaptureProcessor.Result original = result(pair, 2, false);
+        setSceneEvidence(original.report, 101);
+        commit(context, pair, original);
+
+        JsonObject envelope = readCommitted(context);
+        JsonObject metadata = envelope.getAsJsonObject("metadata");
+        metadata.remove("report_sha256");
+        metadata.remove("captured_at_epoch_ms");
+        Path path = new File(context.getFilesDir(), FILE_COMMITTED).toPath();
+        Files.write(path, envelope.toString().getBytes(StandardCharsets.UTF_8));
+
+        YkaAssetSnapshot.Result assets = YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION);
+        Assert.assertEquals(original.canonicalJson, assets.canonicalJson);
+        Assert.assertEquals(101, firstScene(assets.snapshot()));
+        Assert.assertTrue(assets.snapshot().get("captured_at_epoch_ms").isJsonNull());
+        Assert.assertTrue(assets.snapshot().get("game_version_code").isJsonNull());
+        Assert.assertEquals(YkaAutoCaptureStore.readVerifiedArtifacts(context).reportSha256,
+                assets.reportSha256);
+
+        envelope.getAsJsonObject("report").getAsJsonObject("account_identity")
+                .addProperty("observation_count", 1);
+        Files.write(path, envelope.toString().getBytes(StandardCharsets.UTF_8));
+        Assert.assertThrows(IOException.class, () ->
+                YkaAssetSnapshot.readLatest(context, ASSET_CATALOG_VERSION));
+    }
+
+    private static void setSceneEvidence(JsonObject report, int scene) {
+        JsonArray items = new JsonArray();
+        items.add(scene);
+        JsonObject evidence = new JsonObject();
+        evidence.addProperty("snapshot_complete", true);
+        evidence.add("owned_tmp_ids", items);
+        JsonObject coverage = new JsonObject();
+        coverage.add("shot_src_unlocks", evidence);
+        report.add("data_coverage", coverage);
+    }
+
+    private static int firstScene(JsonObject snapshot) {
+        return snapshot.getAsJsonObject("scenes").getAsJsonArray("owned_ids").get(0).getAsInt();
     }
 
     @SuppressWarnings("deprecation")
@@ -208,7 +317,7 @@ public class YkaAutoCaptureStoreTest {
     private static void commit(Context context, YkaConfigDictionaryPairStore.Snapshot pair,
             YkaAutoCaptureProcessor.Result result) throws IOException {
         try(YkaAutoCaptureStore.PreparedArtifacts prepared =
-                    YkaAutoCaptureStore.prepareArtifacts(context, result, pair)) {
+                    YkaAutoCaptureStore.prepareArtifacts(context, result, pair, 0)) {
             prepared.commit();
         }
     }

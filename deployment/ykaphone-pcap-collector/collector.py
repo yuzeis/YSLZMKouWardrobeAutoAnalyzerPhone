@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import http.server
 import json
@@ -918,15 +919,22 @@ class Store:
 
     def _storage_usage_bytes(self) -> int:
         total = 0
+        linked_files: set[tuple[int, int]] = set()
         for directory in (self.s.parts, self.s.cases, self.s.retained):
             if not directory.exists():
                 continue
             for root, _, files in os.walk(directory):
                 for name in files:
                     try:
-                        total += (Path(root) / name).stat().st_size
+                        info = (Path(root) / name).stat()
                     except OSError:
                         continue
+                    if info.st_nlink > 1 and info.st_ino:
+                        identity = (info.st_dev, info.st_ino)
+                        if identity in linked_files:
+                            continue
+                        linked_files.add(identity)
+                    total += info.st_size
                     if total > self.s.max_storage_bytes:
                         return total
         return total
@@ -956,8 +964,8 @@ class Store:
                 total += expected - received
         return total
 
-    def _check_disk_waterline(self, incoming: int = 0) -> None:
-        usage = shutil.disk_usage(self.s.root)
+    def _check_disk_waterline(self, incoming: int = 0, *, directory: Path | None = None) -> None:
+        usage = shutil.disk_usage(self.s.root if directory is None else directory)
         minimum = getattr(self.s, "min_free_bytes", 0)
         if usage.free < minimum or usage.free - incoming < minimum:
             raise ApiError(507, "collector disk waterline reached")
@@ -1250,6 +1258,48 @@ class Store:
                     os.fsync(destination.fileno())
                 raise
 
+    def _stage_case(self, temporary: Path, archive: Path, archive_size: int,
+                    manifest: dict[str, Any]) -> None:
+        """Stage and budget a case while the caller holds the state lock."""
+        self._check_disk_waterline()
+        self._check_disk_waterline(directory=self.s.cases)
+        created = False
+        try:
+            temporary.mkdir(mode=0o700)
+            created = True
+            # Include the exact manifest bytes along with other pending uploads.
+            atomic_json(temporary / "manifest.json", manifest)
+            usage = self._storage_usage_bytes() + self._reserved_storage_bytes()
+            if usage > self.s.max_storage_bytes:
+                raise ApiError(507, "collector storage limit reached")
+            bundle = temporary / "bundle.zip"
+            try:
+                os.link(archive, bundle)
+            except OSError:
+                # A copy needs space for both archives until the case is committed.
+                # Keep the lock through the copy so other writes see its real cost.
+                self._check_disk_waterline(archive_size, directory=self.s.cases)
+                if usage + archive_size > self.s.max_storage_bytes:
+                    raise ApiError(507, "collector storage limit reached")
+                shutil.copy2(archive, bundle)
+                with bundle.open("r+b") as copied:
+                    os.fsync(copied.fileno())
+            self._check_disk_waterline()
+            self._check_disk_waterline(directory=self.s.cases)
+            # A setgid cases root opts into sharing with the case reader group.
+            case_root = self.s.cases.stat()
+            if os.name == "posix" and case_root.st_mode & stat.S_ISGID:
+                for published in (bundle, temporary / "manifest.json"):
+                    os.chown(published, -1, case_root.st_gid)
+                    published.chmod(0o640)
+                temporary.chmod(0o2750)
+        except BaseException as error:
+            if created:
+                shutil.rmtree(temporary, ignore_errors=True)
+            if isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise ApiError(507, "collector could not stage case publication") from error
+            raise
+
     def finalize(self, upload_id: str, body: dict[str, Any], headers: http.client.HTTPMessage,
                  source_ip: str = "127.0.0.1") -> dict[str, Any]:
         """Fence the upload under the state lock, then validate ZIP bytes without it."""
@@ -1284,6 +1334,7 @@ class Store:
             archive = part / "archive.zip.part"
             if not archive.is_file() or archive.stat().st_size != state["expected_size"] or state["received"] != state["expected_size"]:
                 raise ApiError(409, "upload is incomplete")
+            self._check_disk_waterline()
             pending = dict(state)
             pending["status"] = "finalizing"
             pending["updated_at"] = time.time()
@@ -1294,58 +1345,29 @@ class Store:
             if sha256_file(archive) != expected_hash:
                 raise ApiError(422, "archive SHA-256 mismatch")
             validate_archive(archive, expected_manifest, self.s, state["session_id"])
-            case_code = "YKA-" + secrets.token_hex(12).upper()
-            final = self.s.cases / case_code
-            while final.exists():
-                case_code = "YKA-" + secrets.token_hex(12).upper(); final = self.s.cases / case_code
-            temporary = self.s.cases / ("." + case_code + ".part")
-            ack = {"case_code": case_code, "archive_sha256": expected_hash,
-                   "manifest_sha256": expected_manifest, "expires_at_epoch_ms": 0}
-            temporary.mkdir(mode=0o700)
-            try:
-                os.link(archive, temporary / "bundle.zip")
-            except OSError:
-                shutil.copy2(archive, temporary / "bundle.zip")
-            atomic_json(temporary / "manifest.json", {
-                **ack, "upload_id": upload_id,
-                "received_at": datetime.now(timezone.utc).isoformat(),
-            })
-            # A setgid cases root opts into sharing published files with the
-            # case reader group. The source upload remains under a private root.
-            case_root = self.s.cases.stat()
-            if os.name == "posix" and case_root.st_mode & stat.S_ISGID:
-                for file_name in ("bundle.zip", "manifest.json"):
-                    published = temporary / file_name
-                    os.chown(published, -1, case_root.st_gid)
-                    published.chmod(0o640)
-                temporary.chmod(0o2750)
-        except BaseException:
-            if temporary is not None:
-                shutil.rmtree(temporary, ignore_errors=True)
-            with self.locked():
-                candidate = read_json(part / "state.json", None)
-                if isinstance(candidate, dict) and candidate.get("status") == "finalizing":
-                    candidate["status"] = "uploading"
-                    candidate["updated_at"] = time.time()
-                    atomic_json(part / "state.json", candidate)
-            raise
-
-        try:
             with self.locked():
                 current_part, current = self._state(upload_id)
                 if current_part != part or current.get("status") != "finalizing":
-                    shutil.rmtree(temporary, ignore_errors=True)
                     raise ApiError(409, "upload finalization state changed")
                 mappings = self._mappings()
                 mapping_key, mapping = self._mapping_for_upload(mappings, upload_id)
                 mapping_key = mapping_key or current.get("idempotency_hash")
                 mapping = mapping if isinstance(mapping, dict) else {}
                 if not isinstance(mapping_key, str) or not SAFE_HASH.fullmatch(mapping_key):
-                    shutil.rmtree(temporary, ignore_errors=True)
                     raise ApiError(500, "upload idempotency mapping is unavailable")
-                if final.exists():
-                    shutil.rmtree(temporary, ignore_errors=True)
-                    raise ApiError(409, "case code collision")
+                while True:
+                    case_code = "YKA-" + secrets.token_hex(12).upper()
+                    final = self.s.cases / case_code
+                    staging = self.s.cases / ("." + case_code + ".part")
+                    if not final.exists() and not staging.exists():
+                        break
+                ack = {"case_code": case_code, "archive_sha256": expected_hash,
+                       "manifest_sha256": expected_manifest, "expires_at_epoch_ms": 0}
+                self._stage_case(staging, archive, current["expected_size"], {
+                    **ack, "upload_id": upload_id,
+                    "received_at": datetime.now(timezone.utc).isoformat(),
+                })
+                temporary = staging
                 os.replace(temporary, final)
                 fsync_directory(self.s.cases)
                 self._complete_mapping(mappings, mapping_key, mapping, current, ack)
@@ -1358,7 +1380,7 @@ class Store:
         except BaseException:
             try:
                 with self.locked():
-                    if self._find_case_ack(upload_id) is None:
+                    if temporary is None or self._find_case_ack(upload_id) is None:
                         if temporary is not None and temporary.exists():
                             self._retain_part(temporary, "interrupted_case_publication")
                         candidate = read_json(part / "state.json", None)

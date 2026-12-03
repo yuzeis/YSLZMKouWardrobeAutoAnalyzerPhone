@@ -29,6 +29,7 @@ import androidx.lifecycle.ViewModelProvider;
 
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
+import com.emanuelef.remote_capture.yka.assets.YkaAssetsActivity;
 import com.emanuelef.remote_capture.yka.config.YkaC1Dictionary;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
@@ -70,6 +71,8 @@ public final class YkaExportActivity extends AppCompatActivity {
             "com.emanuelef.remote_capture.yka.extra.WARNINGS";
     public static final String EXTRA_ACCOUNT_ID =
             "com.emanuelef.remote_capture.yka.extra.ACCOUNT_ID";
+    public static final String EXTRA_AUTOMATIC_REPORT_SHA256 =
+            "com.emanuelef.remote_capture.yka.extra.AUTOMATIC_REPORT_SHA256";
     public static final String EXTRA_CONFIG_ID =
             "com.emanuelef.remote_capture.yka.extra.CONFIG_ID";
     public static final String EXTRA_CONFIG_VERSION =
@@ -155,6 +158,7 @@ public final class YkaExportActivity extends AppCompatActivity {
     private String mC2Base64 = "";
     private String mSelectedFormat = "JSON";
     private String mReadyStatus = "";
+    private String mAutomaticReportSha256;
     private ArrayList<String> mWarnings = new ArrayList<>();
     private String mAccountId = "";
     private String mDisplayedInput = "";
@@ -201,6 +205,7 @@ public final class YkaExportActivity extends AppCompatActivity {
         });
         findViewById(R.id.yka_export_share).setOnClickListener(view -> shareCode());
         findViewById(R.id.yka_export_qr).setOnClickListener(view -> showQr());
+        findViewById(R.id.yka_export_assets).setOnClickListener(view -> openAssets());
 
         setImportEnabled(false);
         setC2FormatEnabled(false);
@@ -394,7 +399,8 @@ public final class YkaExportActivity extends AppCompatActivity {
                 postToUi(() -> {
                     if(generation == mImportGeneration)
                         renderCodes(result, source, canonicalBytes, canonicalSha256,
-                                c2UnavailableReason);
+                                c2UnavailableReason, capture == null ? null :
+                                        capture.getStringExtra(EXTRA_AUTOMATIC_REPORT_SHA256));
                 });
             } catch(Exception error) {
                 showProcessingError(generation, source, error);
@@ -428,9 +434,11 @@ public final class YkaExportActivity extends AppCompatActivity {
     }
 
     private void renderCodes(CodeSet codes, String source, int canonicalBytes,
-                             String canonicalSha256, String c2UnavailableReason) {
+                             String canonicalSha256, String c2UnavailableReason,
+                             @Nullable String automaticReportSha256) {
         mCanonical = codes.canonical;
         mC2Base64 = codes.c2Base64;
+        mAutomaticReportSha256 = automaticReportSha256;
         setC2FormatEnabled(c2UnavailableReason == null);
         if(c2UnavailableReason != null)
             mSelectedFormat = "JSON";
@@ -511,6 +519,33 @@ public final class YkaExportActivity extends AppCompatActivity {
             Utils.showToast(this, R.string.yka_export_copied);
         else
             Utils.showToastLong(this, R.string.yka_auto_capture_copy_failure);
+    }
+
+    private void openAssets() {
+        String canonical = mCanonical;
+        if(canonical.isEmpty())
+            return;
+        String reportSha256 = mAutomaticReportSha256;
+        int generation = mImportGeneration;
+        setActionsEnabled(false);
+        mWorker.execute(() -> {
+            try {
+                Intent intent = YkaAssetsActivity.forExport(this, canonical, reportSha256);
+                postToUi(() -> {
+                    if(generation == mImportGeneration) {
+                        setActionsEnabled(true);
+                        Utils.startActivity(this, intent);
+                    }
+                });
+            } catch(IOException error) {
+                postToUi(() -> {
+                    if(generation == mImportGeneration) {
+                        setActionsEnabled(true);
+                        Utils.showToastLong(this, R.string.yka_assets_load_failed);
+                    }
+                });
+            }
+        });
     }
 
     private void saveCode(Uri uri) {
@@ -656,6 +691,7 @@ public final class YkaExportActivity extends AppCompatActivity {
     private void clearCodes() {
         mCanonical = "";
         mC2Base64 = "";
+        mAutomaticReportSha256 = null;
         mReadyStatus = "";
     }
 
@@ -673,7 +709,7 @@ public final class YkaExportActivity extends AppCompatActivity {
 
     private void setActionsEnabled(boolean enabled) {
         int[] ids = {R.id.yka_export_copy, R.id.yka_export_save,
-                R.id.yka_export_share, R.id.yka_export_qr};
+                R.id.yka_export_share, R.id.yka_export_qr, R.id.yka_export_assets};
         for(int id : ids)
             findViewById(id).setEnabled(enabled);
     }
