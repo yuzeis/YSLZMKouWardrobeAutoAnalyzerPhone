@@ -18,7 +18,30 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <PreferenceCategory app:title="@string/tcp_udp_exporter" app:iconSpaceReserved="false">
+    <PreferenceCategory app:title="@string/yka_general_settings" app:iconSpaceReserved="false">
+        <ListPreference
+            app:key="app_language"
+            app:title="@string/app_language"
+            app:persistent="false"
+            app:iconSpaceReserved="false"
+            app:useSimpleSummaryProvider="true" />
+
+        <SwitchPreferenceCompat
+            app:key="yka_sound_enabled"
+            app:title="@string/yka_sound_toggle_title"
+            app:summary="@string/yka_sound_setting_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+
+        <SwitchPreference
+            app:key="yka_compatibility_mode"
+            app:title="@string/yka_compatibility_mode"
+            app:summary="@string/yka_compatibility_mode_summary"
+            app:defaultValue="true"
+            app:iconSpaceReserved="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory app:title="@string/yka_upload_settings" app:iconSpaceReserved="false">
         <DropDownPreference
             app:key="yka_remote_collector_route"
             app:title="@string/yka_remote_collector_route"
@@ -30,7 +53,7 @@
 
         <EditTextPreference
             app:key="collector_ip_address"
-            app:title="@string/receiver_ip_address"
+            app:title="@string/yka_custom_receiver_host"
             app:iconSpaceReserved="false"
             app:defaultValue="@string/default_collector_ip"
             app:useSimpleSummaryProvider="true" />
@@ -43,7 +66,11 @@
             app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>
 
-    <PreferenceCategory app:title="@string/traffic_inspection" app:iconSpaceReserved="false"  app:key="traffic_inspection">
+    <PreferenceCategory
+        app:key="yka_advanced_settings"
+        app:title="@string/yka_advanced_settings"
+        app:initialExpandedChildrenCount="0"
+        app:iconSpaceReserved="false">
         <Preference
             android:key="geolocation"
             app:title="@string/geolocation"
@@ -57,9 +84,6 @@
             app:iconSpaceReserved="false"
             app:summary="@string/full_payload_summary"
             app:defaultValue="false" />
-    </PreferenceCategory>
-
-    <PreferenceCategory app:title="@string/capture_prefs" app:iconSpaceReserved="false" >
         <Preference
             android:key="vpn_exceptions"
             app:title="@string/vpn_exemptions"
@@ -73,23 +97,6 @@
             app:iconSpaceReserved="false"
             app:fragment="com.emanuelef.remote_capture.fragments.prefs.DnsSettings" />
 
-    </PreferenceCategory>
-
-    <PreferenceCategory app:title="@string/other_prefs" app:iconSpaceReserved="false" >
-        <DropDownPreference
-            app:key="app_language"
-            app:title="@string/app_language"
-            app:iconSpaceReserved="false"
-            app:defaultValue="system"
-            app:useSimpleSummaryProvider="true"/>
-
-        <Preference
-            app:key="app_language_external"
-            app:title="@string/app_language"
-            app:isPreferenceVisible="false"
-            app:useSimpleSummaryProvider="true"
-            app:iconSpaceReserved="false" />
-
         <Preference
             app:key="port_mapping"
             app:title="@string/port_mapping"
@@ -101,13 +108,6 @@
             app:title="@string/filename_prefix"
             app:summary="@string/filename_prefix_description"
             app:defaultValue="PCAPdroid_"
-            app:iconSpaceReserved="false" />
-
-        <SwitchPreference
-            app:key="yka_compatibility_mode"
-            app:title="@string/yka_compatibility_mode"
-            app:summary="@string/yka_compatibility_mode_summary"
-            app:defaultValue="true"
             app:iconSpaceReserved="false" />
 
         <Preference

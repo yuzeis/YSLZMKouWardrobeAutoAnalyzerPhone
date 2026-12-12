@@ -185,14 +185,12 @@
     <string name="http_server">HTTP 服务器</string>
     <string name="udp_exporter">UDP 导出器</string>
     <string name="tcp_exporter">TCP 导出器</string>
-    <string name="tcp_udp_exporter">TCP/UDP 导出器</string>
     <string name="no_dump">无转储</string>
     <string name="no_dump_info">不会转储流量</string>
     <string name="http_server_info">启动一个 HTTP 服务器下载 PCAP</string>
     <string name="udp_exporter_info">发送 PCAP 到远程 UDP 接收器</string>
     <string name="tcp_exporter_info">发送 PCAP 到远程 TCP 接收器（pcap-over-ip）</string>
     <string name="http_server_port">HTTP 服务器端口</string>
-    <string name="receiver_ip_address">收集器 IP 地址</string>
     <string name="receiver_port">收集器端口</string>
     <string name="user_guide">用户指南</string>
     <string name="source_code">源代码</string>
@@ -240,8 +238,13 @@
     <string name="error">错误</string>
     <string name="conn_status_unreachable">不可达</string>
     <string name="other_prefs">其他</string>
-    <string name="app_language">程序语言</string>
-    <string name="system_default">系统默认</string>
+    <string name="app_language">应用语言</string>
+    <string name="system_default">跟随系统</string>
+    <string name="yka_general_settings">常用设置</string>
+    <string name="yka_sound_setting_summary">抓包开始和完成时播放提示音</string>
+    <string name="yka_upload_settings">诊断上传</string>
+    <string name="yka_custom_receiver_host">接收方主机名</string>
+    <string name="yka_advanced_settings">高级设置</string>
     <string name="no_activity_file_selection">没有找到应用来处理选中的文件</string>
     <string name="socks5_proxy">启用 SOCKS5 代理</string>
     <string name="proxy_port">代理端口</string>
@@ -268,7 +271,6 @@
     <string name="android_app_info">安卓系统</string>
     <string name="unknown_app_info">\"未知\" 标记无法确定来自什么应用的连接</string>
     <string name="packets_dropped">丢弃的数据包</string>
-    <string name="capture_prefs">捕获</string>
     <string name="pending_transaction">请完成您的交易以兑换此功能</string>
     <string name="ctrl_consent">一个应用程序想要捕获你的设备流量。
 \n如果你不确定，最好拒绝</string>
@@ -376,7 +378,6 @@
     <string name="socks5_info">SOCKS5 代理: %1$s:%2$d</string>
     <string name="phone_app_info">拨号服务</string>
     <string name="tls_decryption">TLS 解密</string>
-    <string name="traffic_inspection">流量检查</string>
     <string name="mitm_start_failed">无法启动 mitm 服务。尝试手动打开 mitm 附加组件应用并重试</string>
     <string name="mitm_setup_wizard">Mitm 设置向导</string>
     <string name="install_action">安装</string>

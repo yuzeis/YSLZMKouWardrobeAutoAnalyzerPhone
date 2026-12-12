@@ -95,6 +95,7 @@ import androidx.appcompat.app.AppCompatDelegate;
 import androidx.appcompat.widget.SearchView;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.os.LocaleListCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.text.HtmlCompat;
 import androidx.core.view.ViewCompat;
@@ -171,7 +172,6 @@ public class Utils {
     public static final int UID_NO_FILTER = -2;
     public static final int LOW_HEAP_THRESHOLD = 10485760 /* 10 MB */;
     private static Boolean rootAvailable = null;
-    private static Locale primaryLocale = null;
     private static String[] l7Protocols = null;
 
     public enum BuildType {
@@ -224,16 +224,9 @@ public class Utils {
 
     @SuppressWarnings("deprecation")
     public static Locale getPrimaryLocale(Context context) {
-        if(primaryLocale == null) {
-            Configuration config = context.getResources().getConfiguration();
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N)
-                primaryLocale = config.getLocales().get(0);
-            else
-                primaryLocale = config.locale;
-        }
-
-        return primaryLocale;
+        Configuration config = context.getResources().getConfiguration();
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                ? config.getLocales().get(0) : config.locale;
     }
 
     @SuppressWarnings("deprecation")
@@ -384,23 +377,33 @@ public class Utils {
         return String.format(locale, "%d", val);
     }
 
-    public static Configuration getLocalizedConfig(Context context) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        Configuration config = context.getResources().getConfiguration();
-        String appLocale = Prefs.getAppLocale(prefs);
+    /** AppCompat supplies activity resources. Android 13+ also persists the selection itself. */
+    public static void restoreAppLanguage(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            String saved = Prefs.getAppLocale(PreferenceManager.getDefaultSharedPreferences(context));
+            if (saved != null)
+                applyAppLanguage(saved);
+        }
+    }
 
-        // On Android 33+, app language is configured from the system settings
+    public static void applyAppLanguage(String tag) {
+        // Pre-N resource matching needs a country to find Android and AndroidX zh-rCN labels.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N && "zh-Hans".equals(tag))
+            tag = "zh-CN";
+        AppCompatDelegate.setApplicationLocales("system".equals(tag)
+                ? LocaleListCompat.getEmptyLocaleList() : LocaleListCompat.forLanguageTags(tag));
+    }
+
+    /** Services and application-context tasks do not have an AppCompat activity delegate. */
+    public static Context localizedContext(Context context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-            return config;
-
-        if (appLocale == null)
-            return config;
-
-        Locale locale = Locale.forLanguageTag(appLocale);
-        Locale.setDefault(locale);
-        config.setLocale(locale);
-
-        return config;
+            return context;
+        LocaleListCompat locales = AppCompatDelegate.getApplicationLocales();
+        if (locales.isEmpty())
+            return context;
+        Configuration override = new Configuration();
+        override.setLocale(locales.get(0));
+        return context.createConfigurationContext(override);
     }
 
     public static String[] getSupportedLocales(Context context) {

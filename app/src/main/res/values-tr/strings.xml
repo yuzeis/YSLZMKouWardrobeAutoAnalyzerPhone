@@ -142,7 +142,6 @@
     <string name="status">Durum</string>
     <string name="connection_details">Bağlantı ayrıntıları</string>
     <string name="packets">Paketler</string>
-    <string name="receiver_ip_address">Toplayıcı IP adresi</string>
     <string name="yes">Evet</string>
     <string name="vpn_setup_failed">VPN kurulamadı. Her zaman açık VPN\'in devre dışı bırakıldığından emin olun</string>
     <string name="app_not_found">%1$s uygulaması bulunamadı</string>
@@ -161,7 +160,6 @@
     <string name="enable_socks5_proxy_summary">Tüm TCP bağlantılarını bir SOCKS5 vekiline yönlendir</string>
     <string name="protocol_val">Protokol: %1$s</string>
     <string name="android_app_info">Android sistemi</string>
-    <string name="capture_prefs">Yakala</string>
     <string name="pending_transaction">Bu özelliği kullanmak için lütfen işleminizi tamamlayın</string>
     <string name="packets_rcvd">Alınan paketler</string>
     <string name="unknown_app_info">\"Bilinmeyen\", uygulaması belirlenemeyen bağlantıları belirtir</string>
@@ -245,7 +243,6 @@
     <string name="phone_app_info">Telefon hizmetleri</string>
     <string name="install_ca_certificate">\"VPN ve uygulamalar\" seçeneğini seçerek PCAPdroid CA sertifikasını kurun. Android, kilit ekranınızı veya parolanızı soracak</string>
     <string name="tls_decryption_summary">Ortadaki adam gerçekleştirerek SSL/TLS trafiğinin şifresini çöz. Bu artık bazı uygulamalarla çalışabilir, kullanım kılavuzuna bakın</string>
-    <string name="traffic_inspection">Trafik denetimi</string>
     <string name="export_action">Dışa aktar</string>
     <string name="mitm_start_failed">Ortadaki adam hizmeti başlatılamadı. Ortadaki adam eklentisini elle açmaya çalışın ve yeniden deneyin</string>
     <string name="not_encrypted">Şifrelenmedi</string>
@@ -520,7 +517,6 @@
     <string name="keylog_read_error">SSL keylog okuma hatası</string>
     <string name="tcp_collector_info">TCP toplayıcı: %1$s:%2$d</string>
     <string name="tcp_exporter">TCP dışa aktarıcı</string>
-    <string name="tcp_udp_exporter">TCP/UDP dışa aktarıcı</string>
     <string name="tcp_exporter_info">PCAP dökümünü uzak bir TCP alıcısına gönder (pcap-over-ip)</string>
     <string name="cidr_val">CIDR: %1$s</string>
     <string name="no_permissions_set_info">İzin ayarlanmadı. İzin istemini görüntülemek için StartActivityForResult aracılığıyla PCAPdroid\'i başlatın</string>

@@ -150,7 +150,6 @@
     <string name="loading_apps">Tətbiqlər yüklənir…</string>
     <string name="capture_all_apps">Bütün tətbiqlərin internet trafikini izlə (yaxala)</string>
     <string name="close_nav_drawer">Naviqasiya panelini bağla</string>
-    <string name="traffic_inspection">Trafik təftişi</string>
     <string name="install_action">Quraşdır</string>
     <string name="export_ellipsis">İxrac et…</string>
     <string name="export_action">İxrac et</string>
@@ -201,7 +200,6 @@
     <string name="udp_exporter_info">PCAP məlumatlarını uzaqdakı UDP qəbul edicisinə gönədirir</string>
     <string name="http_server_port">HTTP server portu</string>
     <string name="no_dump_info">Trafik dempinq olunmayacaq</string>
-    <string name="receiver_ip_address">Toplayıcı İP adresi</string>
     <string name="receiver_port">Toplayıcı port</string>
     <string name="traffic_dump">Trafik dempinqi</string>
     <string name="dropped_connections">Dayandırılan bağlantılar</string>
@@ -219,7 +217,6 @@
     <string name="netd_app_info">DNS məsələrini həll edən sistem arxa plan proqramı</string>
     <string name="unknown_app_info">\"Bilinməyən\", təyin olunmayan bağlantıları müəyyənləşdirir</string>
     <string name="packets_dropped">Dayandırılan paketlər</string>
-    <string name="capture_prefs">İzlə (yaxala)</string>
     <string name="pending_transaction">Bu xüsusiyyətdən istifadə etmək üçün zəhmət olmasa prossesə davam edin</string>
     <string name="deny">Rədd et</string>
     <string name="ctrl_consent_denied">PCAPdroid: kontrol etmə istəyi rədd edildi</string>
@@ -532,6 +529,5 @@
     <string name="save_as_har">HAR olaraq saxla</string>
     <string name="tcp_collector_info">TCP toplayıcısı: %1$s%2$d</string>
     <string name="tcp_exporter">TCP ixracatçısı</string>
-    <string name="tcp_udp_exporter">TCP/UDP ixracatçısı</string>
     <string name="tcp_exporter_info">PCAP məlumatını uzaq TCP qəbuledicisinə göndər (pcap-over-ip vasitəsilə)</string>
 </resources>

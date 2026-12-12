@@ -27,7 +27,6 @@
     <string name="http_server_info">Avvia un server HTTP per il download del PCAP</string>
     <string name="udp_exporter_info">Invia il PCAP a un collettore UDP remoto</string>
     <string name="http_server_port">Porta del server HTTP</string>
-    <string name="receiver_ip_address">IP del collettore</string>
     <string name="receiver_port">Porta del collettore</string>
     <string name="user_guide">Guida utente</string>
     <string name="source_code">Codice sorgente</string>
@@ -101,7 +100,6 @@
     <string name="android_app_info">Il sistema android</string>
     <string name="unknown_app_info">\"Sconosciuta\" indica connessioni la cui app non può essere determinata</string>
     <string name="packets_dropped">Pacchetti persi</string>
-    <string name="capture_prefs">Cattura</string>
     <string name="pending_transaction">Completa la transazione per ottenere l\'accesso a questa funzionalità</string>
     <string name="ctrl_consent">Un\'altra app vuole catturare il traffico di questo dispositivo.\nNegare l\'accesso se non si è sicuri</string>
     <string name="deny">Nega</string>
@@ -265,7 +263,6 @@
 \n
 \n<b>NOTA:</b> per procedere, disabilita ogni eventuale \"VPN sempre attiva\" dalle impostazioni Android</string>
     <string name="tls_decryption_summary">Decritta il traffico SSL/TLS tramite mitm. Potrebbe non funzionare con alcune app, far riferimento alla guida utente</string>
-    <string name="traffic_inspection">Ispezione del traffico</string>
     <string name="install_action">Installa</string>
     <string name="export_action">Esporta</string>
     <string name="export_ca_certificate">Esporta il certificato CA di PCAPdroid, poi importalo dalle impostazioni Android di \"Crittografia e Credenziali\", installandolo come \"Certificato CA\"</string>
@@ -521,7 +518,6 @@
     <string name="ip_address_or_cidr">Indirizzo IP / CIDR</string>
     <string name="tcp_collector_info">Collettore TCP: %1$s:%2$d</string>
     <string name="tcp_exporter">Esportatore TCP</string>
-    <string name="tcp_udp_exporter">Esportatore TCP/UDP</string>
     <string name="tcp_exporter_info">Invia il PCAP a un collettore TCP remoto (pcap-over-ip)</string>
     <string name="generate_api_key">Genera chiave API</string>
     <string name="no_permissions_set_info">Nessun permesso impostato. Avvia PCAPdroid tramite StartActivityForResult per mostrare la richiesta di permesso</string>

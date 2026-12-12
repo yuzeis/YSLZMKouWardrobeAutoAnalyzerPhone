@@ -96,7 +96,6 @@
     <string name="udp_exporter_info">Envoie le PCAP à un receveur UCP distant</string>
     <string name="open_sockets">Ouvrir les sockets</string>
     <string name="http_server_port">Port du serveur HTTP</string>
-    <string name="receiver_ip_address">Adresse IP du collecteur</string>
     <string name="receiver_port">Port du collecteur</string>
     <string name="pcap_file_info">Créer un fichier PCAP/Pcapng dans l\'espace de stockage de l\'appareil</string>
     <string name="get_app">L\'obtenir :</string>
@@ -106,7 +105,6 @@
     <string name="enable_socks5_proxy_summary">Rediriger toutes les connexions TCP vers un proxy SOCKS5</string>
     <string name="root_capture_summary">Autorise le lancement de PCAPdroid avec d\'autres applications de VPN</string>
     <string name="socks5_proxy">Activer le proxy SOCKS5</string>
-    <string name="capture_prefs">Capture</string>
     <string name="packets_dropped">Paquets ignorés</string>
     <string name="android_app_info">Le système Android</string>
     <string name="unknown_app_info">\"Inconnu\" signale les connexions où l\'application n\'a pu être déterminée</string>
@@ -207,7 +205,6 @@
     <string name="phone_app_info">Services téléphoniques</string>
     <string name="unblock">Débloquer…</string>
     <string name="tls_decryption">Décryptage TLS</string>
-    <string name="traffic_inspection">Inspection du trafic</string>
     <string name="install_action">Installer</string>
     <string name="export_action">Exporter</string>
     <string name="cert_installed_correctly">Le certificat CA est installé</string>

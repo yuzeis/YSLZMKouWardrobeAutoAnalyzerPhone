@@ -27,7 +27,6 @@
     <string name="http_server_info">Inicia um servidor HTTP para o download do PCAP</string>
     <string name="udp_exporter_info">Envia o PCAP para um receptor UDP remoto</string>
     <string name="http_server_port">Porta do servidor HTTP</string>
-    <string name="receiver_ip_address">Endereço IP do coletor</string>
     <string name="receiver_port">Porta do coletor</string>
     <string name="user_guide">Guia de usuario</string>
     <string name="source_code">Código-fonte</string>
@@ -99,7 +98,6 @@
     <string name="android_app_info">Sistema do Android</string>
     <string name="unknown_app_info">\"Desconhecido\" indica as conexões do app que não podiam ser determinadas</string>
     <string name="packets_dropped">Pacotes desconsiderados</string>
-    <string name="capture_prefs">Capturar</string>
     <string name="pending_transaction">Por favor, finalize a transação para liberar esta funcionalidade</string>
     <string name="ctrl_consent">Um app quer capturar o tráfego no seu dispositivo.
 \nSe não tiver certeza, melhor recusar</string>
@@ -243,7 +241,6 @@
     <string name="unblock">Desbloquear…</string>
     <string name="tls_decryption">Decriptação do TLS</string>
     <string name="tls_decryption_summary">Decripte o tráfego SSL/TLS via mitm. Isto agora pode funcionar com alguns apps, confira o guia de usuario</string>
-    <string name="traffic_inspection">Inspeção de tráfego</string>
     <string name="mitm_start_failed">Não foi possível iniciar o serviço mitm. Tente abrir o aplicativo complementar mitm manualmente e tente novamente.</string>
     <string name="mitm_setup_wizard">Assistente de configuração do mitm</string>
     <string name="checking_the_certificate">Verificando o certificado…</string>
@@ -387,7 +384,6 @@
     <string name="ipv6_bytes_rcvd">Bytes IPv6 recebidos</string>
     <string name="tcp_collector_info">Coletor TCP: %1$s:%2$d</string>
     <string name="tcp_exporter">Exportador TCP</string>
-    <string name="tcp_udp_exporter">Exportador TCP/UDP</string>
     <string name="tcp_exporter_info">Enviar o PCAP para um receptor TCP remoto (pcap-over-ip)</string>
     <string name="cidr_val">CIDR: %1$s</string>
     <string name="malware_whitelist_action">Lista de permissões (malware)…</string>

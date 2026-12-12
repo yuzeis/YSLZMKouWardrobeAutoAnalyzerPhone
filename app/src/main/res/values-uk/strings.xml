@@ -16,7 +16,6 @@
     <string name="uid">UID</string>
     <string name="version">Версія</string>
     <string name="target_sdk">Цільовий SDK</string>
-    <string name="capture_prefs">Захопити</string>
     <string name="show_only_malicious">Зловмисні з\'єднання</string>
     <string name="status_filter">Статус HTTP: %1$s</string>
     <string name="asn">ASN</string>
@@ -238,7 +237,6 @@
     <string name="http_server_info">Запустити HTTP сервер для завантаження PCAP</string>
     <string name="udp_exporter_info">Надсилання PCAP до віддаленого UDP приймача</string>
     <string name="http_server_port">Порт HTTP сервера</string>
-    <string name="receiver_ip_address">IP адреса для збору</string>
     <string name="receiver_port">Порт для збору</string>
     <string name="traffic_dump">Дамп трафіку</string>
     <string name="user_guide">Посібник користувача</string>
@@ -385,7 +383,6 @@
     <string name="close_nav_drawer">Закрити меню</string>
     <string name="capture_all_apps">Захоплюється трафік усіх програм</string>
     <string name="tls_decryption_summary">Дешифрувати трафік SSL/TLS через mitm. Може не працювати з деякими додатками, ознайомтеся з посібником користувача</string>
-    <string name="traffic_inspection">Перевірка трафіку</string>
     <string name="mitm_start_failed">Не вдалося запустити сервіс mitm. Спробуйте відкрити додаток доповнення mitm вручну і повторіть спробу</string>
     <string name="mitm_setup_wizard">Майстер встановлення mitm</string>
     <string name="install_action">Встановити</string>
@@ -550,7 +547,6 @@
     <string name="dump_extensions_how_to">Як зображати розширення дампа PCAPdroid у Wireshark</string>
     <string name="error_code_with_text">%1$s (помилка %2$d)</string>
     <string name="errno_enetreset_msg">Мережеве з\'єднання було скинуто пристроєм-посередником (наприклад, роутером або мобільним оператором)</string>
-    <string name="tcp_udp_exporter">Експортер TCP/UDP</string>
     <string name="tcp_collector_info">Збирач TCP: %1$s:%2$d</string>
     <string name="no_permissions_set_info">Дозволи не надано. Викличте PCAPdroid через StartActivityForResult для відображення запиту на отримання дозволів</string>
     <string name="tcp_exporter_info">Надсилання PCAP до віддаленого TCP приймача (pcap-over-ip)</string>

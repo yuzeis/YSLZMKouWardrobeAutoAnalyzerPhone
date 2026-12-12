@@ -156,7 +156,6 @@
     <string name="open_nav_drawer">Åpne skuff</string>
     <string name="capture_all_apps">Fang trafikk for alle programmene</string>
     <string name="collector_info">UDP-innsamler: %1$s:%2$d</string>
-    <string name="receiver_ip_address">Innsamler-IP-adresse</string>
     <string name="receiver_port">Innsamler-port</string>
     <string name="udp_exporter_info">Sender PCAP til en UDP-mottager annensteds hen</string>
     <string name="dropped_connections">Droppede tilkoblinger</string>
@@ -165,7 +164,6 @@
     <string name="capture_running">Fangst kjører</string>
     <string name="packets_dropped">Pakker som ikke kom fram</string>
     <string name="installed_on">Installert</string>
-    <string name="capture_prefs">Trafikkfangst</string>
     <string name="root_capture_summary">Lar PCAPdroid kjøre med andre VPN-programmer</string>
     <string name="netd_app_info">Systemnissen som utfører DNS-oppslag</string>
     <string name="enable_socks5_proxy_summary">Videresend alle TCP-tilkoblinger til angitt SOCKS5-mellomtjener</string>
@@ -253,7 +251,6 @@
     <string name="socks5_info">SOCKS5-mellomtjener: %1$s:%2$d</string>
     <string name="phone_app_info">Telefonitjenester</string>
     <string name="unblock">Avblokker …</string>
-    <string name="traffic_inspection">Trafikk-inspeksjon</string>
     <string name="mitm_start_failed">Kunne ikke starte MITM-tjenesten. Reinstaller MITM-tillegget og prøv igjen.</string>
     <string name="install_action">Installer</string>
     <string name="mitm_setup_wizard">Oppsettsveileder for MITM</string>

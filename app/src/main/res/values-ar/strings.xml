@@ -31,7 +31,6 @@
     <string name="http_server_info">ابدأ خادم HTTP لتنزيل PCAP</string>
     <string name="udp_exporter_info">أرسل PCAP إلى جهاز استقبال UDP بعيد</string>
     <string name="http_server_port">منفذ خادم HTTP</string>
-    <string name="receiver_ip_address">عنوان IP للمجمع</string>
     <string name="receiver_port">منفذ جامع</string>
     <string name="user_guide">دليل المستخدم</string>
     <string name="source_code">الشيفرة المصدرية</string>
@@ -79,7 +78,6 @@
     <string name="last_update">آخر تحديث</string>
     <string name="permissions">الأذونات</string>
     <string name="android_app_info">نظام الاندرويد</string>
-    <string name="capture_prefs">إلتقاط</string>
     <string name="capturing_from">التقاط الحزم من \"%1$s\"</string>
     <string name="malicious_connection_filter">ضارة</string>
     <string name="status_outdated">غير مُحدّث</string>
@@ -446,7 +444,6 @@
     <string name="active_vpn_detected">تم اكتشاف شبكة VPN نشطة</string>
     <string name="proto_and_port">%1$s ،%2$d</string>
     <string name="n_pkts">%1$s حِزم</string>
-    <string name="traffic_inspection">تَفَقُّد حركة المرور</string>
     <string name="tx_direction">TX</string>
     <string name="heap_usage">استهلاك الكومة</string>
     <string name="no_matches_found">لا توجد تطابقات</string>
@@ -516,7 +513,6 @@
     <string name="tls_conn_info">يتم تعمية حركة المرور TLS/HTTPS. لتفقد حركة المرور هذه، تحتاج إلى فك تعميتها. تحقق من <a href="%1$s">دليل المستخدم</a> PCAPdroid لمزيد من التفاصيل</string>
     <string name="select_the_pcap_file">حدد ملف PCAP/Pcapng</string>
     <string name="errno_enetreset_msg">تمت إعادة ضبط اتصال الشبكة بواسطة جهاز وسيط (مثل جهاز التوجيه أو شركة الاتصالات المحمولة)</string>
-    <string name="tcp_udp_exporter">مُصدّر TCP/UDP</string>
     <string name="tcp_exporter_info">أرسل ملف PCAP إلى مستقبل TCP عن بُعد (pcap-over-ip)</string>
     <string name="tcp_collector_info">جامع TCP: %1$s:%2$d</string>
     <string name="tcp_exporter">مُصدّر TCP</string>

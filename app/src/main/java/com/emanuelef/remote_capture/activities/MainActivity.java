@@ -444,6 +444,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         mNavView = findViewById(R.id.nav_view);
         mNavView.setNavigationItemSelectedListener(this);
+        updateSettingsEntry();
         View header = mNavView.getHeaderView(0);
 
         TextView appVer = header.findViewById(R.id.app_version);
@@ -478,7 +479,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                 // Also loads the diagnostics history (up to ~1.6 MB of JSON) here rather
                 // than on the main thread when Start is tapped.
                 YkaDiagnosticRepository.shared(appContext);
-                String text = ykaDictionaryStatusText(appContext);
+                String text = ykaDictionaryStatusText(Utils.localizedContext(appContext));
                 runOnUiThread(() -> {
                     if(!isFinishing() && !isDestroyed()
                             && mYkaDictionaryStatus == dictionaryStatus)
@@ -795,6 +796,12 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         } else if(id == R.id.open_log) {
             Intent intent = new Intent(MainActivity.this, LogviewActivity.class);
             startActivity(intent);
+        } else if(id == R.id.action_settings) {
+            if(mState != AppState.ready)
+                return false;
+            mDrawer.closeDrawer(GravityCompat.START);
+            startActivity(new Intent(this, SettingsActivity.class));
+            return true;
         } else if(id == R.id.yka_diagnostics) {
             startActivity(new Intent(MainActivity.this, YkaDiagnosticsActivity.class));
         } else if (id == R.id.action_stats) {
@@ -819,8 +826,14 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     }
 
     private void notifyAppState() {
+        updateSettingsEntry();
         if(mListener != null)
             mListener.appStateChanged(mState);
+    }
+
+    private void updateSettingsEntry() {
+        if(mNavView != null)
+            mNavView.getMenu().findItem(R.id.action_settings).setEnabled(mState == AppState.ready);
     }
 
     public void appStateReady() {
@@ -958,10 +971,6 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             return true;
         } else if(id == R.id.decrypt_pcap) {
             selectOpenPcapFile(true);
-            return true;
-        } else if (id == R.id.action_settings) {
-            Intent intent = new Intent(MainActivity.this, SettingsActivity.class);
-            startActivity(intent);
             return true;
         }
 

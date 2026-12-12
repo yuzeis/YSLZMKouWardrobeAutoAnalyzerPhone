@@ -407,7 +407,7 @@ public class CaptureService extends VpnService implements Runnable {
 
     @Override
     protected void attachBaseContext(Context base) {
-        super.attachBaseContext(base.createConfigurationContext(Utils.getLocalizedConfig(base)));
+        super.attachBaseContext(Utils.localizedContext(base));
     }
 
     @Override

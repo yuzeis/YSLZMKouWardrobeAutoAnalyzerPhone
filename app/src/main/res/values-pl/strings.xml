@@ -29,7 +29,6 @@
     <string name="http_server_info">Uruchom serwer HTTP do pobierania PCAP</string>
     <string name="udp_exporter_info">Wyślij PCAP do zdalnego odbiornika UDP</string>
     <string name="http_server_port">Port serwera HTTP</string>
-    <string name="receiver_ip_address">Adres IP kolektora</string>
     <string name="receiver_port">Port kolektora</string>
     <string name="traffic_dump">Zrzut ruchu sieciowego</string>
     <string name="user_guide">Podręcznik użytkownika</string>
@@ -119,7 +118,6 @@
     <string name="phone_app_info">Usługi telefoniczne</string>
     <string name="unknown_app_info">\„Nieznane\” oznacza połączenia, których aplikacji nie można określić</string>
     <string name="packets_dropped">Pakiety upuszczone</string>
-    <string name="capture_prefs">Przechytywanie</string>
     <string name="dump_extensions_how_to">Jak wyświetlić rozszerzenia zrzutu PCAPdroid w Wireshark</string>
     <string name="pending_transaction">Dokończ transakcję, aby skorzystać z tej funkcji</string>
     <string name="ctrl_consent">Aplikacja chce przechwytywać ruch na Twoim urządzeniu.\nOdrzuć, jeśli nie masz pewności</string>
@@ -230,7 +228,6 @@
     <string name="save_ok">Zapisane</string>
     <string name="tls_decryption">Deszyfrowanie TLS</string>
     <string name="tls_decryption_summary">Odszyfruj ruch SSL/TLS, wykonując mitm. Może to teraz działać z niektórymi aplikacjami, zapoznaj się z instrukcją obsługi</string>
-    <string name="traffic_inspection">Inspekcja ruchu</string>
     <string name="mitm_start_failed">Nie można uruchomić usługi mitm. Spróbuj ręcznie otworzyć aplikację mitm addon i spróbuj ponownie</string>
     <string name="mitm_setup_wizard">Mitm kreator konfiguracji</string>
     <string name="install_action">Instalacja</string>
@@ -483,7 +480,6 @@
     <string name="save_as_text">Zapisz jako tekst</string>
     <string name="save_as_har">Zapisz jako HAR</string>
     <string name="mitm_addon_starting">Dodatek Mitm jest uruchamiany…</string>
-    <string name="tcp_udp_exporter">Eksport TCP/UDP</string>
     <string name="tcp_exporter_info">Wyślij PCAP do zdalnego odbiornika TCP (pcap-over-ip)</string>
     <string name="ipv6_bytes_sent">Wysłane bajty IPv6</string>
     <string name="ipv6_bytes_rcvd">Odebrane bajty IPv6</string>

@@ -27,7 +27,6 @@
     <string name="http_server_info">Inicia el servidor HTTP para la descarga de PCAP</string>
     <string name="udp_exporter_info">Envía el PCAP al colector remoto UDP</string>
     <string name="http_server_port">Puerto del servidor HTTP</string>
-    <string name="receiver_ip_address">Dirección IP del colector</string>
     <string name="receiver_port">Puerto del colector</string>
     <string name="user_guide">Guía de usuario</string>
     <string name="source_code">Código fuente</string>
@@ -101,7 +100,6 @@
     <string name="android_app_info">El sistema Android</string>
     <string name="unknown_app_info">\"Desconocido\" marca las conexiones cuya aplicación no se pudo determinar</string>
     <string name="packets_dropped">Paquetes perdidos</string>
-    <string name="capture_prefs">Captura</string>
     <string name="dump_extensions_summary">Extiende el formato de volcado de paquetes con metadatos adicionales, como la aplicación que envió/recibió un paquete determinado</string>
     <string name="pending_transaction">Por favor, completa tu transacción para canjear esta función</string>
     <string name="ctrl_consent">Una aplicación quiere capturar el tráfico de tu dispositivo.
@@ -221,7 +219,6 @@
     <string name="unblock">Desbloquear…</string>
     <string name="tls_decryption">Descifrado TLS</string>
     <string name="tls_decryption_summary">Descifra el tráfico SSL/TLS por medio de un ataque de intermediario (mitm). Esto podría funcionar con algunas aplicaciones, verifica la guía de usuario</string>
-    <string name="traffic_inspection">Inspección de trafico</string>
     <string name="mitm_start_failed">No se ha podido iniciar el servicio mitm. Intenta abrir la aplicación mitm manualmente y vuelve a intentarlo</string>
     <string name="mitm_setup_wizard">Asistente de configuración mitm</string>
     <string name="install_action">Instalar</string>
@@ -545,7 +542,6 @@
     <string name="update_action">Actualizar</string>
     <string name="tcp_collector_info">Colector TCP: %1$s:%2$d</string>
     <string name="tcp_exporter">Exportador TCP</string>
-    <string name="tcp_udp_exporter">Exportador TCP/UDP</string>
     <string name="tcp_exporter_info">Envía el PCAP a un receptor TCP remoto (pcap-sobre-ip)</string>
     <string name="cidr_val">CIDR: %1$s</string>
     <string name="dump_extensions">Extensiones de PCAPdroid</string>

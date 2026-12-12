@@ -72,6 +72,7 @@ public class PCAPdroid extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        Utils.restoreAppLanguage(this);
 
         if(!isUnderTest())
             Log.init(getCacheDir().getAbsolutePath());
@@ -90,7 +91,7 @@ public class PCAPdroid extends Application {
         builder.apply();
 
         mInstance = new WeakReference<>(this);
-        mLocalizedContext = createConfigurationContext(Utils.getLocalizedConfig(this));
+        mLocalizedContext = Utils.localizedContext(this);
         mIsUsharkAvailable = CaptureService.isUsharkAvailable(this);
 
         // Listen to package events

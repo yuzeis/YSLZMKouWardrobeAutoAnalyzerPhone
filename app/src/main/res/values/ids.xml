@@ -5,7 +5,6 @@
     <item name="firewall" type="id" />
     <item name="malware_detection" type="id" />
     <!-- Kept for unreachable legacy branches in MainActivity. -->
-    <item name="action_settings" type="id" />
     <item name="open_pcap" type="id" />
     <item name="decrypt_pcap" type="id" />
 </resources>

@@ -27,7 +27,6 @@
     <string name="http_server_info">Запустить HTTP сервер для скачивания PCAP</string>
     <string name="udp_exporter_info">Отправить PCAP на удалённый UDP приёмник</string>
     <string name="http_server_port">Порт HTTP сервера</string>
-    <string name="receiver_ip_address">IP адрес сборщика</string>
     <string name="receiver_port">Порт сборщика</string>
     <string name="user_guide">Руководство пользователя</string>
     <string name="source_code">Исходный код</string>
@@ -100,7 +99,6 @@
     <string name="android_app_info">ОС Android</string>
     <string name="unknown_app_info">Пометка \"Неизвестное\" присваивается соединениям, у которых не удалось определить приложение-источник</string>
     <string name="packets_dropped">Отброшенные пакеты</string>
-    <string name="capture_prefs">Захват трафика</string>
     <string name="pending_transaction">Пожалуйста, завершите транзакцию для получения этой возможности</string>
     <string name="ctrl_consent">Внешнее приложение хочет начать захват трафика посредством PCAPdroid.\nЕсли вы не уверены (или это не вы), то отклоните запрос</string>
     <string name="deny">Отклонить</string>
@@ -207,7 +205,6 @@
     <string name="unblock">Разблокировать…</string>
     <string name="tls_decryption">Дешифрование TLS</string>
     <string name="tls_decryption_summary">Расшифровка SSL/TLS потока данных посредством MITM (Man-in-the-middle, \"человек по середине\"). Это может работать с некоторыми приложениями, ознакомьтесь с руководством пользователя</string>
-    <string name="traffic_inspection">Просмотр потока данных</string>
     <string name="mitm_setup_wizard">Мастер настройки mitm</string>
     <string name="install_action">Установить</string>
     <string name="export_action">Экспорт</string>
@@ -516,7 +513,6 @@
     <string name="api_key_discard_confirm">Вы действительно хотите сбросить текущий ключ API и создать новый?</string>
     <string name="tcp_collector_info">TCP сборщик: %1$s:%2$d</string>
     <string name="tcp_exporter">TCP экспортер</string>
-    <string name="tcp_udp_exporter">TCP/UDP экспортёр</string>
     <string name="generate_api_key">Сгенерировать ключ API</string>
     <string name="show_api_key">Показать ключ API</string>
     <string name="api_key">Ключ API</string>

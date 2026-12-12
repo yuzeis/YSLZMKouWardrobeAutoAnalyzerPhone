@@ -1,6 +1,5 @@
 package com.emanuelef.remote_capture.activities;
 
-import android.content.Context;
 import android.os.Bundle;
 import android.view.MenuItem;
 import android.view.View;
@@ -42,13 +41,6 @@ public class BaseActivity extends AppCompatActivity {
                 return insets;
             });
         }
-    }
-
-    @Override
-    protected void attachBaseContext(Context base) {
-        // Ensure that the selected locale is used
-        applyOverrideConfiguration(Utils.getLocalizedConfig(base));
-        super.attachBaseContext(base);
     }
 
     protected void displayBackAction() {

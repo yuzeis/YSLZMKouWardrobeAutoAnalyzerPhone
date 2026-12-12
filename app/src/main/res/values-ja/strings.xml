@@ -27,7 +27,6 @@
     <string name="http_server_info">PCAP をダウンロードするために HTTP サーバーを開始します</string>
     <string name="udp_exporter_info">PCAP をリモート UDP レシーバーに送信します</string>
     <string name="http_server_port">HTTP サーバー ポート</string>
-    <string name="receiver_ip_address">コントローラー IP アドレス</string>
     <string name="receiver_port">コントローラー ポート</string>
     <string name="user_guide">ユーザー ガイド</string>
     <string name="source_code">ソース コード</string>
@@ -103,7 +102,6 @@
     <string name="android_app_info">Android システム</string>
     <string name="unknown_app_info">どのアプリの接続かわからない場合に「不明」と表示されます</string>
     <string name="packets_dropped">ドロップ済みパケット</string>
-    <string name="capture_prefs">キャプチャ</string>
     <string name="pending_transaction">決済を完了させて機能を回復させてください</string>
     <string name="ctrl_consent">アプリはデバイスのトラフィックをキャプチャしようとしています。よくわからない場合は拒否してください</string>
     <string name="deny">拒否</string>

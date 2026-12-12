@@ -235,14 +235,12 @@
     <string name="http_server">HTTP server</string>
     <string name="udp_exporter">UDP exporter</string>
     <string name="tcp_exporter">TCP exporter</string>
-    <string name="tcp_udp_exporter">TCP/UDP exporter</string>
     <string name="no_dump">No dump</string>
     <string name="no_dump_info">Traffic will not be dumped</string>
     <string name="http_server_info">Start an HTTP server for the PCAP download</string>
     <string name="udp_exporter_info">Send the PCAP to a remote UDP receiver</string>
     <string name="tcp_exporter_info">Send the PCAP to a remote TCP receiver (pcap-over-ip)</string>
     <string name="http_server_port">HTTP server port</string>
-    <string name="receiver_ip_address">Collector IP address</string>
     <string name="receiver_port">Collector port</string>
     <string name="traffic_dump">Traffic dump</string>
     <string name="user_guide">User guide</string>
@@ -295,6 +293,11 @@
     <string name="conn_status_unreachable">Unreachable</string>
     <string name="other_prefs">Other</string>
     <string name="app_language">App language</string>
+    <string name="yka_general_settings">General</string>
+    <string name="yka_sound_setting_summary">Play sounds when capture starts and finishes</string>
+    <string name="yka_upload_settings">Diagnostic uploads</string>
+    <string name="yka_custom_receiver_host">Receiver hostname</string>
+    <string name="yka_advanced_settings">Advanced settings</string>
     <string name="system_default">System default</string>
     <string name="no_activity_file_selection">No app found to handle file selection</string>
     <string name="file_saved_with_name">File saved as \"%1$s\"</string>
@@ -337,7 +340,6 @@
     <string name="phone_app_info">Telephony services</string>
     <string name="unknown_app_info">\"Unknown\" marks connections whose app could not be determined</string>
     <string name="packets_dropped">Packets dropped</string>
-    <string name="capture_prefs">Capture</string>
     <string name="dump_extensions">PCAPdroid extensions</string>
     <string name="dump_extensions_summary">Extend the packet dump format with additional metadata, such as the app which sent/received a given packet</string>
     <string name="dump_extensions_how_to">How to display the PCAPdroid dump extensions in Wireshark</string>
@@ -457,7 +459,6 @@
     <string name="save_ok">Saved</string>
     <string name="tls_decryption">TLS decryption</string>
     <string name="tls_decryption_summary">Decrypt the SSL/TLS traffic by performing mitm. This may now work with some apps, check out the user guide</string>
-    <string name="traffic_inspection">Traffic inspection</string>
     <string name="mitm_start_failed">Could not start the mitm service. Try to open the mitm addon app manually and retry</string>
     <string name="mitm_setup_wizard">Mitm setup wizard</string>
     <string name="install_action">Install</string>

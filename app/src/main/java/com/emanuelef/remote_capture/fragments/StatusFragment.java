@@ -74,7 +74,6 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
     private MenuItem mOpenPcap;
     private MenuItem mDecryptPcap;
     private ImageView mFilterIcon;
-    private MenuItem mMenuSettings;
     private TextView mInterfaceInfo;
     private View mCollectorInfoLayout;
     private TextView mCollectorInfoText;
@@ -87,6 +86,11 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
     private SwitchCompat mAppFilterSwitch;
     private Set<String> mAppFilter;
     private TextView mFilterRootDecryptionWarning;
+    private final SharedPreferences.OnSharedPreferenceChangeListener mSoundPreferenceListener =
+            (preferences, key) -> {
+                if(Prefs.PREF_YKA_SOUND_ENABLED.equals(key) && mYkaSoundSwitch != null)
+                    mYkaSoundSwitch.setChecked(Prefs.isYkaSoundEnabled(preferences));
+            };
 
     @Override
     public void onAttach(@NonNull Context context) {
@@ -106,6 +110,8 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
     public void onDestroyView() {
         if(mActivity != null)
             mActivity.setAppStateListener(null);
+        if(mPrefs != null)
+            mPrefs.unregisterOnSharedPreferenceChangeListener(mSoundPreferenceListener);
         mMenu = null;
         mStartBtn = null;
         mYkaSoundSwitch = null;
@@ -113,7 +119,6 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
         mOpenPcap = null;
         mDecryptPcap = null;
         mFilterIcon = null;
-        mMenuSettings = null;
         mInterfaceInfo = null;
         mCollectorInfoLayout = null;
         mCollectorInfoText = null;
@@ -152,6 +157,7 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
         mQuickSettings = view.findViewById(R.id.quick_settings);
         mFilterRootDecryptionWarning = view.findViewById(R.id.app_filter_root_decryption_warning);
         mPrefs = PreferenceManager.getDefaultSharedPreferences(mActivity);
+        mPrefs.registerOnSharedPreferenceChangeListener(mSoundPreferenceListener);
         mAppFilter = Prefs.getAppFilter(mPrefs);
 
         PrefSpinner.init(view.findViewById(R.id.dump_mode_spinner),
@@ -200,15 +206,19 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
         if(soundItem != null) {
             View actionView = soundItem.getActionView();
             if(actionView != null) {
-                mYkaSoundSwitch = actionView.findViewById(R.id.yka_sound_switch);
-                mYkaSoundSwitch.setChecked(Prefs.isYkaSoundEnabled(mPrefs));
-                mYkaSoundSwitch.setOnCheckedChangeListener((button, checked) ->
-                        mPrefs.edit().putBoolean(Prefs.PREF_YKA_SOUND_ENABLED, checked).apply());
-                actionView.setOnClickListener(v -> mYkaSoundSwitch.toggle());
+                SwitchMaterial soundSwitch = actionView.findViewById(R.id.yka_sound_switch);
+                mYkaSoundSwitch = soundSwitch;
+                // The shared preference owns the checked state.
+                soundSwitch.setSaveFromParentEnabled(false);
+                soundSwitch.setChecked(Prefs.isYkaSoundEnabled(mPrefs));
+                soundSwitch.setOnCheckedChangeListener((button, checked) -> {
+                    if(Prefs.isYkaSoundEnabled(mPrefs) != checked)
+                        mPrefs.edit().putBoolean(Prefs.PREF_YKA_SOUND_ENABLED, checked).apply();
+                });
+                actionView.setOnClickListener(v -> soundSwitch.toggle());
             }
         }
         mStopBtn = mMenu.findItem(R.id.action_stop);
-        mMenuSettings = mMenu.findItem(R.id.action_settings);
         mOpenPcap = mMenu.findItem(R.id.open_pcap);
         mDecryptPcap = mMenu.findItem(R.id.decrypt_pcap);
         if(mDecryptPcap != null)
@@ -361,8 +371,6 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
                 mStartBtn.setVisible(false);
                 mStopBtn.setEnabled(true);
                 mStopBtn.setVisible(!CaptureService.isAlwaysOnVPN());
-                if(mMenuSettings != null)
-                    mMenuSettings.setEnabled(false);
                 if(mOpenPcap != null)
                     mOpenPcap.setEnabled(false);
                 if(mDecryptPcap != null)
@@ -371,8 +379,6 @@ public class StatusFragment extends Fragment implements AppStateListener, MenuPr
                 mStopBtn.setVisible(false);
                 mStartBtn.setEnabled(true);
                 mStartBtn.setVisible(!CaptureService.isAlwaysOnVPN());
-                if(mMenuSettings != null)
-                    mMenuSettings.setEnabled(true);
                 if(mOpenPcap != null)
                     mOpenPcap.setEnabled(true);
                 if(mDecryptPcap != null)

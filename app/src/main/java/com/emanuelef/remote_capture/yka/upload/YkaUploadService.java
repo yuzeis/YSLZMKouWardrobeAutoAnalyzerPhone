@@ -265,6 +265,7 @@ public final class YkaUploadService extends Service {
 
     private static void postDeferredNotification(Context context) {
         try {
+            context = Utils.localizedContext(context);
             NotificationManager manager = (NotificationManager) context.getSystemService(
                     Context.NOTIFICATION_SERVICE);
             if(manager == null) return;
@@ -290,6 +291,10 @@ public final class YkaUploadService extends Service {
         } catch(RuntimeException error) {
             Log.w(TAG, "Could not publish deferred-upload notification: " + error);
         }
+    }
+
+    @Override protected void attachBaseContext(Context base) {
+        super.attachBaseContext(Utils.localizedContext(base));
     }
 
     @Override public void onCreate() {

@@ -78,7 +78,6 @@
     <string name="last_blacklists_update">Letzte Aktualisierung</string>
     <string name="select_all">Alles auswählen</string>
     <string name="enable_socks5_proxy_summary">Umleiten aller TCP-Verbindungen an einen SOCKS5 Proxy</string>
-    <string name="receiver_ip_address">Empfänger-IP-Adresse</string>
     <string name="malware_detection_learn_more">Erfahre mehr über die Malware-Erkennungsfunktion</string>
     <string name="save_ok">Gespeichert</string>
     <string name="internet">Internet</string>
@@ -136,7 +135,6 @@
     <string name="malware_detection">Malware-Erkennung</string>
     <string name="reset">Zurücksetzen</string>
     <string name="feature_not_available">Diese Funktion ist derzeit für dein Gerät nicht verfügbar</string>
-    <string name="capture_prefs">Aufnehmen</string>
     <string name="ctrl_consent">Eine App möchte den Datenverkehr Ihres Geräts aufnehmen. 
 \nLehne ab, wenn du dir nicht sicher bist</string>
     <string name="capture_interface">Aufnahmeschnittstelle</string>
@@ -347,7 +345,6 @@
     <string name="mitm_skip_notice">Das mitm-Zertifikat scheint nicht installiert zu sein. Wenn Sie fortfahren, schlägt die Entschlüsselung möglicherweise fehl</string>
     <string name="mitm_wizard_description">Konfigurieren des Geräts für die TLS-Entschlüsselung</string>
     <string name="traffic_dump">Traffic-Dump</string>
-    <string name="traffic_inspection">Datenverkehrskontrolle</string>
     <string name="tls_decryption_summary">Entschlüssel den SSL/TLS-Datenverkehr, durch ausführen von mitm. Dies kann jetzt mit einigen Apps funktionieren, siehe im Benutzerhandbuch nach</string>
     <string name="mitm_setup_wizard">Mitm-Einrichtungsassistent</string>
     <string name="mitm_start_failed">Der mitm-Dienst konnte nicht gestartet werden. Versuchen Sie, die mitm Addon-App manuell zu öffnen, und versuchen Sie es erneut</string>
@@ -522,7 +519,6 @@
     <string name="update_action">Aktualisierung</string>
     <string name="ip_address_or_cidr">IP-Adresse / CIDR</string>
     <string name="tcp_exporter">TCP-Exporter</string>
-    <string name="tcp_udp_exporter">TCP/UDP-Exporter</string>
     <string name="tcp_exporter_info">Sendet das PCAP an einen remote TCP-Empfänger (pcap-über-ip)</string>
     <string name="generate_api_key">API-Schlüssel generieren</string>
     <string name="show_api_key">API-Schlüssel anzeigen</string>

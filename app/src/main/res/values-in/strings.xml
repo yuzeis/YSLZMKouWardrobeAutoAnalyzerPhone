@@ -112,7 +112,6 @@
     <string name="netd_app_info">Daemon sistem melakukan resolusi DNS</string>
     <string name="root_app_info">Daemon sistem berjalan dengan hak istimewa maksimum</string>
     <string name="packets_dropped">Paket dikecualikan</string>
-    <string name="capture_prefs">Tangkap</string>
     <string name="allow">Izinkan</string>
     <string name="ctrl_consent_allowed">PCAPdroid: permintaan kontrol diizinkan</string>
     <string name="capture_interface">Tangkap interface</string>
@@ -187,7 +186,6 @@
     <string name="vpn_setup_failed">Tidak dapat mengatur VPN. Pastikan VPN Selalu Aktif dinonaktifkan</string>
     <string name="older_connections_notice">%1$d koneksi lama tidak ditampilkan</string>
     <string name="http_server_port">Port server HTTP</string>
-    <string name="receiver_ip_address">Alamat IP kolektor</string>
     <string name="no">Tidak</string>
     <string name="app_not_found">Tidak dapat menemukan aplikasi %1$s</string>
     <string name="active_connections">Koneksi aktif</string>
@@ -260,7 +258,6 @@
     <string name="unblock">Buka blokir…</string>
     <string name="tls_decryption">Dekripsi TLS</string>
     <string name="tls_decryption_summary">Dekripsi lalu lintas SSL/TLS dengan melakukan mitm. Saat ini dapat bekerja dengan beberapa aplikasi, lihat panduan pengguna</string>
-    <string name="traffic_inspection">Inspeksi lalu lintas</string>
     <string name="mitm_start_failed">Tidak dapat memulai layanan mitm. Coba buka aplikasi addon mitm secara manual dan coba lagi</string>
     <string name="mitm_setup_wizard">Petunjuk instalasi Mitm</string>
     <string name="install_action">Instal</string>
@@ -552,7 +549,6 @@
     <string name="cidr_val">CIDR: %1$s</string>
     <string name="tcp_collector_info">Kolektor TCP: %1$s:%2$d</string>
     <string name="tcp_exporter">Eksportir TCP</string>
-    <string name="tcp_udp_exporter">Eksportir TCP/UDP</string>
     <string name="tcp_exporter_info">Kirim PCAP ke penerima TCP jarak jauh (pcap-over-ip)</string>
     <string name="generate_api_key">Hasilkan kunci API</string>
     <string name="show_api_key">Tampilkan kunci API</string>

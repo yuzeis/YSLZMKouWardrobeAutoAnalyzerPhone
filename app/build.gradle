@@ -30,14 +30,14 @@ android {
         minSdkVersion 21
         compileSdk 35
         targetSdk 35
-        versionCode 10801
-        versionName "Ver1.8-beta1-Menschwerdung"
+        versionCode 10802
+        versionName "Ver1.8-beta2-Menschwerdung"
         buildConfigField 'String', 'YKA_COLLECTOR_HOST', ykaCollectorHost ? '"' + ykaCollectorHost + '"' : 'null'
 
         // only include full translations
         // NOTE: keep in sync with locales_config.xml
         resourceConfigurations += ["en", "ar", "az", "de", "es", "in", "it", "pl", "pt-rBR", "ru", "ta", "tr",
-                                   "uk", "zh-rCN"]
+                                   "uk", "zh", "zh-rCN"] // AndroidX still ships region-specific Chinese strings
     }
 
     flavorDimensions = ["type"]
