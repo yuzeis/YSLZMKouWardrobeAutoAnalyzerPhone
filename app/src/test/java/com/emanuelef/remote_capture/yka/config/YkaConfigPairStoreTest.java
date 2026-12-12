@@ -13,8 +13,12 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -24,6 +28,8 @@ import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
@@ -33,6 +39,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @Config(sdk = 28)
 public class YkaConfigPairStoreTest {
     private static final long NOW = Instant.parse("2026-10-01T00:00:00Z").toEpochMilli();
+    private static final String CONFIG_URL = "https://gitee.com/test/raw/main/config.json";
+    private static final String DICTIONARY_URL = "https://gitee.com/test/raw/main/dictionary.json";
     private static KeyPair key;
     private static byte[] trust;
     private static JsonObject configRoot;
@@ -73,6 +81,106 @@ public class YkaConfigPairStoreTest {
         Assert.assertTrue(YkaConfigUpdater.activateDownloadedPair(upgraded,
                 HttpURLConnection.HTTP_NOT_MODIFIED, c10, d6));
         Assert.assertEquals(6, upgraded.snapshot().dictionary().dictionaryVersion());
+    }
+
+    @Test public void dictionaryAndConfigCheckForUpdatesIndependently() throws Exception {
+        File base = temporaryFolder.newFolder("dictionary-conditional");
+        byte[] c9 = config(9, "cfg-v9"), c10 = config(10, "cfg-v10");
+        byte[] d5 = dictionary(5, "dict-v5"), d6 = dictionary(6, "dict-v6");
+        byte[] d7 = dictionary(7, "dict-v7");
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 200, null, "\"dict-6\"", d6));
+
+        // New store objects must revalidate the pair and its saved dictionary validator.
+        update(base, c9, d5, DICTIONARY_URL,
+                notModified(CONFIG_URL, "\"config-9\""),
+                notModified(DICTIONARY_URL, "\"dict-6\""));
+        Assert.assertEquals(6, pair(base, c9, d5).snapshot().dictionary().dictionaryVersion());
+
+        update(base, c9, d5, DICTIONARY_URL,
+                notModified(CONFIG_URL, "\"config-9\""),
+                reply(DICTIONARY_URL, 200, "\"dict-6\"", "\"dict-7\"", d7));
+        Assert.assertEquals(7, pair(base, c9, d5).snapshot().dictionary().dictionaryVersion());
+
+        update(base, c9, d5, DICTIONARY_URL,
+                config200("\"config-9\"", "\"config-10\"", c10),
+                notModified(DICTIONARY_URL, "\"dict-7\""));
+        YkaConfigDictionaryPairStore.Snapshot active = pair(base, c9, d5).snapshot();
+        Assert.assertEquals(10, active.config().configVersion());
+        Assert.assertEquals(7, active.dictionary().dictionaryVersion());
+    }
+
+    @Test public void dictionaryValidatorIsScopedToSourceAndRedirectResource() throws Exception {
+        File base = temporaryFolder.newFolder("dictionary-source");
+        byte[] c9 = config(9, "cfg-v9"), d5 = dictionary(5, "dict-v5");
+        String firstMirror = "https://raw.giteeusercontent.com/test/dictionary.json";
+        String secondMirror = "https://raw.giteeusercontent.com/test/new-dictionary.json";
+        String alternateSource = "https://gitee.com/test/raw/main/other.json";
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                redirect(DICTIONARY_URL, firstMirror),
+                reply(firstMirror, 200, null, "W/\"shared\"", d5));
+        update(base, c9, d5, DICTIONARY_URL,
+                notModified(CONFIG_URL, "\"config-9\""),
+                redirect(DICTIONARY_URL, firstMirror),
+                notModified(firstMirror, "W/\"shared\""));
+        update(base, c9, d5, DICTIONARY_URL,
+                notModified(CONFIG_URL, "\"config-9\""),
+                redirect(DICTIONARY_URL, secondMirror),
+                reply(secondMirror, 200, null, "W/\"shared\"", d5));
+        update(base, c9, d5, alternateSource,
+                notModified(CONFIG_URL, "\"config-9\""),
+                redirect(alternateSource, secondMirror),
+                reply(secondMirror, 200, null, "W/\"shared\"", d5));
+    }
+
+    @Test public void rejectedDictionaryAndInvalid304CannotPoisonCache() throws Exception {
+        File base = temporaryFolder.newFolder("dictionary-rejected");
+        byte[] c9 = config(9, "cfg-v9"), d5 = dictionary(5, "dict-v5");
+        byte[] d6 = dictionary(6, "dict-v6");
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 200, null, "\"dict-6\"", d6));
+        Assert.assertThrows(IOException.class, () -> update(base, c9, d5, DICTIONARY_URL,
+                notModified(CONFIG_URL, "\"config-9\""),
+                reply(DICTIONARY_URL, 200, "\"dict-6\"", "\"unverified\"",
+                        "{}".getBytes(StandardCharsets.US_ASCII))));
+        Assert.assertEquals(6, pair(base, c9, d5).snapshot().dictionary().dictionaryVersion());
+
+        Assert.assertThrows(IOException.class, () -> update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 304, "\"dict-6\"", "\"unverified\"", null)));
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 200, null, "\"dict-6\"", d6));
+        Assert.assertEquals(6, pair(base, c9, d5).snapshot().dictionary().dictionaryVersion());
+    }
+
+    @Test public void dictionary304CannotReuseAnOlderOrMissingLocalCopy() throws Exception {
+        File base = temporaryFolder.newFolder("dictionary-changed");
+        byte[] c9 = config(9, "cfg-v9"), d5 = dictionary(5, "dict-v5");
+        byte[] d6 = dictionary(6, "dict-v6"), d7 = dictionary(7, "dict-v7");
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 200, null, "\"dict-6\"", d6));
+        HttpReply stale = notModified(DICTIONARY_URL, "\"dict-6\"");
+        stale.beforeResponse = () -> Assert.assertTrue(pair(base, c9, d5)
+                .activateRemotePair(c9, d7));
+        Assert.assertThrows(IOException.class, () -> update(base, c9, d5, DICTIONARY_URL,
+                notModified(CONFIG_URL, "\"config-9\""), stale));
+        Assert.assertEquals(7, pair(base, c9, d5).snapshot().dictionary().dictionaryVersion());
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 200, null, "\"dict-7\"", d7));
+
+        Files.delete(new File(base, "yka-c1-dictionary/current.json").toPath());
+        Assert.assertFalse(pair(base, c9, d5).hasCommittedManifest());
+        update(base, c9, d5, DICTIONARY_URL,
+                config200(null, "\"config-9\"", c9),
+                reply(DICTIONARY_URL, 200, null, "\"dict-8\"", dictionary(8, "dict-v8")));
+        Assert.assertTrue(pair(base, c9, d5).hasCommittedManifest());
+        Assert.assertEquals(8, pair(base, c9, d5).snapshot().dictionary().dictionaryVersion());
     }
 
     @Test public void staleDictionaryRejectionLeavesTheActivePairAndFloorsAlone()
@@ -268,6 +376,83 @@ public class YkaConfigPairStoreTest {
         Assert.assertEquals("\"e8\"", store.storedEtag());
         store.clearEtag();
         Assert.assertNull(store.storedEtag());
+    }
+
+    private static void update(File base, byte[] builtinConfig, byte[] builtinDictionary,
+                               String source, HttpReply... replies) throws IOException {
+        ArrayDeque<HttpReply> pending = new ArrayDeque<>(Arrays.asList(replies));
+        try {
+            YkaConfigUpdater.updateOnce(new YkaConfigUpdater.Source(true, CONFIG_URL,
+                            source, 1000, 1000), configStore(base, builtinConfig),
+                    pair(base, builtinConfig, builtinDictionary),
+                    url -> pending.remove().open(url));
+        } finally {
+            Assert.assertTrue("all expected requests must be made", pending.isEmpty());
+        }
+    }
+
+    private static HttpReply config200(String requestEtag, String responseEtag, byte[] document) {
+        return reply(CONFIG_URL, 200, requestEtag, responseEtag, document);
+    }
+
+    private static HttpReply notModified(String url, String etag) {
+        return reply(url, 304, etag, etag, null);
+    }
+
+    private static HttpReply redirect(String url, String location) {
+        HttpReply reply = reply(url, 302, null, null, null);
+        reply.location = location;
+        return reply;
+    }
+
+    private static HttpReply reply(String url, int status, String requestEtag,
+                                   String responseEtag, byte[] document) {
+        return new HttpReply(url, status, requestEtag, responseEtag, document);
+    }
+
+    private static final class HttpReply {
+        final String resource;
+        final int status;
+        final String requestEtag;
+        final String responseEtag;
+        final byte[] document;
+        String location;
+        Runnable beforeResponse;
+
+        HttpReply(String resource, int status, String requestEtag, String responseEtag,
+                  byte[] document) {
+            this.resource = resource;
+            this.status = status;
+            this.requestEtag = requestEtag;
+            this.responseEtag = responseEtag;
+            this.document = document;
+        }
+
+        HttpURLConnection open(URL url) {
+            Assert.assertEquals(resource, url.toExternalForm());
+            return new HttpURLConnection(url) {
+                @Override public void connect() {}
+                @Override public void disconnect() {}
+                @Override public boolean usingProxy() { return false; }
+
+                @Override public int getResponseCode() {
+                    Assert.assertEquals(requestEtag, getRequestProperty("If-None-Match"));
+                    if(beforeResponse != null) beforeResponse.run();
+                    return status;
+                }
+
+                @Override public String getHeaderField(String name) {
+                    if("Location".equalsIgnoreCase(name)) return location;
+                    if("ETag".equalsIgnoreCase(name)) return responseEtag;
+                    return null;
+                }
+
+                @Override public InputStream getInputStream() {
+                    Assert.assertNotNull("a 304 or redirect has no response body", document);
+                    return new ByteArrayInputStream(document);
+                }
+            };
+        }
     }
 
     private static YkaConfigDictionaryPairStore pair(File base, byte[] builtinConfig,

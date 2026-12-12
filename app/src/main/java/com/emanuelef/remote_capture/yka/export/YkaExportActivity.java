@@ -502,7 +502,10 @@ public final class YkaExportActivity extends AppCompatActivity {
             mSaveUri = null;
             mSaveFormat = null;
             mSource.setText(source);
-            mStatus.setText(getString(R.string.yka_export_failed, safeMessage(error)));
+            if(error instanceof ImportInputUnavailableException)
+                mStatus.setText(R.string.yka_export_input_unavailable);
+            else
+                mStatus.setText(getString(R.string.yka_export_failed, safeMessage(error)));
             mOutput.setText("");
             setImportEnabled(true);
             setActionsEnabled(false);
@@ -817,9 +820,11 @@ public final class YkaExportActivity extends AppCompatActivity {
                             ? stat.name : uri.getLastPathSegment();
                     try(InputStream stream = app.getContentResolver().openInputStream(uri)) {
                         if(stream == null)
-                            throw new IOException("content provider returned no stream");
+                            throw new ImportInputUnavailableException(null);
                         text = decodeUtf8(readBounded(stream,
                                 YkaExportCodec.MAX_BASE64_CHARACTERS));
+                    } catch(FileNotFoundException | SecurityException unavailable) {
+                        throw new ImportInputUnavailableException(unavailable);
                     }
                 }
                 YkaConfigDictionaryPairStore.Snapshot pair = null;
@@ -854,7 +859,8 @@ public final class YkaExportActivity extends AppCompatActivity {
                     if(uri != null)
                         prepareSelection(current, null, uri, null);
                     else
-                        publish(current, InputSelection.failed(null, missing));
+                        publish(current, InputSelection.failed(null,
+                                new ImportInputUnavailableException(missing)));
                 } catch(Exception error) {
                     publish(current, InputSelection.failed(null, error));
                 }
@@ -953,6 +959,13 @@ public final class YkaExportActivity extends AppCompatActivity {
             if(current != null)
                 worker.execute(() -> cacheFile(current).delete());
             worker.shutdown();
+        }
+    }
+
+    /** The selected document or its private recovery copy is no longer readable. */
+    private static final class ImportInputUnavailableException extends IOException {
+        ImportInputUnavailableException(@Nullable Throwable cause) {
+            super(cause);
         }
     }
 

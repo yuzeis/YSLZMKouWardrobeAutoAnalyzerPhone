@@ -154,8 +154,9 @@ public class YkaUploadResumeTest {
         return new YkaUploadClient(transport, PRIMARY, FALLBACK, "resume-request", null,
                 new YkaUploadClient.InitializationObserver() {
                     @Override public void onInitializeCommitted(YkaCollectorEndpoint endpoint) {}
-                    @Override public void onUploadProgress(long confirmedBytes, long totalBytes) {
+                    @Override public void onUploadProgress(long confirmedBytes, long totalBytes, int nextPart) {
                         assertEquals(transport.bundle.sizeBytes(), totalBytes);
+                        assertEquals(transport.response.nextPart + transport.chunks.size(), nextPart);
                         transport.events.add("progress:" + confirmedBytes);
                     }
                     @Override public void onFinalizing() {

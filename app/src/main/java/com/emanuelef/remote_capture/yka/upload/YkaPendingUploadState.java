@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -192,7 +193,8 @@ public final class YkaPendingUploadState {
             for(String name : new String[]{"fallback_host", "fallback_port", "bound_host",
                     "bound_port", "bound_is_fallback", "consecutive_failures", "last_error_type",
                     "last_error_message", "retry_after_seconds", "retry_after_epoch_ms",
-                    "remaining_daily_uploads"}) next.remove(name);
+                    "remaining_daily_uploads", "manual_retry", "confirmed_bytes",
+                    "confirmation_epoch_ms"}) next.remove(name);
 
             File temp = File.createTempFile(FILE_NAME + "-", ".tmp", directory);
             try {
@@ -260,9 +262,23 @@ public final class YkaPendingUploadState {
         throw new IOException("pending upload is bound to an unknown collector");
     }
 
+    // Checkpoint these fields with the next state transition, never fsync per chunk.
+    synchronized void noteProgress(long confirmedBytes, long confirmedAt) {
+        value.addProperty("confirmed_bytes", confirmedBytes);
+        value.addProperty("confirmation_epoch_ms", confirmedAt);
+    }
+
+    synchronized void addProgressTo(Map<String, Object> diagnostics) throws IOException {
+        if(value.has("confirmed_bytes") && value.has("confirmation_epoch_ms")) {
+            diagnostics.put("confirmed_bytes", requiredLong("confirmed_bytes"));
+            diagnostics.put("confirmation_epoch_ms", requiredLong("confirmation_epoch_ms"));
+        }
+    }
+
     public synchronized void markUploading() throws IOException {
         value.addProperty("status", "uploading");
         value.addProperty("attempt_count", Math.addExact(requiredLong("attempt_count"), 1));
+        value.remove("manual_retry");
         value.addProperty("retryable", true);
         value.remove("last_error_type");
         value.remove("last_error_message");
@@ -292,9 +308,10 @@ public final class YkaPendingUploadState {
 
     public synchronized void markFailed(Throwable error) throws IOException {
         int failures = Math.min(consecutiveFailures() + 1, MAX_CONSECUTIVE_FAILURES);
-        boolean retryable = failures < MAX_CONSECUTIVE_FAILURES
-                && (!(error instanceof YkaUploadHttpException)
-                || ((YkaUploadHttpException) error).canRetry());
+        boolean transientFailure = !(error instanceof YkaUploadHttpException)
+                || ((YkaUploadHttpException) error).canRetry();
+        boolean retryable = failures < MAX_CONSECUTIVE_FAILURES && transientFailure;
+        value.addProperty("manual_retry", !retryable && transientFailure && error instanceof IOException);
         value.addProperty("status", "failed");
         value.addProperty("consecutive_failures", failures);
         value.addProperty("retryable", retryable);
@@ -309,6 +326,7 @@ public final class YkaPendingUploadState {
     }
 
     public synchronized long markRateLimited(YkaUploadProtocol.DailyLimit limit) throws IOException {
+        value.remove("manual_retry");
         value.addProperty("status", "rate_limited");
         value.addProperty("retryable", true);
         value.remove("consecutive_failures");
@@ -340,6 +358,26 @@ public final class YkaPendingUploadState {
     synchronized boolean isRetryable() {
         JsonElement retryable = value.get("retryable");
         return retryable == null || retryable.isJsonNull() || retryable.getAsBoolean();
+    }
+
+    synchronized boolean isRateLimited() throws IOException {
+        return "rate_limited".equals(requiredString("status"));
+    }
+
+    synchronized boolean pausedForConfirmation() throws IOException {
+        JsonElement flag = value.get("manual_retry");
+        return flag != null && flag.isJsonPrimitive() && flag.getAsJsonPrimitive().isBoolean()
+                && flag.getAsBoolean() && "failed".equals(requiredString("status"))
+                && !isRetryable() && consecutiveFailures() == MAX_CONSECUTIVE_FAILURES;
+    }
+
+    synchronized void resumeConfirmedUpload() throws IOException {
+        if(!pausedForConfirmation()) throw new IOException("upload is not paused");
+        // One more try for this same archive. Another failure pauses it again.
+        value.addProperty("status", "pending");
+        value.addProperty("retryable", true);
+        value.remove("manual_retry");
+        touchAndWrite();
     }
 
     private int consecutiveFailures() throws IOException {

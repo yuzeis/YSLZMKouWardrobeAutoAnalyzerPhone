@@ -23,7 +23,9 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -103,7 +105,7 @@ public class YkaAutoCaptureControllerRobolectricTest {
 
     @Test public void targetDataWithoutASpoolCannotPublishAnOlderCandidate() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        InputFailureListener listener = new InputFailureListener();
+        TerminalListener listener = new TerminalListener();
         try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
             armStableCandidate(controller);
             Path directory = new File(context.getCacheDir(), "yka-auto-capture").toPath();
@@ -127,7 +129,7 @@ public class YkaAutoCaptureControllerRobolectricTest {
 
     @Test public void unreadableSpooledWindowCannotPublishAnOlderCandidate() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        InputFailureListener listener = new InputFailureListener();
+        TerminalListener listener = new TerminalListener();
         try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
             armStableCandidate(controller);
             YkaPcapNgRollingSpool spool = (YkaPcapNgRollingSpool)getField(controller, "mSpool");
@@ -149,20 +151,26 @@ public class YkaAutoCaptureControllerRobolectricTest {
     @Test public void truncatedChunkWithKnownTargetDataCannotPublishAnOlderCandidate()
             throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        InputFailureListener listener = new InputFailureListener();
+        TerminalListener listener = new TerminalListener();
         try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
             armStableCandidate(controller);
             byte[] target = tcpPacketBlock(controller.primaryServicePort());
+            YkaPcapNgRollingSpool spool = (YkaPcapNgRollingSpool)getField(controller, "mSpool");
+            spool.append(target);
+            setField(controller, "mCaptureGeneration", 8L);
             // The incomplete suffix forces the filter to reject the preceding complete packet too.
             byte[] incompleteChunk = Arrays.copyOf(target, target.length + 1);
             Assert.assertTrue(controller.offerResult(incompleteChunk).matchedTarget);
             assertInputLoss(controller, listener, "filter target packets");
+            Assert.assertEquals(true, listener.diagnostics.get("pending_input"));
+            Assert.assertEquals(8L, listener.diagnostics.get("capture_generation"));
+            Assert.assertEquals((long)target.length, listener.diagnostics.get("spooled_input_bytes"));
         }
     }
 
     @Test public void damageAheadOfTargetDataCannotPublishAnOlderCandidate() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        InputFailureListener listener = new InputFailureListener();
+        TerminalListener listener = new TerminalListener();
         try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
             armStableCandidate(controller);
             byte[] target = tcpPacketBlock(controller.primaryServicePort());
@@ -177,7 +185,7 @@ public class YkaAutoCaptureControllerRobolectricTest {
 
     @Test public void damagedChunkBeforeAnyTargetDataIsStillIgnored() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        InputFailureListener listener = new InputFailureListener();
+        TerminalListener listener = new TerminalListener();
         try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
             YkaPcapNgRollingSpool spool = (YkaPcapNgRollingSpool)getField(controller, "mSpool");
             spool.setHeader(pcapngHeader());
@@ -281,32 +289,94 @@ public class YkaAutoCaptureControllerRobolectricTest {
 
     @Test public void terminalCallbackIsDeliveredExactlyOnce() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
-        AtomicInteger successes = new AtomicInteger();
-        AtomicInteger failures = new AtomicInteger();
-        YkaAutoCaptureController.Listener listener = new YkaAutoCaptureController.Listener() {
-            @Override public void onSuccess(YkaAutoCaptureProcessor.Result result) {
-                successes.incrementAndGet();
-            }
+        TerminalListener listener = new TerminalListener();
+        try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
+            armStableCandidate(controller);
+            completeCandidateFromTimer(controller);
+            Assert.assertEquals("stable_candidate", listener.diagnostics.get("terminal_path"));
+            Assert.assertEquals(7L, listener.diagnostics.get("capture_generation"));
+            Assert.assertEquals(7L, listener.diagnostics.get("last_analysis_generation"));
+            Assert.assertEquals(7L, listener.diagnostics.get("candidate_generation"));
+            Assert.assertEquals(false, listener.diagnostics.get("pending_input"));
 
-            @Override public void onFailure(String reason) {
-                failures.incrementAndGet();
-            }
-        };
-        YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener);
-        try {
             Method success = YkaAutoCaptureController.class.getDeclaredMethod(
                     "deliverSuccess", YkaAutoCaptureController.Listener.class,
-                    YkaAutoCaptureProcessor.Result.class, long.class);
+                    YkaAutoCaptureProcessor.Result.class, long.class, Map.class);
             success.setAccessible(true);
-            YkaAutoCaptureProcessor.Result candidate = result("profile", "configuration");
+            success.invoke(controller, listener, getField(controller, "mCandidateResult"),
+                    1_200L, Collections.emptyMap());
 
-            success.invoke(controller, listener, candidate, 1_200L);
-            success.invoke(controller, listener, candidate, 1_200L);
+            Assert.assertEquals(1, listener.diagnosticCallbacks.get());
+            Assert.assertEquals(1, listener.successes.get());
+            Assert.assertNull(listener.reason.get());
+        }
+    }
 
-            Assert.assertEquals(1, successes.get());
-            Assert.assertEquals(0, failures.get());
+    @Test public void retainedCandidateReportsItsOlderInputGeneration() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        TerminalListener listener = new TerminalListener();
+        try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
+            armStableCandidate(controller);
+            setField(controller, "mCaptureGeneration", 8L);
+            setField(controller, "mLastAnalyzedCaptureGeneration", 8L);
+
+            completeCandidateFromTimer(controller);
+
+            Assert.assertEquals(1, listener.successes.get());
+            Assert.assertEquals("retained_after_newer_input",
+                    listener.diagnostics.get("terminal_path"));
+            Assert.assertEquals(7L, listener.diagnostics.get("candidate_generation"));
+            Assert.assertEquals(8L, listener.diagnostics.get("last_analysis_generation"));
+            Assert.assertEquals(8L, listener.diagnostics.get("capture_generation"));
+            Assert.assertEquals(false, listener.diagnostics.get("pending_input"));
+        }
+    }
+
+    @Test(timeout = 20000L)
+    public void finalAnalysisTimeoutReportsRetainedCandidate() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        TerminalListener listener = new TerminalListener();
+        CountDownLatch release = new CountDownLatch(1);
+        try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, listener)) {
+            armStableCandidate(controller);
+            ExecutorService workers = (ExecutorService)getField(controller, "mCandidateWorkers");
+            CountDownLatch occupied = new CountDownLatch(2);
+            // Keep both workers occupied so the real analysis race reaches its deadline.
+            for(int i = 0; i < 2; i++) {
+                workers.submit(() -> {
+                    occupied.countDown();
+                    try {
+                        release.await();
+                    } catch(InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            Assert.assertTrue(occupied.await(5, TimeUnit.SECONDS));
+            YkaPcapNgRollingSpool spool = (YkaPcapNgRollingSpool)getField(controller, "mSpool");
+            byte[] packet = tcpPacketBlock(controller.primaryServicePort());
+            spool.append(packet);
+            setField(controller, "mCaptureGeneration", 8L);
+            // Start at the final attempt after the one allowed retry.
+            setField(controller, "mAnalysisTimeoutRetries", 1);
+            Method analyze = YkaAutoCaptureController.class.getDeclaredMethod("analyzeLatest",
+                    long.class);
+            analyze.setAccessible(true);
+            analyze.invoke(controller, (long)getField(controller, "mTaskGeneration"));
+
+            Assert.assertEquals(1, listener.successes.get());
+            Assert.assertEquals("analysis_timeout", listener.lastOutcome);
+            Assert.assertEquals("retained_after_timeout",
+                    listener.diagnostics.get("terminal_path"));
+            Assert.assertEquals(1, listener.diagnostics.get("consecutive_timeout_retries"));
+            Assert.assertEquals(7L, listener.diagnostics.get("candidate_generation"));
+            Assert.assertEquals(8L, listener.diagnostics.get("last_analysis_generation"));
+            Assert.assertEquals(8L, listener.diagnostics.get("capture_generation"));
+            Assert.assertEquals((long)packet.length, listener.diagnostics.get("spooled_input_bytes"));
+            Assert.assertEquals(pcapngHeader().length + packet.length,
+                    listener.diagnostics.get("last_analysis_window_bytes"));
         } finally {
-            controller.close();
+            release.countDown();
         }
     }
 
@@ -351,6 +421,16 @@ public class YkaAutoCaptureControllerRobolectricTest {
         }
     }
 
+    private static void completeCandidateFromTimer(YkaAutoCaptureController controller)
+            throws Exception {
+        Method complete = YkaAutoCaptureController.class.getDeclaredMethod(
+                "completeCandidateIfStable", long.class, String.class, long.class);
+        complete.setAccessible(true);
+        complete.invoke(controller, getField(controller, "mTaskGeneration"),
+                getField(controller, "mCandidateFingerprint"),
+                getField(controller, "mCandidateCaptureGeneration"));
+    }
+
     private static void armStableCandidate(YkaAutoCaptureController controller) throws Exception {
         YkaPcapNgRollingSpool spool = (YkaPcapNgRollingSpool)getField(controller, "mSpool");
         spool.setHeader(pcapngHeader());
@@ -369,7 +449,7 @@ public class YkaAutoCaptureControllerRobolectricTest {
     }
 
     private static void assertInputLoss(YkaAutoCaptureController controller,
-                                        InputFailureListener listener, String operation)
+                                        TerminalListener listener, String operation)
             throws Exception {
         Assert.assertTrue("no terminal callback after input loss",
                 listener.terminal.await(5, TimeUnit.SECONDS));
@@ -378,6 +458,10 @@ public class YkaAutoCaptureControllerRobolectricTest {
         Assert.assertTrue(listener.reason.get(), listener.reason.get().startsWith(
                 YkaAutoCaptureController.FAILURE_ANALYSIS_INPUT_LOST + ":"));
         Assert.assertTrue(listener.reason.get(), listener.reason.get().contains(operation));
+        Assert.assertEquals(1, listener.diagnosticCallbacks.get());
+        Assert.assertEquals("input_lost", listener.diagnostics.get("terminal_path"));
+        Assert.assertEquals(7L, listener.diagnostics.get("candidate_generation"));
+        Assert.assertEquals(2, listener.diagnostics.get("candidate_confirmations"));
         Assert.assertTrue((boolean)getField(controller, "mCompleted"));
         Assert.assertNull(getField(controller, "mCandidateResult"));
         Assert.assertNull(getField(controller, "mPendingTask"));
@@ -423,17 +507,31 @@ public class YkaAutoCaptureControllerRobolectricTest {
                 hash, "dictionary-id", 1L, hash, 1, 1, hash);
     }
 
-    private static final class InputFailureListener implements YkaAutoCaptureController.Listener {
+    private static final class TerminalListener implements YkaAutoCaptureController.Listener {
+        final AtomicInteger diagnosticCallbacks = new AtomicInteger();
         final AtomicInteger successes = new AtomicInteger();
         final AtomicReference<String> reason = new AtomicReference<>();
         final CountDownLatch terminal = new CountDownLatch(1);
+        Map<String, Object> diagnostics;
+        String lastOutcome;
+
+        @Override public void onAnalysisOutcome(String outcome) {
+            lastOutcome = outcome;
+        }
+
+        @Override public void onAnalysisFinished(Map<String, Object> diagnostics) {
+            this.diagnostics = diagnostics;
+            diagnosticCallbacks.incrementAndGet();
+        }
 
         @Override public void onSuccess(YkaAutoCaptureProcessor.Result result) {
+            Assert.assertNotNull(diagnostics);
             successes.incrementAndGet();
             terminal.countDown();
         }
 
         @Override public void onFailure(String failure) {
+            Assert.assertNotNull(diagnostics);
             reason.set(failure);
             terminal.countDown();
         }

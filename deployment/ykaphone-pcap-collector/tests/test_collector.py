@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -160,6 +161,16 @@ class CollectorTests(unittest.TestCase):
         body = {"idempotency_key": "idem_12345678", "session_id": "session_12345678", "archive_size_bytes": len(data), "archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
         return self.store.initialize(body, {"Idempotency-Key": body["idempotency_key"], "X-YKA-Install-Token": token})
 
+    def multichunk_bundle(self) -> tuple[bytes, str, str]:
+        files = self.sample_files()
+        files["runtime.log"] = b"diagnostic fixture line\n" * 2300
+        data, archive_hash, manifest_hash = self.pack(
+            files, self.sample_manifest(files), method=zipfile.ZIP_STORED,
+        )
+        self.assertLess(48 * 1024, len(data))
+        self.assertLess(len(data), 64 * 1024)
+        return data, archive_hash, manifest_hash
+
     def test_https_api_lifecycle_with_hashes_and_commit_ack(self) -> None:
         data, archive_hash, manifest_hash = self.bundle(); init = self.initialize(data, archive_hash, manifest_hash)
         self.assertIn("upload_id", init); self.assertEqual(64 * 1024, init["chunk_size_bytes"])
@@ -274,7 +285,7 @@ class CollectorTests(unittest.TestCase):
             worker.start()
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
             try:
-                limit = collector.ApiError(429, "daily upload limit reached", 86400, 0)
+                limit = collector.ApiError(429, "daily upload limit reached", 25_507, 0)
                 with mock.patch.object(server.collector, "initialize", side_effect=limit):
                     connection.request("POST", "/v1/uploads/init", b"{}", {
                         "Idempotency-Key": "idem_12345678", "X-YKA-Install-Token": "t" * 32,
@@ -282,7 +293,7 @@ class CollectorTests(unittest.TestCase):
                     response = connection.getresponse()
                     raw = response.read()
                 self.assertEqual(429, response.status)
-                self.assertEqual("86400", response.getheader("Retry-After"))
+                self.assertEqual("25507", response.getheader("Retry-After"))
                 self.assertEqual("application/json", response.getheader("Content-Type"))
                 self.assertEqual(str(len(raw)), response.getheader("Content-Length"))
                 self.assertEqual("no-store", response.getheader("Cache-Control"))
@@ -291,7 +302,7 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual({
                     "error": "daily upload limit reached",
                     "remaining_daily_uploads": 0,
-                    "retry_after_seconds": 86400,
+                    "retry_after_seconds": 25_507,
                 }, json.loads(raw))
 
                 connection.request("GET", "/v1/uploads/init")
@@ -850,6 +861,66 @@ class CollectorTests(unittest.TestCase):
         ack = self.store.finalize(upload_id, body, headers)
         self.assertEqual(archive_hash, ack["archive_sha256"])
 
+    def test_existing_upload_keeps_chunk_size_after_reconfiguration(self) -> None:
+        data, archive_hash, manifest_hash = self.multichunk_bundle()
+        original_size = 32 * 1024
+        for token_prefix, configured_size, legacy in (
+            ("a", 64 * 1024, False),
+            ("b", 16 * 1024, False),
+            ("c", 64 * 1024, True),
+        ):
+            with self.subTest(configured_size=configured_size, legacy=legacy):
+                token = token_prefix * 32
+                headers = {"X-YKA-Install-Token": token}
+                self.settings.ip_daily_sessions = 4
+                self.settings.chunk_bytes = original_size
+                first = self.initialize(data, archive_hash, manifest_hash, token=token)
+                upload_id = first["upload_id"]
+                prefix = data[:original_size]
+                digest = hashlib.sha256(prefix).hexdigest()
+                self.store.put_chunk(upload_id, 0, 0, prefix, digest, headers)
+                if legacy:
+                    state_path = self.settings.parts / upload_id / "state.json"
+                    state = collector.read_json(state_path, {})
+                    state.pop("chunk_size_bytes", None)
+                    collector.atomic_json(state_path, state)
+                    mapping_path = self.settings.state / "idempotency.json"
+                    mappings = collector.read_json(mapping_path, {})
+                    mappings[state["idempotency_hash"]].pop("chunk_size_bytes", None)
+                    collector.atomic_json(mapping_path, mappings)
+
+                self.settings.chunk_bytes = configured_size
+                self.store = collector.Store(self.settings)
+                resumed = self.initialize(data, archive_hash, manifest_hash, token=token)
+                self.assertEqual(upload_id, resumed["upload_id"])
+                self.assertEqual(original_size, resumed["chunk_size_bytes"])
+                self.assertEqual((original_size, 1), (resumed["received_bytes"], resumed["next_part"]))
+
+                oversized = prefix + b"\x00"
+                with self.assertRaises(collector.ApiError) as error:
+                    self.store.preflight_chunk(upload_id, 0, 0, len(oversized), headers)
+                self.assertEqual(413, error.exception.status)
+                with self.assertRaises(collector.ApiError) as error:
+                    self.store.put_chunk(
+                        upload_id, 0, 0, oversized, hashlib.sha256(oversized).hexdigest(), headers,
+                    )
+                self.assertEqual(413, error.exception.status)
+
+                remaining = data[original_size:]
+                self.store.preflight_chunk(upload_id, 1, original_size, len(remaining), headers)
+                self.store.put_chunk(
+                    upload_id, 1, original_size, remaining, hashlib.sha256(remaining).hexdigest(), headers,
+                )
+                request = {"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
+                ack = self.store.finalize(upload_id, request, headers)
+                self.assertEqual(archive_hash, ack["archive_sha256"])
+
+                self.store = collector.Store(self.settings)
+                self.store.preflight_chunk(upload_id, 0, 0, original_size, headers)
+                self.store.put_chunk(upload_id, 0, 0, prefix, digest, headers)
+                replay = self.initialize(data, archive_hash, manifest_hash, token=token)
+                self.assertEqual(ack, replay["commit_ack"])
+
     def test_completed_idempotency_replay_returns_same_ack_without_new_quota(self) -> None:
         data, archive_hash, manifest_hash = self.bundle()
         first = self.initialize(data, archive_hash, manifest_hash)
@@ -1074,10 +1145,34 @@ class CollectorTests(unittest.TestCase):
                             for path in self.settings.retained.iterdir()))
 
     def test_daily_limit_returns_429(self) -> None:
-        data, archive_hash, manifest_hash = self.bundle(); self.initialize(data, archive_hash, manifest_hash)
+        data, archive_hash, manifest_hash = self.bundle()
         body = {"idempotency_key": "different_12345678", "session_id": "session_12345678", "archive_size_bytes": len(data), "archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
-        with self.assertRaisesRegex(collector.ApiError, "daily upload limit"):
-            self.store.initialize(body, {"Idempotency-Key": body["idempotency_key"], "X-YKA-Install-Token": "t" * 32})
+        headers = {"Idempotency-Key": body["idempotency_key"], "X-YKA-Install-Token": "t" * 32}
+        self.settings.metadata_retention_seconds = 30 * 86400
+        with mock.patch.object(collector, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 3, 16, 54, 53, 298707, timezone.utc)
+            self.initialize(data, archive_hash, manifest_hash)
+            for instant, retry_seconds in (
+                (datetime(2026, 12, 3, 16, 54, 53, 298707, timezone.utc), 25_507),
+                (datetime(2026, 12, 3, 23, 59, 59, 250000, timezone.utc), 1),
+            ):
+                with self.subTest(instant=instant):
+                    clock.now.return_value = instant
+                    with self.assertRaisesRegex(collector.ApiError, "daily upload limit") as error:
+                        self.store.initialize(body, headers)
+                    self.assertEqual(429, error.exception.status)
+                    self.assertEqual(retry_seconds, error.exception.retry_after)
+
+            clock.now.return_value = datetime(2026, 12, 4, tzinfo=timezone.utc)
+            accepted = self.store.initialize(body, headers)
+            self.assertEqual(0, accepted["received_bytes"])
+            self.assertEqual(0, accepted["remaining_daily_uploads"])
+            # A further request immediately after this day's quota is used waits a full day.
+            new_key = "midnight_12345678"
+            with self.assertRaises(collector.ApiError) as error:
+                self.store.initialize({**body, "idempotency_key": new_key},
+                                      {**headers, "Idempotency-Key": new_key})
+            self.assertEqual((429, 86_400), (error.exception.status, error.exception.retry_after))
 
     def test_new_tokens_are_still_limited_by_source_ip_and_global_quota(self) -> None:
         data, archive_hash, manifest_hash = self.bundle()
@@ -1123,6 +1218,116 @@ class CollectorTests(unittest.TestCase):
         address = hashlib.sha256(b"127.0.0.1").hexdigest()
         for counter in (quota[identity], quota["_global"], quota["_ips"][address]):
             self.assertEqual({"sessions": 1, "bytes": len(chunk), "reservations": {}}, counter)
+
+    def expired_bundle_fixture(self, token: str) -> tuple[bytes, str, str, str]:
+        self.settings.chunk_bytes = 32 * 1024
+        self.settings.daily_sessions = self.settings.ip_daily_sessions = 8
+        self.settings.global_daily_sessions = 8
+        data, archive_hash, manifest_hash = self.multichunk_bundle()
+        old_id = self.initialize(data, archive_hash, manifest_hash, token=token)["upload_id"]
+        prefix = data[:self.settings.chunk_bytes]
+        self.store.put_chunk(old_id, 0, 0, prefix, hashlib.sha256(prefix).hexdigest(),
+                             {"X-YKA-Install-Token": token})
+        state_path = self.settings.parts / old_id / "state.json"
+        state = collector.read_json(state_path, {})
+        state["updated_at"] -= self.settings.session_idle_seconds + 1
+        collector.atomic_json(state_path, state)
+        return data, archive_hash, manifest_hash, old_id
+
+    def test_init_recovers_committed_prefix_after_expiry(self) -> None:
+        for token_prefix, cleanup_before_resume in (("a", False), ("b", True)):
+            with self.subTest(cleanup_before_resume=cleanup_before_resume):
+                token = token_prefix * 32
+                headers = {"X-YKA-Install-Token": token}
+                data, archive_hash, manifest_hash, old_id = self.expired_bundle_fixture(token)
+                if cleanup_before_resume:
+                    self.store.cleanup()
+                    self.store = collector.Store(self.settings)
+                resumed = self.initialize(data, archive_hash, manifest_hash, token=token)
+                self.assertNotEqual(old_id, resumed["upload_id"])
+                prefix_size = 32 * 1024
+                self.assertEqual((prefix_size, 1), (resumed["received_bytes"], resumed["next_part"]))
+                remainder = data[prefix_size:]
+                with self.assertRaises(collector.ApiError) as error:
+                    self.store.preflight_chunk(old_id, 1, prefix_size, len(remainder), headers)
+                self.assertIn(error.exception.status, (404, 408))
+
+                upload_id = resumed["upload_id"]
+                self.store.put_chunk(upload_id, 1, prefix_size, remainder,
+                                     hashlib.sha256(remainder).hexdigest(), headers)
+                request = {"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
+                count_before_finalize = sum(path.is_dir() for path in self.settings.cases.iterdir())
+                ack = self.store.finalize(upload_id, request, headers)
+                case = self.settings.cases / ack["case_code"] / "bundle.zip"
+                self.assertEqual(data, case.read_bytes())
+                self.assertEqual(ack, self.store.finalize(upload_id, request, headers))
+                replay = self.initialize(data, archive_hash, manifest_hash, token=token)
+                self.assertEqual(ack, replay["commit_ack"])
+                self.assertEqual(count_before_finalize + 1,
+                                 sum(path.is_dir() for path in self.settings.cases.iterdir()))
+
+    def test_recovery_reuses_only_the_original_slot_and_never_another_installation(self) -> None:
+        data, archive_hash, manifest_hash, original = self.expired_bundle_fixture("t" * 32)
+        self.settings.daily_sessions = 1
+        self.store.cleanup()
+        self.store.cleanup()
+        other = self.initialize(data, archive_hash, manifest_hash, token="s" * 32)
+        self.assertEqual(0, other["received_bytes"])
+        same = self.initialize(data, archive_hash, manifest_hash)
+        self.assertEqual((32768, 0), (same["received_bytes"], same["remaining_daily_uploads"]))
+        self.assertNotEqual(original, same["upload_id"])
+        day = self.store._quota()["days"][collector.utc_day()]
+        owner = day[hashlib.sha256(b"t" * 32).hexdigest()]
+        self.assertEqual((1, len(data) + 32768), (owner["sessions"], owner["bytes"]))
+        self.assertEqual(2, day["_global"]["sessions"])
+        # Repeated expiry with no new acknowledged bytes cannot renew a slot indefinitely.
+        state_path = self.settings.parts / same["upload_id"] / "state.json"
+        state = collector.read_json(state_path, {})
+        state["updated_at"] -= self.settings.session_idle_seconds + 1
+        collector.atomic_json(state_path, state)
+        with self.assertRaises(collector.ApiError) as error:
+            self.initialize(data, archive_hash, manifest_hash)
+        self.assertEqual(429, error.exception.status)
+
+    def test_recovery_reservation_preserves_original_slot_after_interrupted_init(self) -> None:
+        data, archive_hash, manifest_hash, _ = self.expired_bundle_fixture("t" * 32)
+        self.store.cleanup()
+        with mock.patch.object(collector.shutil, "copyfileobj", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.initialize(data, archive_hash, manifest_hash)
+        day = self.store._quota()["days"][collector.utc_day()]
+        for counter in (day["_global"], day[hashlib.sha256(b"t" * 32).hexdigest()],
+                        *day["_ips"].values()):
+            self.assertEqual({"bytes": 32768, "sessions": 1, "reservations": {}}, counter)
+        result = self.initialize(data, archive_hash, manifest_hash)
+        self.assertEqual(32768, result["received_bytes"])
+        self.assertEqual(len(data) - 32768, self.store._reserved_storage_bytes())
+
+    def test_expired_index_no_longer_advances_the_offset_after_retention_window(self) -> None:
+        data, archive_hash, manifest_hash, original = self.expired_bundle_fixture("t" * 32)
+        path = self.settings.parts / original / "state.json"
+        state = collector.read_json(path, {})
+        state["updated_at"] -= self.settings.metadata_retention_seconds
+        collector.atomic_json(path, state)
+        self.store.cleanup()
+        result = self.initialize(data, archive_hash, manifest_hash)
+        self.assertNotEqual(original, result["upload_id"])
+        self.assertEqual((0, 0), (result["received_bytes"], result["next_part"]))
+
+    def test_init_does_not_reuse_damaged_expired_prefix(self) -> None:
+        token = "t" * 32
+        data, archive_hash, manifest_hash, old_id = self.expired_bundle_fixture(token)
+        self.store.cleanup()
+        retained = self.settings.retained / old_id / "archive.zip.part"
+        with retained.open("r+b") as archive:
+            first_byte = archive.read(1)
+            archive.seek(0)
+            archive.write(bytes([first_byte[0] ^ 1]))
+        self.store = collector.Store(self.settings)
+
+        resumed = self.initialize(data, archive_hash, manifest_hash, token=token)
+        self.assertNotEqual(old_id, resumed["upload_id"])
+        self.assertEqual((0, 0), (resumed["received_bytes"], resumed["next_part"]))
 
     def test_failed_bundle_cannot_smuggle_export_files(self) -> None:
         data, _, manifest_hash = self.bundle("failed", include_success_files=True, failure_reason="test")
@@ -1235,7 +1440,8 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(init["upload_id"], replay["upload_id"])
 
     def test_http_api_routes_match_android_transport(self) -> None:
-        data, archive_hash, manifest_hash = self.bundle()
+        data, archive_hash, manifest_hash = self.multichunk_bundle()
+        self.settings.chunk_bytes = 32 * 1024
         server = collector.Server(("127.0.0.1", 0), collector.Handler, self.settings)
         worker = threading.Thread(target=server.serve_forever, daemon=True); worker.start()
         connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
@@ -1243,9 +1449,21 @@ class CollectorTests(unittest.TestCase):
             init = {"idempotency_key": "idem_12345678", "session_id": "session_12345678", "archive_size_bytes": len(data), "archive_sha256": archive_hash, "manifest_sha256": manifest_hash}
             headers = {"Content-Type": "application/json", "Idempotency-Key": init["idempotency_key"], "X-YKA-Install-Token": "t" * 32}
             connection.request("POST", "/v1/uploads/init", json.dumps(init).encode(), headers)
-            response = connection.getresponse(); self.assertEqual(201, response.status); upload_id = json.loads(response.read())["upload_id"]
-            connection.request("PUT", f"/v1/uploads/{upload_id}/chunks/0", data, {"Content-Type": "application/octet-stream", "X-YKA-Chunk-SHA256": hashlib.sha256(data).hexdigest(), "X-YKA-Chunk-Offset": "0", "X-YKA-Install-Token": "t" * 32})
-            response = connection.getresponse(); self.assertEqual(200, response.status); response.read()
+            response = connection.getresponse(); self.assertEqual(201, response.status); accepted = json.loads(response.read())
+            upload_id = accepted["upload_id"]
+            chunk_size = accepted["chunk_size_bytes"]
+            self.assertEqual(32 * 1024, chunk_size)
+            # The HTTP body limit must also honor the already negotiated old size.
+            self.settings.chunk_bytes = 16 * 1024
+            for index, offset in enumerate(range(0, len(data), chunk_size)):
+                chunk = data[offset:offset + chunk_size]
+                connection.request("PUT", f"/v1/uploads/{upload_id}/chunks/{index}", chunk, {
+                    "Content-Type": "application/octet-stream",
+                    "X-YKA-Chunk-SHA256": hashlib.sha256(chunk).hexdigest(),
+                    "X-YKA-Chunk-Offset": str(offset),
+                    "X-YKA-Install-Token": "t" * 32,
+                })
+                response = connection.getresponse(); self.assertEqual(200, response.status); response.read()
             connection.request("POST", f"/v1/uploads/{upload_id}/finalize", json.dumps({"archive_sha256": archive_hash, "manifest_sha256": manifest_hash}).encode(), {"Content-Type": "application/json", "X-YKA-Install-Token": "t" * 32})
             response = connection.getresponse(); self.assertEqual(200, response.status); ack = json.loads(response.read()); self.assertTrue(ack["case_code"].startswith("YKA-"))
 

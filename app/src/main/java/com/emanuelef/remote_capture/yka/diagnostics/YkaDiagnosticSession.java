@@ -141,19 +141,59 @@ public final class YkaDiagnosticSession {
         }
     }
 
+    /** Shared separately from full history. Never copy free text, identifiers or timestamps. */
     public synchronized String summary() {
-        Map<String, Object> traffic = sections.get("traffic");
-        Object bytes = traffic == null ? null : traffic.get("bytes");
-        Object packets = traffic == null ? null : traffic.get("packets");
-        StringBuilder result = new StringBuilder("YKAPhone 诊断会话 ").append(sessionId)
-                .append("\n状态：").append(state.name());
-        if (bytes != null) result.append("\n流量：").append(bytes).append(" 字节");
-        if (packets != null) result.append("，").append(packets).append(" 个数据包");
-        Map<String, Object> errors = sections.get("errors");
-        if (errors != null && errors.get("message") != null) {
-            result.append("\n错误：").append(errors.get("message"));
+        JsonObject result = new JsonObject();
+        result.addProperty("schema", "yka-summary.v1");
+        result.addProperty("state", state.name());
+        JsonObject elapsed = new JsonObject();
+        for(Map<String, Object> event : timeline) {
+            try {
+                String step = YkaDiagnosticState.valueOf(String.valueOf(event.get("state"))).name();
+                long ms = Instant.parse(String.valueOf(event.get("at"))).toEpochMilli()
+                        - Instant.parse(startedAt).toEpochMilli();
+                if(ms >= 0 && !elapsed.has(step)) elapsed.addProperty(step, ms);
+            } catch(IllegalArgumentException | java.time.DateTimeException | ArithmeticException ignored) {
+                // Historical entries may lack a usable milestone or timestamp.
+            }
         }
-        return result.toString();
+        if(elapsed.size() > 0) result.add("elapsed_ms", elapsed);
+        copyCounts(result, "traffic", "bytes", "packets", "bytes_sent", "bytes_received",
+                "packets_sent", "packets_received", "packets_dropped", "pcap_dump_bytes");
+        copyCounts(result, "analysis", "capture_generation", "last_analysis_generation",
+                "last_analysis_window_bytes", "spooled_input_bytes", "candidate_generation",
+                "candidate_confirmations", "pending_input_bytes", "consecutive_timeout_retries",
+                "consecutive_capacity_retries");
+        copyCounts(result, "upload", "attempt_count", "confirmed_bytes", "retry_after_seconds");
+        copyCode(result, "analysis", "terminal_path", "stable_candidate", "retained_after_newer_input",
+                "retained_after_timeout", "input_lost", "identity_conflict", "timeout", "analysis_stopped");
+        copyCode(result, "upload", "state", "uploading", "failed", "rate_limited", "complete");
+        return GSON.toJson(result);
+    }
+
+    private void copyCounts(JsonObject result, String section, String... names) {
+        Map<String, Object> fields = sections.get(section);
+        if(fields == null) return;
+        JsonObject counts = new JsonObject();
+        for(String name : names) {
+            Object raw = fields.get(name);
+            if(!(raw instanceof Number)) continue;
+            Number value = (Number) raw;
+            long count = value.longValue();
+            if(count >= 0 && value.doubleValue() == count) counts.addProperty(name, count);
+        }
+        if(counts.size() > 0) result.add(section, counts);
+    }
+
+    private void copyCode(JsonObject result, String section, String field, String... allowed) {
+        Map<String, Object> fields = sections.get(section);
+        if(fields == null) return;
+        for(String code : allowed) {
+            if(!code.equals(fields.get(field))) continue;
+            if(!result.has(section)) result.add(section, new JsonObject());
+            result.getAsJsonObject(section).addProperty(field, code);
+            return;
+        }
     }
 
     public synchronized Map<String, Object> toMap() {

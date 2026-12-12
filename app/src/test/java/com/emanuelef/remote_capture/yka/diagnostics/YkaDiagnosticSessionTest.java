@@ -113,7 +113,33 @@ public class YkaDiagnosticSessionTest {
         session.recordError("DecodeException", "bad frame", "at parser(Test.java:1)");
         Assert.assertEquals(YkaDiagnosticState.FAILED, session.getState());
         Assert.assertTrue(session.toJson().contains("parser(Test.java:1)"));
-        Assert.assertTrue(session.summary().contains("bad frame"));
+        Assert.assertTrue(session.toJson().contains("bad frame"));
+        Assert.assertFalse(session.summary().contains("bad frame"));
+    }
+
+    @Test public void summarySharesOnlyTypedCountsKnownCodesAndRelativeTimes() {
+        YkaDiagnosticSession session = new YkaDiagnosticSession("private-id", "2026-12-01T01:00:00Z");
+        session.put("traffic", "packets_received", 28);
+        session.put("traffic", "bytes_sent", "private-data");
+        session.put("analysis", "terminal_path", "retained_after_timeout");
+        session.put("analysis", "pending_input_bytes", 1536L);
+        session.put("upload", "state", "private-host");
+        session.put("device", "id", "private-device");
+        session.put("upload", "case_code", "private-case");
+        session.transition(YkaDiagnosticState.FIRST_PACKET, "private-detail");
+        com.google.gson.JsonObject saved = JsonParser.parseString(session.toJson()).getAsJsonObject();
+        for(com.google.gson.JsonElement row : saved.getAsJsonArray("timeline"))
+            row.getAsJsonObject().addProperty("at", "2026-12-01T01:00:02.350Z");
+        String summary = YkaDiagnosticSession.fromJson(saved.toString()).summary();
+        com.google.gson.JsonObject result = JsonParser.parseString(summary).getAsJsonObject();
+        Assert.assertEquals(2350, result.getAsJsonObject("elapsed_ms").get("FIRST_PACKET").getAsInt());
+        Assert.assertEquals(28, result.getAsJsonObject("traffic").get("packets_received").getAsInt());
+        Assert.assertEquals(1536, result.getAsJsonObject("analysis").get("pending_input_bytes").getAsInt());
+        Assert.assertEquals("retained_after_timeout",
+                result.getAsJsonObject("analysis").get("terminal_path").getAsString());
+        Assert.assertFalse(result.has("upload"));
+        Assert.assertFalse(summary.contains("private-"));
+        Assert.assertFalse(summary.contains("2026-12-01"));
     }
 
     @Test public void exportedSessionIsTerminal() {

@@ -21,7 +21,9 @@ import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,6 +61,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         default void onFirstYkaFrame() { }
         /** Last completed analysis pass. A validated candidate still awaits stable export. */
         default void onAnalysisOutcome(String outcome) { }
+        /** Final input counters, delivered immediately before the terminal callback. */
+        default void onAnalysisFinished(Map<String, Object> diagnostics) { }
         /**
          * Every service connection seen so far began before the oldest data that analysis
          * can still read, and no export candidate exists. Capture keeps running: only a
@@ -429,6 +433,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         Listener listener = null;
         YkaAutoCaptureProcessor.Result result = null;
         long stableMillis = 0;
+        Map<String, Object> diagnostics;
         synchronized(mLock) {
             if(taskGeneration != mTaskGeneration)
                 return;
@@ -481,8 +486,10 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             mCompleted = true;
             listener = mListener;
             result = mCandidateResult;
+            diagnostics = terminalDiagnosticsLocked(retainedAfterNewerData
+                    ? "retained_after_newer_input" : "stable_candidate");
         }
-        deliverSuccess(listener, result, stableMillis);
+        deliverSuccess(listener, result, stableMillis, diagnostics);
     }
 
     private void analyzeSnapshot(byte[] snapshot, int snapshotLength, long startedNanos,
@@ -586,6 +593,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         Listener listener = null;
         Listener rangeListener = null;
         YkaAutoCaptureProcessor.Result completedResult = null;
+        Map<String, Object> diagnostics = null;
         long stableMillis = 0;
         long currentCaptureGeneration = snapshotCaptureGeneration;
         boolean hasNewCaptureData = false;
@@ -605,7 +613,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             if(!analysisTimedOut)
                 mReplayLastSnapshot = false;
             if(terminalFailureReason != null) {
-                stopLocked(terminalFailureReason);
+                stopLocked(terminalFailureReason, "identity_conflict");
             } else {
                 // Any non-capacity outcome means the previous candidate leases are no
                 // longer blocking the executor. Start a fresh recovery budget.
@@ -641,8 +649,9 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                             mCompleted = true;
                             listener = mListener;
                             completedResult = mCandidateResult;
+                            diagnostics = terminalDiagnosticsLocked("retained_after_timeout");
                         } else {
-                            stopLocked("automatic analysis candidates timed out");
+                            stopLocked("automatic analysis candidates timed out", "timeout");
                         }
                     } else if(result != null) {
                         mLastError = null;
@@ -678,6 +687,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                             mCompleted = true;
                             listener = mListener;
                             completedResult = mCandidateResult;
+                            diagnostics = terminalDiagnosticsLocked("stable_candidate");
                         } else if(hasNewCaptureData) {
                             scheduleAnalysisLocked(0);
                         } else {
@@ -715,7 +725,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         if(rangeListener != null)
             deliverRangeExceeded(rangeListener);
         if(listener != null)
-            deliverSuccess(listener, completedResult, stableMillis);
+            deliverSuccess(listener, completedResult, stableMillis, diagnostics);
     }
 
     private void clearCandidateLocked() {
@@ -785,7 +795,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
     private void stopForInputLossLocked(String operation, Exception error) {
         stopLocked(FAILURE_ANALYSIS_INPUT_LOST + ": could not " + operation
-                + ": " + safeMessage(error));
+                + ": " + safeMessage(error), "input_lost");
     }
 
     private boolean handleAnalysisError(Error error) {
@@ -801,8 +811,13 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     }
 
     private void stopLocked(String reason) {
+        stopLocked(reason, "analysis_stopped");
+    }
+
+    private void stopLocked(String reason, String terminalPath) {
         if(mClosed || mCompleted)
             return;
+        Map<String, Object> diagnostics = terminalDiagnosticsLocked(terminalPath);
         mCompleted = true;
         mAnalysisRunning = false;
         mReplayLastSnapshot = false;
@@ -815,15 +830,36 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         mCandidateWorkers.shutdownNow();
         YkaFirstSuccessRace.forgetExecutor(mCandidateWorkers);
         try {
-            mCoordinator.execute(() -> deliverFailure(reason));
+            mCoordinator.execute(() -> deliverFailure(reason, diagnostics));
         } catch(RejectedExecutionException ignoredClosedCoordinator) {
             // close() already owns terminal callback suppression.
         }
     }
 
+    private Map<String, Object> terminalDiagnosticsLocked(String path) {
+        Map<String, Object> diagnostics = new LinkedHashMap<>();
+        diagnostics.put("terminal_path", path);
+        diagnostics.put("capture_generation", mCaptureGeneration);
+        // This watermark covers attempted windows, including one that timed out.
+        diagnostics.put("last_analysis_generation", mLastAnalyzedCaptureGeneration);
+        diagnostics.put("last_analysis_window_bytes", mLastAnalysisBytes);
+        diagnostics.put("spooled_input_bytes", mSpool.appendedBytes());
+        if(mCandidateResult != null) {
+            diagnostics.put("candidate_generation", mCandidateCaptureGeneration);
+            diagnostics.put("candidate_confirmations", mCandidateConfirmations);
+        }
+        diagnostics.put("analysis_in_progress", mAnalysisRunning);
+        diagnostics.put("pending_input", mSpool.hasPendingData());
+        diagnostics.put("pending_input_bytes", mSpool.pendingInputBytes());
+        diagnostics.put("consecutive_timeout_retries", mAnalysisTimeoutRetries);
+        diagnostics.put("consecutive_capacity_retries", mCapacityRetries);
+        return diagnostics;
+    }
+
     private void deliverSuccess(Listener listener,
                                 YkaAutoCaptureProcessor.Result result,
-                                long stableMillis) {
+                                long stableMillis,
+                                Map<String, Object> diagnostics) {
         synchronized(mCallbackLock) {
             synchronized(mLock) {
                 if(mClosed || listener == null || result == null
@@ -833,6 +869,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             }
             Log.i(TAG, "Automatic export accepted from " + result.analysisSource
                     + " after " + stableMillis + " ms stable");
+            listener.onAnalysisFinished(diagnostics);
             listener.onSuccess(result);
         }
     }
@@ -1004,7 +1041,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         return capacityExhausted ? previousRetryCount : 0;
     }
 
-    private void deliverFailure(String reason) {
+    private void deliverFailure(String reason, Map<String, Object> diagnostics) {
         synchronized(mCallbackLock) {
             synchronized(mLock) {
                 if(mClosed || mListener == null || mTerminalCallbackDelivered)
@@ -1012,6 +1049,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                 mTerminalCallbackDelivered = true;
             }
             Log.e(TAG, "Automatic export stopped: " + reason);
+            mListener.onAnalysisFinished(diagnostics);
             mListener.onFailure(reason);
         }
     }

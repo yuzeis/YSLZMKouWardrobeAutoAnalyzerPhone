@@ -14,6 +14,19 @@ upload starts at zero for both fields. A retry with the same installation token,
 idempotency key, and bundle returns the committed byte offset and the next chunk
 index for that upload ID. Use both values to resume. When all bytes are present,
 proceed to `finalize`. A completed upload replays `commit_ack`.
+The negotiated chunk size stays fixed for the lifetime of the upload. A change
+to the default applies to new uploads. Daily limits reset at midnight UTC.
+Quota responses report the seconds remaining until that reset.
+
+An expired ID no longer accepts writes. Within `YKAPCAP_METADATA_RETENTION_SECONDS`
+(seven days by default, measured from the last update), an identical retry can
+receive a new ID and the verified prefix of the old upload. The collector checks
+the original installation, request, manifest, and ordered chunk digests before
+copying the prefix. Files in `retained` remain unchanged. Only a continuation
+with new acknowledged bytes on the same UTC day and source IP can reuse its
+original session slot. The new archive still reserves its full byte budget.
+Missing or damaged evidence gives no offset credit.
+
 Each chunk requires `X-YKA-Chunk-SHA256` and `X-YKA-Chunk-Offset`. `finalize`
 returns `case_code`, acknowledged `archive_sha256`, `manifest_sha256`, and
 `expires_at_epoch_ms=0` (no automatic expiry) only

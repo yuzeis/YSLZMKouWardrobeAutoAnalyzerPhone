@@ -46,6 +46,7 @@ CORE_REQUIRED_ARCHIVE_PATHS = {
 }
 MIB = 1024 * 1024
 HARD_MAX_ARCHIVE_BYTES = 128 * MIB
+HARD_MAX_CHUNK_BYTES = MIB
 HARD_MAX_UNCOMPRESSED_BYTES = 128 * MIB
 HARD_MAX_CAPTURE_BYTES = 112 * MIB
 HARD_MAX_AUXILIARY_BYTES = 16 * MIB
@@ -148,7 +149,7 @@ class Settings:
         self.max_file_bytes = env_int(
             "YKAPCAP_MAX_SINGLE_FILE_BYTES", HARD_MAX_CAPTURE_BYTES, 1)
         self.max_compression_ratio = env_int("YKAPCAP_MAX_COMPRESSION_RATIO", 100, 1)
-        if self.chunk_bytes > 1024 * 1024 or self.chunk_bytes > self.max_archive_bytes:
+        if self.chunk_bytes > HARD_MAX_CHUNK_BYTES or self.chunk_bytes > self.max_archive_bytes:
             raise ApiError(500, "invalid configured chunk size")
         if self.max_archive_bytes > HARD_MAX_ARCHIVE_BYTES:
             raise ApiError(500, "maximum archive exceeds the hard 128 MiB limit")
@@ -751,6 +752,13 @@ class Store:
             return False
         if not isinstance(next_part, int) or isinstance(next_part, bool) or next_part < 0:
             return False
+        if "chunk_size_bytes" in value:
+            limit = value["chunk_size_bytes"]
+            if type(limit) is not int or not 1 <= limit <= HARD_MAX_CHUNK_BYTES:
+                return False
+        inherited = value.get("inherited_bytes", 0)
+        if type(inherited) is not int or not 0 <= inherited <= received:
+            return False
         for key in ("archive_sha256", "manifest_sha256", "idempotency_hash", "request_hash"):
             item = value.get(key)
             if not isinstance(item, str) or not SAFE_HASH.fullmatch(item):
@@ -797,8 +805,13 @@ class Store:
                     continue
                 reserved = reservations.pop(upload_id)
                 if retained_bytes is not None:
+                    # A restored copy reserves bytes but can reuse an already charged
+                    # session. An interrupted init must never refund that older slot.
+                    reused = isinstance(reserved, dict) and reserved.get("reused_slot") is True
+                    if reused:
+                        reserved = reserved.get("bytes")
                     size = reserved if isinstance(reserved, int) and not isinstance(reserved, bool) and reserved > 0 else 0
-                    if not retained_bytes:
+                    if not retained_bytes and not reused:
                         sessions = entry.get("sessions", 0)
                         entry["sessions"] = max(0, sessions - 1) if isinstance(sessions, int) and not isinstance(sessions, bool) else 0
                     adjustment = retained_bytes - size
@@ -815,7 +828,7 @@ class Store:
         state: dict[str, Any],
         ack: dict[str, Any],
     ) -> None:
-        for key in ("upload_id", "session_id", "identity", "source_identity", "request_hash", "expected_size", "archive_sha256", "manifest_sha256", "remaining"):
+        for key in ("upload_id", "session_id", "identity", "source_identity", "request_hash", "expected_size", "archive_sha256", "manifest_sha256", "remaining", "chunk_size_bytes"):
             if key in state:
                 mapping[key] = state[key]
         mapping["status"] = "completed"
@@ -824,11 +837,26 @@ class Store:
         mapping["completed_at"] = time.time()
         mappings[mapping_key] = mapping
 
+    def _chunk_size(self, state: dict[str, Any]) -> int:
+        if "chunk_size_bytes" in state:
+            return state["chunk_size_bytes"]
+        # Pre-1.8 sessions did not persist the negotiated size. Android writes a
+        # full chunk first unless it is also the last chunk. Old short writes
+        # are bounded by the largest acknowledged part, never by a new default.
+        sizes = [c["size"] for c in state.get("chunks", [])
+                 if isinstance(c, dict) and type(c.get("size")) is int
+                 and 0 < c["size"] <= HARD_MAX_CHUNK_BYTES]
+        # A short final part alone cannot establish the negotiated buffer size.
+        largest = max(sizes, default=0)
+        if not largest or (len(sizes) == 1 and largest == state.get("expected_size")):
+            return max(self.s.chunk_bytes, largest)
+        return max(min(self.s.chunk_bytes, 16 * 1024), largest)
+
     def _initialize_response(self, mapping: dict[str, Any], *,
                              state: dict[str, Any] | None = None) -> dict[str, Any]:
         response: dict[str, Any] = {
             "upload_id": mapping["upload_id"],
-            "chunk_size_bytes": self.s.chunk_bytes,
+            "chunk_size_bytes": self._chunk_size(state if state is not None else mapping),
             "remaining_daily_uploads": mapping.get("remaining", 0),
         }
         ack = self._ack(mapping.get("ack"))
@@ -883,7 +911,62 @@ class Store:
         except FileNotFoundError:
             return 0
 
-    def _expire_upload_locked(self, upload_id: str, part: Path) -> None:
+    def _remember_partial(self, mappings: dict, key: str, part: Path, state: dict | None) -> None:
+        # Keep only a time-limited index. The expired upload ID cannot accept
+        # writes, and retained files remain immutable even after a new admission.
+        if (not self._valid_upload_state(state, part.name) or not state["received"]
+                or state.get("status") != "uploading" or state["idempotency_hash"] != key
+                or (part / "retention.json").exists()
+                or not self._session_expired(state)):
+            mappings.pop(key, None)
+            return
+        mappings[key]["status"] = "expired"
+        mappings[key]["resume_until"] = state["updated_at"] + self.s.metadata_retention_seconds
+
+    @staticmethod
+    def _can_restore(mapping: dict, now: float) -> bool:
+        until = mapping.get("resume_until")
+        return (mapping.get("status") == "expired" and type(until) in (int, float)
+                and now < until and isinstance(mapping.get("upload_id"), str)
+                and SAFE_ID.fullmatch(mapping["upload_id"]) is not None)
+
+    def _retained_prefix(self, mapping: dict, key: str) -> tuple[Path, dict] | None:
+        """Recheck ownership, order and each committed byte before offering a skip."""
+        if not self._can_restore(mapping, time.time()):
+            return None
+        directory = self.s.retained / mapping["upload_id"]
+        archive = directory / "archive.zip.part"
+        try:
+            if directory.is_symlink() or archive.is_symlink():
+                return None
+            marker = read_json(directory / "retention.json", {})
+            state = read_json(directory / "state.json", None)
+            if (not isinstance(marker, dict) or marker.get("reason") != "upload_session_expired"
+                    or not self._valid_upload_state(state, mapping["upload_id"])
+                    or state.get("status") != "uploading" or state["idempotency_hash"] != key
+                    or any(state.get(k) != mapping.get(k) for k in
+                           ("identity", "session_id", "request_hash", "expected_size",
+                            "archive_sha256", "manifest_sha256"))
+                    or not state["received"] or self._part_archive_size(directory) != state["received"]
+                    or len(state.get("chunks", [])) != state["next_part"]):
+                return None
+            limit = self._chunk_size(state)
+            with archive.open("rb") as source:
+                for index, chunk in enumerate(state["chunks"]):
+                    if (not isinstance(chunk, dict) or chunk.get("index") != index
+                            or chunk.get("offset") != source.tell() or type(chunk.get("size")) is not int
+                            or not 0 < chunk["size"] <= limit):
+                        return None
+                    data = source.read(chunk["size"])
+                    if len(data) != chunk["size"] or hashlib.sha256(data).hexdigest() != chunk.get("sha256"):
+                        return None
+                if source.tell() != state["received"]:
+                    return None
+            return archive, state
+        except (OSError, ApiError):
+            return None
+
+    def _expire_upload_locked(self, upload_id: str, part: Path, state: dict) -> None:
         quota = self._quota()
         mappings = self._mappings()
         quota_changed = self._release_reservation(
@@ -891,7 +974,7 @@ class Store:
         mappings_changed = False
         for key, value in list(mappings.items()):
             if isinstance(value, dict) and value.get("upload_id") == upload_id and value.get("status") != "completed":
-                mappings.pop(key, None)
+                self._remember_partial(mappings, key, part, state)
                 mappings_changed = True
         if quota_changed:
             self._save_quota(quota)
@@ -975,6 +1058,8 @@ class Store:
             if not isinstance(reservations, dict):
                 continue
             for upload_id, expected in reservations.items():
+                if isinstance(expected, dict) and expected.get("reused_slot") is True:
+                    expected = expected.get("bytes")
                 if not isinstance(expected, int) or isinstance(expected, bool) or expected <= 0:
                     continue
                 received = 0
@@ -1021,6 +1106,7 @@ class Store:
                     if self._release_reservation(quota, existing["upload_id"]):
                         self._save_quota(quota)
                     return self._initialize_response(existing)
+            if existing and existing.get("status") != "expired":
                 part = self.s.parts / existing["upload_id"]
                 try:
                     state = read_json(part / "state.json", None)
@@ -1043,6 +1129,9 @@ class Store:
                     and self._part_archive_size(part) >= state["received"]
                 )
                 if resumable and state.get("status") != "finalizing":
+                    if "chunk_size_bytes" not in state:
+                        state["chunk_size_bytes"] = self._chunk_size(state)
+                        atomic_json(part / "state.json", state)
                     return self._initialize_response(existing, state=state)
                 recovered = self._find_case_ack(existing["upload_id"])
                 if recovered is not None:
@@ -1062,11 +1151,15 @@ class Store:
                 if self._release_reservation(
                         quota, existing["upload_id"], retained_bytes=self._part_archive_size(part)):
                     self._save_quota(quota)
-                mappings.pop(mapping_key, None)
+                self._remember_partial(mappings, mapping_key, part, state)
                 self._save_mappings(mappings)
                 self._retain_part(part, "upload_session_expired")
 
-            day = quota.setdefault("days", {}).setdefault(utc_day(), {})
+            # One UTC sample governs both the charged day and the retry deadline.
+            now = datetime.now(timezone.utc)
+            day_key = now.strftime("%Y-%m-%d")
+            retry_after = 86400 - (now.hour * 3600 + now.minute * 60 + now.second)
+            day = quota.setdefault("days", {}).setdefault(day_key, {})
             if not isinstance(day, dict):
                 raise ApiError(500, "collector daily quota is unreadable")
             entry = self._quota_counter(day, identity, "installation")
@@ -1081,21 +1174,35 @@ class Store:
             self._check_disk_waterline(archive_size)
             if self._storage_usage_bytes() + self._reserved_storage_bytes() + archive_size > self.s.max_storage_bytes:
                 raise ApiError(507, "collector storage limit reached")
-            if entry["sessions"] + 1 > self.s.daily_sessions:
-                raise ApiError(429, "daily upload limit reached", 86400, 0)
+            previous = mappings.get(mapping_key)
+            prefix = self._retained_prefix(previous, mapping_key) if previous else None
+            # A verified continuation of the same logical upload can only reuse
+            # its original daily slot on the same installation, IP and UTC day.
+            # Reserve the entire new copy against byte and storage ceilings.
+            counters = (entry, global_entry, source_entry)
+            same_slot = (prefix is not None and prefix[1].get("quota_day") == day_key
+                         and prefix[1]["source_identity"] == source_identity
+                         and prefix[1]["received"] > prefix[1].get("inherited_bytes", 0)
+                         and all(c["sessions"] > 0 for c in counters))
+            sessions = 0 if same_slot else 1
+            if entry["sessions"] + sessions > self.s.daily_sessions:
+                raise ApiError(429, "daily upload limit reached", retry_after, 0)
             if entry["bytes"] + archive_size > self.s.daily_bytes:
-                raise ApiError(429, "daily upload byte limit reached", 86400, self.s.daily_sessions - entry["sessions"])
-            if global_entry["sessions"] + 1 > self.s.global_daily_sessions:
-                raise ApiError(429, "global daily upload limit reached", 86400, 0)
+                raise ApiError(429, "daily upload byte limit reached", retry_after, self.s.daily_sessions - entry["sessions"])
+            if global_entry["sessions"] + sessions > self.s.global_daily_sessions:
+                raise ApiError(429, "global daily upload limit reached", retry_after, 0)
             if global_entry["bytes"] + archive_size > self.s.global_daily_bytes:
-                raise ApiError(429, "global daily upload byte limit reached", 86400, 0)
-            if source_entry["sessions"] + 1 > self.s.ip_daily_sessions:
-                raise ApiError(429, "source IP daily upload limit reached", 86400, 0)
+                raise ApiError(429, "global daily upload byte limit reached", retry_after, 0)
+            if source_entry["sessions"] + sessions > self.s.ip_daily_sessions:
+                raise ApiError(429, "source IP daily upload limit reached", retry_after, 0)
             if source_entry["bytes"] + archive_size > self.s.ip_daily_bytes:
-                raise ApiError(429, "source IP daily upload byte limit reached", 86400, 0)
+                raise ApiError(429, "source IP daily upload byte limit reached", retry_after, 0)
             upload_id = uuid.uuid4().hex
-            for counter in (entry, global_entry, source_entry):
-                counter["sessions"] += 1; counter["bytes"] += archive_size; counter["reservations"][upload_id] = archive_size
+            for counter in counters:
+                counter["sessions"] += sessions
+                counter["bytes"] += archive_size
+                counter["reservations"][upload_id] = (
+                    {"bytes": archive_size, "reused_slot": True} if same_slot else archive_size)
             remaining = self.s.daily_sessions - entry["sessions"]
             self._save_quota(quota)
             part = self.s.parts / upload_id
@@ -1104,9 +1211,11 @@ class Store:
                 "session_id": session_id,
                 "identity": identity,
                 "source_identity": source_identity,
+                "quota_day": day_key,
                 "created_at": time.time(),
                 "updated_at": time.time(),
                 "expected_size": archive_size,
+                "chunk_size_bytes": self.s.chunk_bytes,
                 "archive_sha256": archive_hash,
                 "manifest_sha256": manifest_hash,
                 "received": 0,
@@ -1131,6 +1240,18 @@ class Store:
             }
             try:
                 part.mkdir(mode=0o700)
+                if prefix is not None:
+                    source, saved = prefix
+                    with source.open("rb") as src, (part / "archive.zip.part").open("xb") as dst:
+                        shutil.copyfileobj(src, dst, MIB)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                        if dst.tell() != saved["received"]:
+                            raise ApiError(500, "retained upload changed during recovery")
+                    state.update(received=saved["received"], next_part=saved["next_part"],
+                                 chunks=saved["chunks"], inherited_bytes=saved["received"],
+                                 chunk_size_bytes=self._chunk_size(saved))
+                    fsync_directory(part)
                 atomic_json(part / "state.json", state)
                 mappings[mapping_key] = mapping
                 self._save_mappings(mappings)
@@ -1160,7 +1281,7 @@ class Store:
         if identity is not None and identity != state["identity"]:
             raise ApiError(401, "installation token does not own this upload")
         if state.get("status") != "completed" and self._session_expired(state):
-            self._expire_upload_locked(upload_id, part)
+            self._expire_upload_locked(upload_id, part, state)
             raise ApiError(408, "upload session expired")
         return part, state
 
@@ -1183,12 +1304,15 @@ class Store:
                 raise ApiError(409, "replayed chunk differs from committed bytes")
 
     def _check_chunk(self, state: dict[str, Any], index: int, offset: int, size: int) -> None:
+        chunk_size = self._chunk_size(state)
+        if not 1 <= size <= chunk_size:
+            raise ApiError(413, "invalid chunk size")
         if state.get("status") == "completed":
             return
         if state.get("status") != "uploading":
             raise ApiError(409, "upload is not accepting chunks")
         expected_size = state["expected_size"]
-        maximum_parts = (expected_size + self.s.chunk_bytes - 1) // self.s.chunk_bytes
+        maximum_parts = (expected_size + chunk_size - 1) // chunk_size
         if index >= maximum_parts:
             raise ApiError(400, "chunk index exceeds archive bounds")
         next_part, received = state["next_part"], state["received"]
@@ -1215,7 +1339,7 @@ class Store:
     def put_chunk(self, upload_id: str, index: int, offset: int, data: bytes, digest: str,
                   headers: http.client.HTTPMessage, source_ip: str = "127.0.0.1") -> None:
         if index < 0 or offset < 0: raise ApiError(400, "invalid chunk position")
-        if len(data) < 1 or len(data) > self.s.chunk_bytes: raise ApiError(413, "invalid chunk size")
+        if not 1 <= len(data) <= HARD_MAX_CHUNK_BYTES: raise ApiError(413, "invalid chunk size")
         digest = require_hash(digest, "X-YKA-Chunk-SHA256")
         if hashlib.sha256(data).hexdigest() != digest:
             raise ApiError(422, "chunk SHA-256 mismatch")
@@ -1275,6 +1399,7 @@ class Store:
                         os.fsync(destination.fileno())
                     raise ApiError(507, "collector could not persist upload chunk") from error
             updated = dict(state)
+            updated["chunk_size_bytes"] = self._chunk_size(state)
             chunks = list(state.get("chunks", []))
             chunks.append({"index": index, "offset": offset, "size": len(data), "sha256": digest})
             updated["chunks"] = chunks
@@ -1500,7 +1625,7 @@ class Store:
                         quota, upload_id, retained_bytes=self._part_archive_size(part))
                     for key, value in list(mappings.items()):
                         if isinstance(value, dict) and value.get("upload_id") == upload_id and value.get("status") != "completed":
-                            mappings.pop(key, None)
+                            self._remember_partial(mappings, key, part, state)
                             mappings_changed = True
                     pending_retention.append((part, "upload_session_expired"))
                 else:
@@ -1522,6 +1647,8 @@ class Store:
                     continue
                 if upload_id in live_uploads:
                     continue
+                if self._can_restore(mapping, now):
+                    continue
                 recovered = self._find_case_ack(upload_id)
                 if recovered is not None:
                     self._complete_mapping(mappings, key, mapping, {}, recovered)
@@ -1535,7 +1662,7 @@ class Store:
             active = {
                 value.get("upload_id")
                 for value in mappings.values()
-                if isinstance(value, dict) and value.get("status") != "completed"
+                if isinstance(value, dict) and value.get("status") not in ("completed", "expired")
             }
             completed = {
                 value.get("upload_id")
@@ -1705,7 +1832,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 upload_id, index = match.group(1), int(match.group(2))
                 offset = self._header_nonnegative_int("X-YKA-Chunk-Offset")
                 digest = require_hash(self.headers.get("X-YKA-Chunk-SHA256"), "X-YKA-Chunk-SHA256")
-                length = self._body_length(self.settings.chunk_bytes)
+                # The session-specific bound is checked before the body is read.
+                length = self._body_length(HARD_MAX_CHUNK_BYTES)
                 self.collector.preflight_chunk(upload_id, index, offset, length, self.headers)
                 self.collector.put_chunk(upload_id, index, offset, self._body(length),
                                          digest, self.headers, source_ip)

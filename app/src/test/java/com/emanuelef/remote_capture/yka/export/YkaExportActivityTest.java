@@ -32,7 +32,9 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 import java.util.ArrayList;
@@ -238,6 +240,56 @@ public class YkaExportActivityTest {
         } finally {
             reopened.pause().stop().destroy();
             first.destroy();
+        }
+    }
+
+    @Test public void restoringUncachedDocumentWithoutReadPermissionOffersReselection()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        Intent earlierCapture = YkaExportActivity.createIntent(context, "[[\"lx29\",0,0]]",
+                "earlier capture", new ArrayList<>(), "100000000000001");
+        Uri document = Uri.parse("content://documents.example/wardrobe.json");
+        YkaConfigDictionaryPairStore.Snapshot pair =
+                YkaConfigDictionaryPairStore.open(context).snapshot();
+        String raw = fullJson(pair.catalog());
+        String expectedCode = YkaExportActivity.buildCodes(raw, pair.catalog(),
+                pair.dictionary().exportFormatVersion(), null).c2Base64;
+        Assert.assertFalse(expectedCode.isEmpty());
+        AtomicBoolean canRead = new AtomicBoolean(false);
+        Shadows.shadowOf(context.getContentResolver()).registerInputStreamSupplier(document, () -> {
+            if(!canRead.get())
+                throw new SecurityException("former document grant is unavailable");
+            return new ByteArrayInputStream(raw.getBytes(StandardCharsets.UTF_8));
+        });
+
+        // Start a new Activity and ViewModel with state saved before the document was cached.
+        Bundle pendingSelection = new Bundle();
+        pendingSelection.putString("export.import_key", UUID.randomUUID().toString());
+        pendingSelection.putString("export.import_uri", document.toString());
+        pendingSelection.putString("export.format", "C2");
+        ActivityController<YkaExportActivity> controller =
+                Robolectric.buildActivity(YkaExportActivity.class, earlierCapture)
+                        .setup(pendingSelection);
+        YkaExportActivity reopened = controller.get();
+        try {
+            TextView status = reopened.findViewById(R.id.yka_export_status);
+            String reselect = reopened.getString(R.string.yka_export_input_unavailable);
+            await(() -> reselect.contentEquals(status.getText()));
+            Assert.assertEquals("", output(reopened));
+            for(int id : new int[]{R.id.yka_export_copy, R.id.yka_export_save,
+                    R.id.yka_export_share, R.id.yka_export_qr}) {
+                Assert.assertFalse(reopened.findViewById(id).isEnabled());
+            }
+            Assert.assertTrue(reopened.findViewById(R.id.yka_export_open).isEnabled());
+            Assert.assertTrue(reopened.findViewById(R.id.yka_export_paste).isEnabled());
+
+            canRead.set(true);
+            ReflectionHelpers.callInstanceMethod(reopened, "loadJson",
+                    ReflectionHelpers.ClassParameter.from(Uri.class, document));
+            await(() -> expectedCode.equals(output(reopened)));
+            Assert.assertTrue(reopened.findViewById(R.id.yka_export_copy).isEnabled());
+        } finally {
+            controller.pause().stop().destroy();
         }
     }
 

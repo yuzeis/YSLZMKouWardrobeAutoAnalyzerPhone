@@ -6,6 +6,7 @@
 package com.emanuelef.remote_capture.yka.config;
 
 import android.content.Context;
+import android.util.AtomicFile;
 
 import com.emanuelef.remote_capture.yka.export.YkaCompactCodec;
 import com.google.gson.JsonElement;
@@ -31,6 +32,8 @@ public final class YkaConfigDictionaryPairStore {
     private static final String CURRENT = "current-pair.json";
     private static final String PREVIOUS = "previous-pair.json";
     private static final String HIGHEST = "highest-pair.json";
+    private static final String DICTIONARY_VALIDATOR = "dictionary-validator.json";
+    private static final int MAX_DICTIONARY_VALIDATOR_BYTES = 4 * 1024;
     private static final String PAIR_DIRECTORY = "yka-config-pair";
     private static final Set<String> MANIFEST_KEYS = new HashSet<>(Arrays.asList(
             "schema_version", "generation", "config_id", "config_version",
@@ -178,10 +181,8 @@ public final class YkaConfigDictionaryPairStore {
      */
     byte[] activeManifestConfigDocumentBytes() {
         synchronized(FILE_LOCK) {
-            Manifest highest = readManifest(HIGHEST);
-            Manifest current = readManifest(CURRENT);
-            if(current == null || highest == null || !current.equals(highest)
-                    || resolve(current) == null)
+            Manifest current = committedManifest();
+            if(resolve(current) == null)
                 throw new IllegalStateException(
                         "active configuration/dictionary manifest is unavailable");
             byte[] document = configStore.documentBytesByIdentity(
@@ -278,10 +279,101 @@ public final class YkaConfigDictionaryPairStore {
     /** True only when a complete, readable pair manifest is committed. */
     boolean hasCommittedManifest() {
         synchronized(FILE_LOCK) {
-            Manifest current = readManifest(CURRENT);
-            Manifest highest = readManifest(HIGHEST);
-            return current != null && highest != null && current.equals(highest)
-                    && resolve(current) != null;
+            return resolve(committedManifest()) != null;
+        }
+    }
+
+    private Manifest committedManifest() {
+        Manifest current = readManifest(CURRENT);
+        return current != null && current.equals(readManifest(HIGHEST)) ? current : null;
+    }
+
+    /** Only a verified dictionary in a committed pair can supply a validator. */
+    DictionaryValidator dictionaryValidator(String sourceUrl) {
+        synchronized(FILE_LOCK) {
+            DictionaryValidator saved = readDictionaryValidator();
+            return saved != null && saved.sourceUrl.equals(sourceUrl)
+                    && saved.matches(resolve(committedManifest())) ? saved : null;
+        }
+    }
+
+    byte[] dictionaryDocumentForNotModified(DictionaryValidator request) {
+        synchronized(FILE_LOCK) {
+            Snapshot active = resolve(committedManifest());
+            return request.matches(active) ? dictionaryStore.documentBytes(active.dictionary) : null;
+        }
+    }
+
+    void saveDictionaryValidator(String sourceUrl, String resourceUrl, String etag,
+                                 byte[] verifiedDocument) {
+        String signedSha = dictionaryStore.verifyCandidate(verifiedDocument).signedPayloadSha256();
+        String normalized = YkaConfigStore.normalizeEtag(etag);
+        synchronized(FILE_LOCK) {
+            Snapshot active = resolve(committedManifest());
+            if(active == null || !signedSha.equals(active.dictionary.signedPayloadSha256()))
+                return;
+            if(normalized == null) {
+                new AtomicFile(file(DICTIONARY_VALIDATOR)).delete();
+                return;
+            }
+            JsonObject saved = new JsonObject();
+            saved.addProperty("source_url", sourceUrl);
+            saved.addProperty("resource_url", resourceUrl);
+            saved.addProperty("etag", normalized);
+            saved.addProperty("signed_payload_sha256", signedSha);
+            byte[] bytes = saved.toString().getBytes(StandardCharsets.UTF_8);
+            if(bytes.length <= MAX_DICTIONARY_VALIDATOR_BYTES)
+                YkaConfigFiles.writeAtomic(file(DICTIONARY_VALIDATOR), bytes,
+                        "could not store the dictionary validator");
+            else
+                new AtomicFile(file(DICTIONARY_VALIDATOR)).delete();
+        }
+    }
+
+    void forgetDictionaryValidator(DictionaryValidator request) {
+        synchronized(FILE_LOCK) {
+            DictionaryValidator saved = readDictionaryValidator();
+            if(saved != null && saved.sourceUrl.equals(request.sourceUrl)
+                    && saved.resourceUrl.equals(request.resourceUrl)
+                    && saved.etag.equals(request.etag)
+                    && saved.signedPayloadSha.equals(request.signedPayloadSha))
+                new AtomicFile(file(DICTIONARY_VALIDATOR)).delete();
+        }
+    }
+
+    private DictionaryValidator readDictionaryValidator() {
+        byte[] bytes = YkaConfigFiles.readAtomicOrNull(file(DICTIONARY_VALIDATOR),
+                MAX_DICTIONARY_VALIDATOR_BYTES);
+        if(bytes == null) return null;
+        try {
+            JsonObject saved = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
+                    .getAsJsonObject();
+            String etag = YkaConfigStore.normalizeEtag(saved.get("etag").getAsString());
+            if(etag == null) return null;
+            return new DictionaryValidator(saved.get("source_url").getAsString(),
+                    saved.get("resource_url").getAsString(), etag,
+                    requiredSha(saved, "signed_payload_sha256"));
+        } catch(RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    static final class DictionaryValidator {
+        final String sourceUrl;
+        final String resourceUrl;
+        final String etag;
+        private final String signedPayloadSha;
+
+        private DictionaryValidator(String sourceUrl, String resourceUrl,
+                                    String etag, String signedPayloadSha) {
+            this.sourceUrl = sourceUrl;
+            this.resourceUrl = resourceUrl;
+            this.etag = etag;
+            this.signedPayloadSha = signedPayloadSha;
+        }
+
+        private boolean matches(Snapshot active) {
+            return active != null && signedPayloadSha.equals(active.dictionary.signedPayloadSha256());
         }
     }
 

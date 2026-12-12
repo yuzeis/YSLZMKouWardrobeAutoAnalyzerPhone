@@ -825,6 +825,17 @@ public class CaptureService extends VpnService implements Runnable {
                             }
 
                             @Override
+                            public void onAnalysisFinished(Map<String, Object> diagnostics) {
+                                try {
+                                    YkaDiagnosticManager.putAllForSession(CaptureService.this,
+                                            analysisSessionId, "analysis", diagnostics);
+                                } catch(RuntimeException error) {
+                                    Log.w(TAG, "Could not record terminal YKA analysis diagnostics: "
+                                            + error.getClass().getSimpleName());
+                                }
+                            }
+
+                            @Override
                             public void onDecodableRangeExceeded() {
                                 noteYkaDecodableRangeExceeded(generation);
                             }

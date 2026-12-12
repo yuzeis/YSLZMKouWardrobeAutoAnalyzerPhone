@@ -74,6 +74,7 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
     private int mCurrentAnalyzedLength;
     private long mCurrentStartOffset;
     private long mAppendedBytes;
+    private long mHandedOffBytes;
     private int mMaxObservedWindowBytes;
     private File mContextFile;
     private OutputStream mContextOutput;
@@ -147,12 +148,16 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
      */
     Segment takeForAnalysis() throws IOException {
         Segment sealed = mReady.pollFirst();
-        if(sealed != null)
+        if(sealed != null) {
+            mHandedOffBytes = sealed.startOffset + sealed.length
+                    - (mHeader == null ? 0 : mHeader.length);
             return sealed;
+        }
         if(mCurrentOutput == null || mCurrentLength <= mCurrentAnalyzedLength)
             return null;
         mCurrentOutput.flush();
         mCurrentAnalyzedLength = mCurrentLength;
+        mHandedOffBytes = mAppendedBytes;
         return new Segment(mCurrentFile, mCurrentLength, mCurrentStartOffset, true);
     }
 
@@ -164,6 +169,11 @@ final class YkaPcapNgRollingSpool implements AutoCloseable {
     /** Target bytes appended in this session, including blocks no longer in a window. */
     long appendedBytes() {
         return mAppendedBytes;
+    }
+
+    /** New input still queued, excluding headers and repeated overlap from older windows. */
+    long pendingInputBytes() {
+        return mAppendedBytes - mHandedOffBytes;
     }
 
     /**

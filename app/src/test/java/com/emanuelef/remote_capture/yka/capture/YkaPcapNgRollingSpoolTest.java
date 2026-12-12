@@ -68,6 +68,7 @@ public class YkaPcapNgRollingSpoolTest {
 
             spool.append(first);
             Assert.assertTrue(spool.hasPendingData());
+            Assert.assertEquals(first.length, spool.pendingInputBytes());
             YkaPcapNgRollingSpool.Segment early = spool.takeForAnalysis();
             Assert.assertNotNull(early);
             Assert.assertTrue(early.live);
@@ -79,6 +80,7 @@ public class YkaPcapNgRollingSpoolTest {
             // The window keeps growing behind a prefix that a pass is still reading.
             spool.append(second);
             Assert.assertTrue(spool.hasPendingData());
+            Assert.assertEquals(second.length, spool.pendingInputBytes());
             YkaPcapNgRollingSpool.Segment later = spool.takeForAnalysis();
             Assert.assertNotNull(later);
             Assert.assertEquals(early.file, later.file);
@@ -133,6 +135,7 @@ public class YkaPcapNgRollingSpoolTest {
             // holds its prefix, and the next window opens with one block of overlap.
             spool.append(third);
             Assert.assertEquals(0L, spool.analysisStartOffset());
+            Assert.assertEquals(third.length, spool.pendingInputBytes());
             byte[] window = new byte[WINDOW_BYTES];
             spool.readInto(live, window);
             spool.release(live);
@@ -150,8 +153,10 @@ public class YkaPcapNgRollingSpoolTest {
                     slice(window, header.length + blockLength, blockLength));
             // With the full window handed over, data before the overlap has left.
             Assert.assertEquals(blockLength, spool.analysisStartOffset());
+            Assert.assertEquals(third.length, spool.pendingInputBytes());
 
             YkaPcapNgRollingSpool.Segment next = spool.takeForAnalysis();
+            Assert.assertEquals(0L, spool.pendingInputBytes());
             Assert.assertNotNull(next);
             Assert.assertTrue(next.live);
             Assert.assertEquals(blockLength, next.startOffset);

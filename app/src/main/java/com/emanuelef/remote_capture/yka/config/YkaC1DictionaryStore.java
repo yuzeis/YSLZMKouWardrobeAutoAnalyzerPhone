@@ -116,6 +116,21 @@ public final class YkaC1DictionaryStore {
         }
     }
 
+    byte[] documentBytes(YkaC1Dictionary dictionary) {
+        synchronized(FILE_LOCK) {
+            for(String name : new String[]{"current.json", "previous.json"}) {
+                byte[] bytes = YkaConfigFiles.readAtomicOrNull(file(name),
+                        YkaC1Dictionary.MAX_DICTIONARY_BYTES);
+                YkaC1Dictionary candidate = verifyBytes(bytes);
+                if(candidate != null && candidate.signedPayloadSha256().equals(
+                        dictionary.signedPayloadSha256()))
+                    return bytes;
+            }
+            return verifyOrThrow(builtinBytes).signedPayloadSha256().equals(
+                    dictionary.signedPayloadSha256()) ? builtinBytes.clone() : null;
+        }
+    }
+
     YkaC1Dictionary builtinSnapshot() {
         synchronized(FILE_LOCK) {
             return verifyOrThrow(builtinBytes);

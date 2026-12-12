@@ -93,7 +93,8 @@ public class YkaUploadServiceTest {
             uploadExecutor(service).submit(() -> { }).get(5, TimeUnit.SECONDS);
             Notification interrupted = findNotification(service,
                     service.getString(R.string.yka_upload_interrupted, "IOException",
-                            java.text.DateFormat.getTimeInstance(java.text.DateFormat.MEDIUM).format(
+                            java.text.DateFormat.getDateTimeInstance(
+                                    java.text.DateFormat.SHORT, java.text.DateFormat.MEDIUM).format(
                                     new java.util.Date(YkaPendingUploadState.load(session).retryAtEpochMillis()))));
             Assert.assertNotNull(interrupted);
             Assert.assertNotNull(interrupted.contentIntent);
@@ -148,13 +149,15 @@ public class YkaUploadServiceTest {
             String progressText = service.getString(R.string.yka_upload_confirmed_progress,
                     50, Utils.formatBytes(confirmed), Utils.formatBytes(archiveSize));
             Notification active = notifications(service).getNotification(foregroundId);
-            Assert.assertEquals(progressText, notificationText(active));
+            String prefix = service.getString(R.string.yka_upload_sending_part, 2, progressText, "");
+            Assert.assertTrue(notificationText(active).startsWith(prefix));
+            Assert.assertTrue(notificationText(active).length() > prefix.length());
             Assert.assertEquals(50, active.extras.getInt(Notification.EXTRA_PROGRESS));
 
             Assert.assertEquals(Service.START_REDELIVER_INTENT,
                     service.onStartCommand(intent, 0, 2));
             Notification afterRestart = notifications(service).getNotification(foregroundId);
-            Assert.assertEquals(progressText, notificationText(afterRestart));
+            Assert.assertEquals(notificationText(active), notificationText(afterRestart));
             Assert.assertEquals(50, afterRestart.extras.getInt(Notification.EXTRA_PROGRESS));
 
             script.proceed();
@@ -267,7 +270,7 @@ public class YkaUploadServiceTest {
                     () -> YkaUploadService.retry(noOutbound, session));
             Assert.assertTrue(retryError.getMessage().contains("requires renewed diagnostic disclosure"));
 
-            YkaUploadService.RetainedUpload shown = YkaUploadService.nextRetiredUpload(noOutbound);
+            YkaUploadService.RetainedUpload shown = YkaUploadService.nextUploadForReview(noOutbound);
             if(Prefs.isYkaOfficialCollectorConfigured()) {
                 Assert.assertNotNull(shown);
                 Assert.assertEquals(sessionId, shown.sessionId);
@@ -322,7 +325,7 @@ public class YkaUploadServiceTest {
             YkaUploadService.cleanupRetainedSessions(context, null);
 
             Assert.assertTrue(marker.isFile());
-            Assert.assertNull(YkaUploadService.nextRetiredUpload(context));
+            Assert.assertNull(YkaUploadService.nextUploadForReview(context));
         } finally {
             deleteTree(session);
         }
@@ -533,8 +536,48 @@ public class YkaUploadServiceTest {
         }
     }
 
+    @Test public void pausedUploadRequiresFreshConfirmationAndKeepsTheSameArchive() throws Exception {
+        Context context = acceptingForegroundStart(ApplicationProvider.getApplicationContext());
+        File session = createPendingSession(context, "paused-upload");
+        try {
+            YkaPendingUploadState state = YkaPendingUploadState.load(session);
+            String key = state.idempotencyKey();
+            for(int i = 0; i < 5; i++) {
+                state.markUploading();
+                state.noteProgress(123L, 456L);
+                state.markFailed(new java.net.SocketTimeoutException());
+            }
+            Assert.assertFalse(state.retryAllowed(Long.MAX_VALUE));
+            java.util.Map<String, Object> checkpoint = new java.util.HashMap<>();
+            YkaPendingUploadState.load(session).addProgressTo(checkpoint);
+            Assert.assertEquals(123L, checkpoint.get("confirmed_bytes"));
+            Assert.assertEquals(456L, checkpoint.get("confirmation_epoch_ms"));
+            YkaUploadService.RetainedUpload shown = YkaUploadService.nextUploadForReview(context);
+            Assert.assertNotNull(shown);
+            Assert.assertFalse(shown.migrating);
+            Assert.assertEquals(session.getName(), shown.sessionId);
+            Assert.assertTrue(YkaUploadService.authorizeRetainedUpload(context, shown, System.currentTimeMillis()));
+            clearStartingSession(session);
+            state = YkaPendingUploadState.load(session);
+            Assert.assertEquals(key, state.idempotencyKey());
+            Assert.assertTrue(state.retryAllowed(System.currentTimeMillis()));
+            state.markUploading();
+            state.markFailed(new IOException("interrupted"));
+            Assert.assertTrue(state.pausedForConfirmation());
+            Assert.assertFalse(YkaUploadService.authorizeRetainedUpload(context, shown, System.currentTimeMillis()));
+            state.markFailed(new YkaUploadHttpException(403, "denied"));
+            Assert.assertFalse(state.pausedForConfirmation());
+            Assert.assertFalse(state.retryAllowed(Long.MAX_VALUE));
+        } finally {
+            clearStartingSession(session);
+            deleteTree(session);
+        }
+    }
+
     @Test public void notificationRetryCannotBypassCollectorDelay() throws Exception {
-        Context context = ApplicationProvider.getApplicationContext();
+        android.app.Application context = ApplicationProvider.getApplicationContext();
+        if(android.os.Build.VERSION.SDK_INT >= 33)
+            Shadows.shadowOf(context).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
         File session = createPendingSession(context, "notification-rate-limit-test");
         ServiceController<YkaUploadService> controller =
                 Robolectric.buildService(YkaUploadService.class).create();
@@ -543,6 +586,7 @@ public class YkaUploadServiceTest {
             Assert.assertTrue(state.bundle().archive().delete());
             long beforeWindow = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(10);
             state.markRateLimited(new YkaUploadProtocol.DailyLimit(3600, 0));
+            Assert.assertFalse(state.pausedForConfirmation());
 
             YkaUploadService service = controller.get();
             service.onStartCommand(retainedIntent(context, session), 0, 1);
@@ -551,6 +595,9 @@ public class YkaUploadServiceTest {
             YkaPendingUploadState retained = YkaPendingUploadState.load(session);
             Assert.assertFalse(retained.retryAllowed(beforeWindow));
             Assert.assertEquals(0, retained.attemptCount());
+            String when = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                    java.text.DateFormat.MEDIUM).format(new java.util.Date(retained.retryAtEpochMillis()));
+            Assert.assertNotNull(findNotification(service, service.getString(R.string.yka_upload_quota_wait, when)));
         } finally {
             controller.destroy();
             deleteTree(session);

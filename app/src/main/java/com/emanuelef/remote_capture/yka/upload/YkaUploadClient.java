@@ -28,7 +28,7 @@ public final class YkaUploadClient {
         void onInitializeCommitted(YkaCollectorEndpoint endpoint) throws IOException;
         default void onNoEndpointCommitted() throws IOException { }
         /** Reports durable bytes at initialization and after each successful chunk. */
-        default void onUploadProgress(long confirmedBytes, long totalBytes) { }
+        default void onUploadProgress(long confirmedBytes, long totalBytes, int nextPart) { }
         /** Invoked immediately before requesting finalization of a verified archive. */
         default void onFinalizing() { }
     }
@@ -149,7 +149,7 @@ public final class YkaUploadClient {
             long confirmedBytes = accepted.completed ? expectedBytes : accepted.receivedBytes;
             long offset = 0;
             int part = accepted.nextPart;
-            initializationObserver.onUploadProgress(confirmedBytes, expectedBytes);
+            initializationObserver.onUploadProgress(confirmedBytes, expectedBytes, part);
             while(offset < expectedBytes) {
                 checkInterrupted();
                 boolean confirmed = offset < confirmedBytes;
@@ -163,7 +163,7 @@ public final class YkaUploadClient {
                             accepted.uploadId, part, offset, payload,
                             YkaUploadBundleBuilder.sha256(payload)));
                     part++;
-                    initializationObserver.onUploadProgress(offset + read, expectedBytes);
+                    initializationObserver.onUploadProgress(offset + read, expectedBytes, part);
                 }
                 offset += read;
             }

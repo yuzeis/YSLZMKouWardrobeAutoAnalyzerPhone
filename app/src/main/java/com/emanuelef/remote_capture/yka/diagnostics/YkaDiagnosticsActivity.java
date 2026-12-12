@@ -6,6 +6,7 @@ import android.view.View;
 import android.widget.TextView;
 
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
@@ -48,7 +49,7 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
     });
 
     private TextView content;
-    private View renewUpload;
+    private TextView renewUpload;
     private View[] actions;
 
     @Override
@@ -65,7 +66,7 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
         actions = new View[]{refresh, copy, share, clear, renewUpload};
         refresh.setOnClickListener(v -> render());
         copy.setOnClickListener(v -> copy());
-        share.setOnClickListener(v -> share());
+        share.setOnClickListener(v -> chooseShare());
         clear.setOnClickListener(v -> clear());
         render();
     }
@@ -129,7 +130,7 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
         runTask(() -> {
             String display = displayText(diagnosticsJson(),
                     getString(R.string.yka_diagnostics_truncated));
-            YkaUploadService.RetainedUpload retained = YkaUploadService.nextRetiredUpload(this);
+            YkaUploadService.RetainedUpload retained = YkaUploadService.nextUploadForReview(this);
             return () -> {
                 content.setText(display);
                 showRetainedUpload(retained);
@@ -145,16 +146,22 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
             renewUpload.setOnClickListener(null);
             return;
         }
+        renewUpload.setText(retained.migrating ? R.string.yka_diagnostics_renew_upload
+                : R.string.yka_diagnostics_resume_upload);
+        YkaCollectorEndpoint receiver = retained.receiver;
+        boolean official = receiver.hostname().equalsIgnoreCase(Prefs.YKA_REMOTE_COLLECTOR_HOST)
+                && receiver.port() == Prefs.YKA_REMOTE_COLLECTOR_PORT;
         renewUpload.setOnClickListener(v -> YkaUploadDisclosureDialog.show(this,
-                Prefs.YKA_REMOTE_COLLECTOR_HOST, Prefs.YKA_REMOTE_COLLECTOR_PORT, true,
-                getString(R.string.yka_diagnostics_renew_session, retained.sessionId),
+                receiver.hostname(), receiver.port(), official,
+                getString(retained.migrating ? R.string.yka_diagnostics_renew_session
+                        : R.string.yka_diagnostics_resume_session, retained.sessionId),
                 () -> renew(retained, System.currentTimeMillis()), () -> {}));
     }
 
     private void renew(YkaUploadService.RetainedUpload retained, long acceptedAt) {
         runTask(() -> {
-            boolean queued = YkaUploadService.authorizeRetiredUpload(this, retained, acceptedAt);
-            YkaUploadService.RetainedUpload next = YkaUploadService.nextRetiredUpload(this);
+            boolean queued = YkaUploadService.authorizeRetainedUpload(this, retained, acceptedAt);
+            YkaUploadService.RetainedUpload next = YkaUploadService.nextUploadForReview(this);
             return () -> {
                 showRetainedUpload(next);
                 Utils.showToastLong(this, queued ? R.string.yka_diagnostics_renew_queued
@@ -196,11 +203,29 @@ public final class YkaDiagnosticsActivity extends BaseActivity {
         });
     }
 
-    /** Shares the history as a file: as EXTRA_TEXT it exceeds the 1 MB binder limit. */
-    private void share() {
+    private void chooseShare() {
+        runTask(() -> {
+            YkaDiagnosticSession latest = repository().latest();
+            if(latest == null) return () -> Utils.showToast(this, R.string.no_data);
+            String preview = latest.summary();
+            int size = preview.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            return () -> new AlertDialog.Builder(this)
+                    .setTitle(R.string.yka_diagnostics_share)
+                    .setMessage(getString(R.string.yka_diagnostics_preview, size) + "\n\n" + preview)
+                    .setPositiveButton(R.string.yka_diagnostics_share_summary, (dialog, which) ->
+                            share(writer -> writer.write(preview)))
+                    .setNeutralButton(R.string.yka_diagnostics_share_history, (dialog, which) ->
+                            share(this::writeDiagnostics))
+                    .setNegativeButton(R.string.cancel_action, null)
+                    .show();
+        });
+    }
+
+    /** Pin the summary to the exact preview. Full history still streams directly to a file. */
+    private void share(YkaShareFiles.ContentWriter contents) {
         runTask(() -> {
             Uri uri = YkaShareFiles.write(this, SHARE_PREFIX, SHARE_SUFFIX,
-                    this::writeDiagnostics);
+                    contents);
             return () -> startActivity(YkaShareFiles.chooser(uri,
                     "application/json", getString(R.string.yka_diagnostics_title)));
         });

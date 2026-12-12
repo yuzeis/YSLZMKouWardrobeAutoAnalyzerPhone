@@ -133,19 +133,27 @@ public final class YkaUploadService extends Service {
     /** A disclosure applies to the one retained archive shown on screen. */
     public static final class RetainedUpload {
         public final String sessionId;
+        public final boolean migrating;
+        public final YkaCollectorEndpoint receiver;
+        private final long attempt;
         private final String archiveSha256;
         private final File directory;
 
         private RetainedUpload(YkaPendingUploadState pending) throws IOException {
             sessionId = pending.diagnosticSessionId();
+            attempt = pending.attemptCount();
+            migrating = pending.needsCollectorMigration();
+            YkaCollectorEndpoint bound = pending.boundEndpoint();
+            receiver = migrating ? new YkaCollectorEndpoint(
+                    Prefs.YKA_REMOTE_COLLECTOR_HOST, Prefs.YKA_REMOTE_COLLECTOR_PORT, false)
+                    : bound != null ? bound : pending.primary();
             archiveSha256 = pending.recordedArchiveSha256();
             directory = pending.directory();
         }
     }
 
     @Nullable
-    public static RetainedUpload nextRetiredUpload(Context context) {
-        if(!Prefs.isYkaOfficialCollectorConfigured()) return null;
+    public static RetainedUpload nextUploadForReview(Context context) {
         File root = new File(context.getNoBackupFilesDir(), SESSION_ROOT);
         File[] sessions = root.listFiles(File::isDirectory);
         if(sessions == null) return null;
@@ -153,7 +161,8 @@ public final class YkaUploadService extends Service {
             try {
                 File directory = requirePrivateSession(context, entry);
                 YkaPendingUploadState pending = YkaPendingUploadState.load(directory);
-                if(pending.usesCurrentDisclosure() && pending.needsCollectorMigration())
+                if(pending.usesCurrentDisclosure() && (pending.needsCollectorMigration()
+                        ? Prefs.isYkaOfficialCollectorConfigured() : pending.pausedForConfirmation()))
                     return new RetainedUpload(pending);
             } catch(IOException | RuntimeException invalid) {
                 Log.w(TAG, "Skipping invalid retained diagnostic bundle");
@@ -162,10 +171,10 @@ public final class YkaUploadService extends Service {
         return null;
     }
 
-    /** Called on the diagnostic viewer's worker only after the owner confirms the new recipient. */
-    public static boolean authorizeRetiredUpload(Context context, RetainedUpload shown,
+    /** Called on the diagnostic viewer's worker after confirmation for the displayed archive. */
+    public static boolean authorizeRetainedUpload(Context context, RetainedUpload shown,
                                                  long acceptedAt) throws IOException {
-        if(!Prefs.isYkaOfficialCollectorConfigured())
+        if(shown.migrating && !Prefs.isYkaOfficialCollectorConfigured())
             throw new IOException("Official diagnostic receiver is not configured");
         File directory = requirePrivateSession(context, shown.directory);
         String path = normalizedSessionPath(directory);
@@ -175,12 +184,20 @@ public final class YkaUploadService extends Service {
         }
         try {
             YkaPendingUploadState pending = YkaPendingUploadState.load(directory);
-            if(!pending.usesCurrentDisclosure() || !pending.needsCollectorMigration()
+            if(!pending.usesCurrentDisclosure() || shown.migrating != pending.needsCollectorMigration()
+                    || shown.attempt != pending.attemptCount()
                     || !shown.sessionId.equals(pending.diagnosticSessionId())
                     || !shown.archiveSha256.equals(pending.recordedArchiveSha256())) return false;
-            YkaCollectorEndpoint official = new YkaCollectorEndpoint(
-                    Prefs.YKA_REMOTE_COLLECTOR_HOST, Prefs.YKA_REMOTE_COLLECTOR_PORT, false);
-            if(!pending.renewCollectorConsent(official, acceptedAt)) return false;
+            if(shown.migrating) {
+                if(!pending.renewCollectorConsent(shown.receiver, acceptedAt)) return false;
+            } else {
+                if(!pending.pausedForConfirmation()) return false;
+                YkaCollectorEndpoint current = new RetainedUpload(pending).receiver;
+                if(!current.hostname().equals(shown.receiver.hostname())
+                        || current.port() != shown.receiver.port()) return false;
+                pending.bundle();
+                pending.resumeConfirmedUpload();
+            }
             startPending(context, directory, shown.sessionId);
             return true;
         } finally {
@@ -406,7 +423,10 @@ public final class YkaUploadService extends Service {
             if(!expectedDiagnosticSessionId.equals(loaded.diagnosticSessionId()))
                 throw new IOException("upload intent diagnostic session identity mismatch");
             requireCurrentDisclosure(loaded);
-            if(!loaded.retryAllowed(System.currentTimeMillis())) return;
+            if(!loaded.retryAllowed(System.currentTimeMillis())) {
+                if(loaded.isRetryable()) notifyRetryTime(loaded);
+                return;
+            }
             pending = loaded;
             YkaUploadBundle bundle = pending.bundle();
             YkaCollectorEndpoint primary = pending.primary();
@@ -435,11 +455,20 @@ public final class YkaUploadService extends Service {
                             durableState.clearBoundEndpoint();
                         }
 
-                        @Override public void onUploadProgress(long confirmedBytes, long totalBytes) {
+                        @Override public void onUploadProgress(long confirmedBytes, long totalBytes,
+                                                               int nextPart) {
+                            long now = System.currentTimeMillis();
+                            durableState.noteProgress(confirmedBytes, now);
+                            if(confirmedBytes == totalBytes) {
+                                onFinalizing();
+                                return;
+                            }
                             int percent = (int)(100L * confirmedBytes / totalBytes);
-                            updateUploadNotification(getString(R.string.yka_upload_confirmed_progress,
-                                    percent, Utils.formatBytes(confirmedBytes),
-                                    Utils.formatBytes(totalBytes)), percent);
+                            String progress = getString(R.string.yka_upload_confirmed_progress,
+                                    percent, Utils.formatBytes(confirmedBytes), Utils.formatBytes(totalBytes));
+                            updateUploadNotification(getString(R.string.yka_upload_sending_part,
+                                    nextPart + 1L, progress,
+                                    DateFormat.getTimeInstance(DateFormat.MEDIUM).format(new Date(now))), percent);
                         }
 
                         @Override public void onFinalizing() {
@@ -459,9 +488,7 @@ public final class YkaUploadService extends Service {
                         result.dailyLimit.remainingDailyUploads);
                 persistRateLimit(pending, limit);
                 recordRateLimitedDiagnostics(pending, limit);
-                tryNotifyFinished(getString(R.string.yka_upload_retry_later,
-                                limit.retryAfterSeconds),
-                        false, pending.directory());
+                notifyRetryTime(pending);
                 return;
             }
 
@@ -481,12 +508,14 @@ public final class YkaUploadService extends Service {
             if(stopping) return;
             Log.e(TAG, "Online diagnostic upload failed: " + error);
             boolean retryable = false;
+            boolean paused = false;
             long retryAt = 0;
             if(pending != null) {
                 try {
                     pending.markFailed(error);
                     retryAt = pending.retryAtEpochMillis();
                     retryable = pending.isRetryable();
+                    paused = pending.pausedForConfirmation();
                 }
                 catch(IOException stateError) {
                     error.addSuppressed(stateError);
@@ -504,10 +533,21 @@ public final class YkaUploadService extends Service {
                     : error.getClass().getSimpleName();
             String message = retryable
                     ? getString(R.string.yka_upload_interrupted, detail,
-                            DateFormat.getTimeInstance(DateFormat.MEDIUM).format(new Date(retryAt)))
-                    : getString(R.string.yka_upload_notification_failed, detail);
+                            retryTime(retryAt))
+                    : getString(paused ? R.string.yka_upload_paused
+                            : R.string.yka_upload_notification_failed, detail);
             tryNotifyFinished(message, false, retryable ? pending.directory() : null);
         }
+    }
+
+    private static String retryTime(long at) {
+        return DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM).format(new Date(at));
+    }
+
+    private void notifyRetryTime(YkaPendingUploadState pending) throws IOException {
+        tryNotifyFinished(getString(pending.isRateLimited() ? R.string.yka_upload_quota_wait
+                        : R.string.yka_upload_retry_later,
+                retryTime(pending.retryAtEpochMillis())), false, pending.directory());
     }
 
     private void recordFailedDiagnostics(Throwable error, YkaPendingUploadState pending) {
@@ -520,6 +560,9 @@ public final class YkaUploadService extends Service {
         values.put("error_message", safeMessage(error));
         values.put("error_type", error == null ? "unknown" : error.getClass().getName());
         try {
+            pending.addProgressTo(values);
+            values.put("paused_for_confirmation", pending.pausedForConfirmation());
+            values.put("attempt_count", pending.attemptCount());
             YkaDiagnosticManager.putAllForSession(this, pending.diagnosticSessionId(),
                     "upload", values);
         } catch(IOException invalidState) {
@@ -567,6 +610,8 @@ public final class YkaUploadService extends Service {
             Map<String, Object> values = new LinkedHashMap<>();
             values.put("state", "rate_limited");
             values.put("retry_after_seconds", limit.retryAfterSeconds);
+            pending.addProgressTo(values);
+            values.put("retry_after_epoch_ms", pending.retryAtEpochMillis());
             values.put("remaining_daily_uploads", limit.remainingDailyUploads);
             YkaDiagnosticManager.putAllForSession(this, pending.diagnosticSessionId(),
                     "upload", values);
