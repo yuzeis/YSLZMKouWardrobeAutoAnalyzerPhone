@@ -161,6 +161,7 @@ public final class YkaBusiness {
     private static JsonObject lottery(List<YkaProtocol.CompactFrame> frames) {
         JsonArray records = new JsonArray();
         Map<Long, JsonObject> selectedPools = null;
+        JsonArray missingAmounts = null;
         Map<Long, JsonObject> diagnosticPools = new TreeMap<>();
         Set<Long> diagnosticDuplicates = new HashSet<>();
         Set<String> selectedSnapshotSources = new HashSet<>();
@@ -198,6 +199,10 @@ public final class YkaBusiness {
             if(operation != null && operation == 1) {
                 Map<Long, JsonObject> candidatePools = new TreeMap<>();
                 Set<Long> candidateDuplicates = new HashSet<>();
+                // normalizeGameFrames prefixes the resolver's transport with "direct:".
+                boolean seaPartial = frame.getTransport().startsWith(
+                        "direct:" + YkaContentResolver.SEA_PARTIAL_DRAW + ":");
+                JsonArray candidateMissing = seaPartial ? new JsonArray() : null;
                 boolean candidateComplete = true;
                 for(byte[] bytes : YkaProtocol.protobufBytes(parsed, 7)) {
                     checkCancelled();
@@ -206,6 +211,8 @@ public final class YkaBusiness {
                     Long amount = first(row, 5);
                     if(id == null || id <= 0 || amount == null || amount < 0
                             || !row.isComplete()) {
+                        if(seaPartial && id != null && amount == null)
+                            candidateMissing.add(id);
                         candidateComplete = false;
                         continue;
                     }
@@ -220,12 +227,15 @@ public final class YkaBusiness {
                     candidateComplete = false;
                 diagnosticPools = candidatePools;
                 diagnosticDuplicates = candidateDuplicates;
-                if(candidateComplete) {
+                // A newer, structurally verified SEA snapshot supersedes older counts.
+                // Keep the missing amounts unknown and strict export blocked.
+                if(candidateComplete || seaPartial) {
                     selectedPools = candidatePools;
+                    missingAmounts = candidateMissing;
                     selectedSnapshotSources = new HashSet<>();
                     selectedSnapshotSources.add(evidenceSource(frame));
                     drawsAfterSelectedSnapshot = 0;
-                    malformedEvidence = false;
+                    malformedEvidence = !candidateComplete;
                 } else {
                     malformedEvidence = true;
                 }
@@ -300,6 +310,8 @@ public final class YkaBusiness {
                         entry.getValue().get("amount"));
         }
         drawCountEvidence.add("by_pool_id", byPoolId);
+        if(missingAmounts != null)
+            drawCountEvidence.add("missing_amount_pool_ids", missingAmounts);
         drawCountEvidence.addProperty("snapshot_complete", snapshotComplete);
         drawCountEvidence.addProperty("draws_after_snapshot", drawsAfterSelectedSnapshot);
         drawCountEvidence.addProperty("scope", snapshotComplete

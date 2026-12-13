@@ -900,6 +900,7 @@ public final class YkaCaptureAnalyzer {
         boolean transportPartial = false;
         boolean selectedRecoverableTrailingTruncation = false;
         boolean selectedEvidence = false;
+        boolean allSelectedFlowsSea = true;
         for(int index = 0; index < candidateFlows.size(); index++) {
             checkCancelled();
             CandidateFlow candidate = candidateFlows.get(index);
@@ -912,6 +913,7 @@ public final class YkaCaptureAnalyzer {
             candidate.evidence.addProperty("selected_for_analysis", selected);
             if(!selected)
                 continue;
+            allSelectedFlowsSea &= candidate.flow.sea;
             if(candidate.fatalDecodeFailure)
                 decoderFailed = true;
             if(candidate.partial)
@@ -962,7 +964,7 @@ public final class YkaCaptureAnalyzer {
         checkCancelled();
         YkaContentResolver.Result resolved = YkaContentResolver.resolveByFlow(
                 serverFrameGroups, clientFrameGroups, profile,
-                prepared.protobufParseCache());
+                prepared.protobufParseCache(), allSelectedFlowsSea && !serverFrameGroups.isEmpty());
         checkCancelled();
         JsonObject report = prepared.businessReport(resolved.serverFrames, resolved.clientFrames);
         checkCancelled();

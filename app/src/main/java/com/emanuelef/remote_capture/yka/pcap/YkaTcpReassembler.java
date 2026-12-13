@@ -326,6 +326,7 @@ public final class YkaTcpReassembler {
         long clientSynSequence = -1;
         String error;
         int lastPayloadPacketIndex = -1;
+        boolean allPayloadsSea = true;
 
         Flow(int index, String clientAddress, String serverAddress, int clientPort,
              int serverPort) {
@@ -519,6 +520,8 @@ public final class YkaTcpReassembler {
                         flow.clientSynSequence = segment.sequence;
                 }
                 direction.add(segment.sequence, segment.syn, segment.payload);
+                if(segment.payload.length != 0)
+                    flow.allPayloadsSea &= packet.sea;
                 if(segment.fin || segment.rst)
                     direction.noteClose(segment);
                 if(segment.payload.length != 0 && !routedHistorical)
@@ -567,7 +570,8 @@ public final class YkaTcpReassembler {
                     flow.client.synSeen, flow.server.synSeen, flow.closed, flow.error,
                     flow.client.gapBytes, flow.server.gapBytes,
                     flow.client.conflictBytes, flow.server.conflictBytes,
-                    flow.lastPayloadPacketIndex));
+                    flow.lastPayloadPacketIndex,
+                    flow.lastPayloadPacketIndex >= 0 && flow.allPayloadsSea));
         }
         return result;
     }

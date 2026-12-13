@@ -423,6 +423,9 @@ public final class YkaWechatImport {
     private static Map<String,Long> drawCountsCompatibility(JsonObject coverage,List<Pool> pools,List<String> warnings){
         JsonElement raw=coverage.get("draw_count"); if(raw==null||!raw.isJsonObject()){warnings.add("未观测到抽数快照，抽数按0输出。");return Collections.emptyMap();}
         JsonObject draw=raw.getAsJsonObject(); Map<String,Long> out=new LinkedHashMap<>();
+        if(draw.has("missing_amount_pool_ids"))
+            warnings.add("SEA 卡池 " + draw.get("missing_amount_pool_ids")
+                    + " 未返回抽数。导入码用 0 占位，实际抽数未知。未映射的卡池仅保留在分析报告中。");
         Map<String,List<String>> keysById=new LinkedHashMap<>(); Set<String> knownKeys=new HashSet<>();
         for(Pool pool:pools){
             if(pool.bg)continue; knownKeys.add(pool.key);

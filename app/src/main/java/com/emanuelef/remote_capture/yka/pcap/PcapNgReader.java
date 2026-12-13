@@ -1,5 +1,6 @@
 package com.emanuelef.remote_capture.yka.pcap;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -9,6 +10,10 @@ public final class PcapNgReader {
     private static final int SHB = 0x0A0D0D0A;
     private static final int IDB = 1;
     private static final int EPB = 6;
+    static final int CUSTOM_BLOCK = 0x0BAD;
+    private static final int PCAPDROID_PEN = 62652;
+    private static final byte[] SEA_PACKAGE =
+            "com.archosaur.sea.yslzm.gp".getBytes(StandardCharsets.US_ASCII);
     private static final int DLT_RAW = 101;
     private static final int MAX = 64 * 1024 * 1024;
     private static final int MAX_PACKETS = 200_000;
@@ -33,6 +38,7 @@ public final class PcapNgReader {
         int offset = 0;
         boolean littleEndian = true;
         boolean haveSection = false;
+        byte[] seaComment = null;
         List<Integer> links = new ArrayList<>();
         List<PcapPacket> packets = new ArrayList<>();
         List<String> packetErrors = new ArrayList<>();
@@ -75,6 +81,16 @@ public final class PcapNgReader {
                     throw new PcapNgException("unsupported section version");
                 haveSection = true;
                 links.clear();
+                seaComment = null;
+            } else if(typeValue == CUSTOM_BLOCK && isUidMap(bytes, offset, length, littleEndian)) {
+                long uid = u32(bytes, offset + 16, littleEndian);
+                if(uid <= Integer.MAX_VALUE) {
+                    byte[] comment = ("u-" + uid).getBytes(StandardCharsets.US_ASCII);
+                    if(isSeaPackage(bytes, offset))
+                        seaComment = comment;
+                    else if(java.util.Arrays.equals(seaComment, comment))
+                        seaComment = null;
+                }
             } else if(typeValue == IDB) {
                 if(length < 20)
                     throw new PcapNgException("short interface description block");
@@ -117,7 +133,9 @@ public final class PcapNgReader {
                                     + MAX_PACKETS + " packets");
                         byte[] packet = new byte[(int)capturedLength];
                         System.arraycopy(bytes, offset + 28, packet, 0, packet.length);
-                        packets.add(new PcapPacket(link, timestamp, packet));
+                        boolean sea = seaComment != null && matchesUidComment(bytes,
+                                offset + 28 + (int)paddedLength, end - 4, littleEndian, seaComment);
+                        packets.add(new PcapPacket(link, timestamp, packet, sea));
                     } else {
                         packetErrorTotalCount++;
                         addPacketError(packetErrors, "packet " + packetIndex
@@ -130,6 +148,49 @@ public final class PcapNgReader {
         if(!haveSection)
             throw new PcapNgException("capture has no section header");
         return new PcapCapture(packets, packetErrors, packetErrorTotalCount);
+    }
+
+    // See pcap_dump.h pcapng_pd_uid_map_block_t and dump_packet_pcapng().
+    // Never identify a channel by scanning application data or display names.
+    static boolean isUidMap(byte[] bytes, int offset, int length, boolean littleEndian) {
+        if(length < 28 || u32(bytes, offset + 8, littleEndian) != PCAPDROID_PEN
+                || u16(bytes, offset + 12, littleEndian) != 1 || bytes[offset + 14] != 1)
+            return false;
+        int names = (bytes[offset + 20] & 255) + (bytes[offset + 21] & 255);
+        return ((22 + names + 3) & ~3) + 4 == length;
+    }
+
+    static boolean isSeaPackage(byte[] bytes, int offset) {
+        return (bytes[offset + 20] & 255) == SEA_PACKAGE.length
+                && matches(bytes, offset + 22, SEA_PACKAGE);
+    }
+
+    private static boolean matchesUidComment(byte[] bytes, int at, int end,
+                                             boolean littleEndian, byte[] expected) {
+        boolean found = false;
+        while(end - at >= 4) {
+            int code = u16(bytes, at, littleEndian);
+            int length = u16(bytes, at + 2, littleEndian);
+            at += 4;
+            if(code == 0)
+                return found && length == 0 && at == end;
+            if(length > end - at)
+                return false;
+            if(code == 1) {
+                if(found || length != expected.length || !matches(bytes, at, expected))
+                    return false;
+                found = true;
+            }
+            at += (length + 3) & ~3;
+        }
+        return found && at == end;
+    }
+
+    private static boolean matches(byte[] bytes, int offset, byte[] expected) {
+        for(int i = 0; i < expected.length; i++)
+            if(bytes[offset + i] != expected[i])
+                return false;
+        return true;
     }
 
     private static void addPacketError(List<String> errors, String error) {

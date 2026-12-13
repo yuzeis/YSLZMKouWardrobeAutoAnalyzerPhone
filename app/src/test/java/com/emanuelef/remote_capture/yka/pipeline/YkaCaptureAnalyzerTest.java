@@ -6,6 +6,7 @@ import com.emanuelef.remote_capture.yka.export.YkaExportCodec;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureProcessor;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
 import com.emanuelef.remote_capture.yka.pcap.PcapNgReader;
+import com.emanuelef.remote_capture.yka.pcap.YkaPcapNgPortFilter;
 import com.emanuelef.remote_capture.yka.pcap.YkaTcpFlow;
 import com.emanuelef.remote_capture.yka.pcap.YkaTcpReassembler;
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
@@ -13,6 +14,7 @@ import com.emanuelef.remote_capture.yka.protocol.YkaProtocol;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -1501,6 +1503,137 @@ public class YkaCaptureAnalyzerTest {
         Assert.assertFalse(report.get("export_allowed").getAsBoolean());
     }
 
+    @Test public void seaDrawSnapshotRetainsObservedCountInCompatibilityC2() throws Exception {
+        byte[] direct = drawSnapshot(shortDrawPool(4), countedDrawPool(81, 7),
+                shortDrawPool(5));
+        byte[] reordered = drawSnapshot(shortDrawPool(5), shortDrawPool(4),
+                countedDrawPool(81, 7));
+        String poolCatalog = asset("YKAPoolCatalog.json");
+        String compactCatalog = asset("YKACompactCatalog.json");
+        YkaCompactCodec.Catalog c2Catalog = YkaCompactCodec.loadCatalog(
+                compactCatalog, asset("YKACompactRegistry.json"));
+        for(byte[] lottery : List.of(frame(737, direct), frame(34, wrapped(737, reordered)))) {
+            // Do not reuse a complete, older snapshot when the new one is partial.
+            byte[] previous = frame(737, drawSnapshot(countedDrawPool(4, 11),
+                    countedDrawPool(81, 12)));
+            byte[] capture = drawSnapshotCapture(concat(previous, lottery),
+                    "com.archosaur.sea.yslzm.gp");
+            JsonObject report = YkaCaptureAnalyzer.analyze(capture, poolCatalog, compactCatalog);
+            Assert.assertEquals("profile", string(report, "opcode_resolution"));
+            Assert.assertFalse(report.get("export_allowed").getAsBoolean());
+            JsonObject draw = drawEvidence(report);
+            Assert.assertEquals("partial", string(draw, "status"));
+            Assert.assertTrue(draw.get("snapshot_observed").getAsBoolean());
+            Assert.assertFalse(draw.get("snapshot_complete").getAsBoolean());
+            JsonObject knownCounts = draw.getAsJsonObject("by_pool_id");
+            Assert.assertEquals(1, knownCounts.size());
+            Assert.assertEquals(7, knownCounts.get("81").getAsInt());
+            JsonArray missing = draw.getAsJsonArray("missing_amount_pool_ids");
+            Assert.assertEquals(2, missing.size());
+            Assert.assertTrue(missing.contains(new JsonPrimitive(4)));
+            Assert.assertTrue(missing.contains(new JsonPrimitive(5)));
+
+            byte[] liveCapture = YkaPcapNgPortFilter.retainTcpPorts(capture,
+                    Collections.singleton(9227));
+            YkaAutoCaptureProcessor.Result result =
+                    YkaAutoCaptureProcessor.process(liveCapture, poolCatalog, compactCatalog);
+            Assert.assertNotNull(result);
+            Assert.assertTrue(YkaCompatibilityMode.isApplied(result.report));
+            Assert.assertTrue(result.warnings.stream().anyMatch(warning -> warning.contains("SEA")));
+            Assert.assertFalse(result.c2Base64.isEmpty());
+            String decoded = YkaCompactCodec.decode(YkaExportCodec.decodeBase64(
+                    result.c2Base64), c2Catalog);
+            JsonArray row = YkaWechatImport.parseImportRows(decoded).asList().stream()
+                    .map(JsonElement::getAsJsonArray)
+                    .filter(value -> "wxz29".equals(value.get(0).getAsString()))
+                    .findFirst().orElseThrow();
+            Assert.assertEquals(7, row.get(1).getAsInt());
+        }
+    }
+
+    @Test public void seaDrawShapeRequiresSeaPacketAttribution() throws Exception {
+        byte[] lottery = frame(737, drawSnapshot(
+                shortDrawPool(4), countedDrawPool(81, 7), shortDrawPool(5)));
+        String poolCatalog = asset("YKAPoolCatalog.json");
+        String compactCatalog = asset("YKACompactCatalog.json");
+        byte[] mixedUid = drawSnapshotCapture(lottery, "com.archosaur.sea.yslzm.gp");
+        // Last EPB carries client data. Change its UID comment, leaving the server
+        // data and the SEA mapping untouched, to exercise mixed attribution.
+        int lastUidDigit = mixedUid.length - 6; // one padding byte, then block length
+        Assert.assertEquals('5', mixedUid[lastUidDigit]);
+        mixedUid[lastUidDigit] = '6';
+        for(byte[] capture : List.of(drawSnapshotCapture(lottery, null),
+                drawSnapshotCapture(lottery, "com.zulong.yslzm"), mixedUid)) {
+            JsonObject report = YkaCaptureAnalyzer.analyze(capture, poolCatalog, compactCatalog);
+            assertDrawSnapshotUnvalidated(report);
+            Assert.assertNull(YkaAutoCaptureProcessor.process(capture, poolCatalog, compactCatalog));
+        }
+    }
+
+    @Test public void seaDrawShapeDoesNotValidateMalformedOrUnknownCommands() throws Exception {
+        byte[] four = shortDrawPool(4);
+        byte[] five = shortDrawPool(5);
+        byte[] countedPool = countedDrawPool(81, 7);
+        String poolCatalog = asset("YKAPoolCatalog.json");
+        String compactCatalog = asset("YKACompactCatalog.json");
+        for(byte[] invalid : List.of(
+                drawSnapshot(four, countedPool),
+                drawSnapshot(four, five),
+                drawSnapshot(four, proto(field(1, 5), field(2, 0)), countedPool),
+                drawSnapshot(four, five, countedPool, countedDrawPool(4, 0)),
+                drawSnapshot(four, five, concat(countedPool, field(5, 99))),
+                drawSnapshot(four, five, countedPool, new byte[]{0x08}))) {
+            byte[] capture = drawSnapshotCapture(frame(737, invalid), "com.archosaur.sea.yslzm.gp");
+            assertDrawSnapshotUnvalidated(YkaCaptureAnalyzer.analyze(
+                    capture, poolCatalog, compactCatalog));
+        }
+        byte[] unknown = drawSnapshotCapture(frame(1601, drawSnapshot(four, five, countedPool)),
+                "com.archosaur.sea.yslzm.gp");
+        JsonObject draw = drawEvidence(YkaCaptureAnalyzer.analyze(
+                unknown, poolCatalog, compactCatalog));
+        Assert.assertFalse(draw.get("snapshot_observed").getAsBoolean());
+        Assert.assertEquals(0, draw.getAsJsonObject("by_pool_id").size());
+    }
+
+    private static JsonObject drawEvidence(JsonObject report) {
+        return report.getAsJsonObject("data_coverage").getAsJsonObject("draw_count");
+    }
+
+    private static void assertDrawSnapshotUnvalidated(JsonObject report) {
+        Assert.assertEquals("profile_unvalidated", string(report, "opcode_resolution"));
+        JsonArray blockers = report.getAsJsonObject("verdict").getAsJsonArray("blockers");
+        Assert.assertTrue(blockers.contains(new JsonPrimitive("opcode_mapping_unvalidated")));
+        Assert.assertFalse(YkaCompatibilityMode.apply(report, true)
+                .get("export_allowed").getAsBoolean());
+    }
+
+    private static byte[] drawSnapshotCapture(byte[] lotteryFrame, String packageName) {
+        byte[] wardrobe = frame(576, proto(
+                bytesField(2, proto(field(1, 42), field(5, 1))), field(32, 0)));
+        byte[] photo = frame(637, proto(bytesField(2, proto(field(1, 123)))));
+        byte[] shot = frame(740, proto(field(2, 1), field(6, 25571),
+                field(6, 0), field(6, 0)));
+        return gameCapture(concat(frame(1, new byte[0]), wardrobe, photo, lotteryFrame, shot),
+                frame(143, proto(field(2, 0))), packageName);
+    }
+
+    private static byte[] drawSnapshot(byte[]... poolRows) {
+        byte[][] fields = new byte[2 + poolRows.length][];
+        fields[0] = field(2, 1);
+        fields[1] = field(3, 0);
+        for(int i = 0; i < poolRows.length; i++)
+            fields[2 + i] = bytesField(7, poolRows[i]);
+        return proto(fields);
+    }
+
+    private static byte[] shortDrawPool(int poolId) {
+        return proto(field(1, poolId), field(2, 1));
+    }
+
+    private static byte[] countedDrawPool(int poolId, int count) {
+        return proto(field(1, poolId), field(2, 1), field(3, 0), field(4, 0), field(5, count));
+    }
+
     @Test public void profileCannotBindDifferentCatalogBundle() throws Exception {
         String profile = asset("YKACompatibilityProfiles.json")
                 .replace("\"catalog_bundle_id\":\"00000007\"",
@@ -1566,9 +1699,13 @@ public class YkaCaptureAnalyzerTest {
     }
 
     private static byte[] gameCapture(byte[] server, byte[] client) {
+        return gameCapture(server, client, null);
+    }
+
+    private static byte[] gameCapture(byte[] server, byte[] client, String packageName) {
         byte[] identity = "100000000000001$fixture@1".getBytes(StandardCharsets.US_ASCII);
         byte[] authentication = frame(3, concat(compact(identity.length), identity));
-        return gameCaptureRaw(server, concat(authentication, client));
+        return gameCaptureRaw(9227, server, concat(authentication, client), packageName);
     }
 
     private static byte[] gameCaptureRaw(byte[] server, byte[] client) {
@@ -1576,7 +1713,12 @@ public class YkaCaptureAnalyzerTest {
     }
 
     private static byte[] gameCaptureRaw(int serverPort, byte[] server, byte[] client) {
-        return pcap(
+        return gameCaptureRaw(serverPort, server, client, null);
+    }
+
+    private static byte[] gameCaptureRaw(int serverPort, byte[] server, byte[] client,
+                                         String packageName) {
+        return pcap(packageName,
                 tcp(true, 100, 0x02, serverPort, new byte[0]),
                 tcp(false, 200, 0x12, serverPort, new byte[0]),
                 tcp(true, 101, 0x10, serverPort, new byte[0]),
@@ -1658,6 +1800,10 @@ public class YkaCaptureAnalyzerTest {
     }
 
     private static byte[] pcap(byte[]... packets) {
+        return pcap(null, packets);
+    }
+
+    private static byte[] pcap(String packageName, byte[]... packets) {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         writeInt(output, 0x0A0D0D0A);
         writeInt(output, 28);
@@ -1671,10 +1817,33 @@ public class YkaCaptureAnalyzerTest {
         writeInt(output, 101);
         writeInt(output, 0);
         writeInt(output, 20);
+        byte[] packetOptions = new byte[0];
+        if(packageName != null) {
+            int uid = 12345;
+            byte[] packageBytes = packageName.getBytes(StandardCharsets.US_ASCII);
+            // PCAPdroid custom UID mapping block as defined in pcap_dump.h.
+            int mapLength = (26 + packageBytes.length + 3) & ~3;
+            writeInt(output, 0xBAD);
+            writeInt(output, mapLength);
+            writeInt(output, 62652);
+            writeInt(output, 0x00010001); // version 1, UID map type 1, reserved byte 0
+            writeInt(output, uid);
+            output.write(packageBytes.length);
+            output.write(0); // no app display name
+            output.write(packageBytes, 0, packageBytes.length);
+            for(int index = 26 + packageBytes.length; index < mapLength; index++)
+                output.write(0);
+            writeInt(output, mapLength);
+            byte[] comment = ("u-" + uid).getBytes(StandardCharsets.US_ASCII);
+            int optionLength = (4 + comment.length + 3) & ~3;
+            packetOptions = ByteBuffer.allocate(optionLength).order(ByteOrder.LITTLE_ENDIAN)
+                    .putShort((short)1).putShort((short)comment.length).put(comment).array();
+        }
         for(byte[] packet : packets) {
             int paddedLength = (packet.length + 3) & ~3;
+            int blockLength = 32 + paddedLength + packetOptions.length;
             writeInt(output, 6);
-            writeInt(output, 32 + paddedLength);
+            writeInt(output, blockLength);
             writeInt(output, 0);
             writeInt(output, 0);
             writeInt(output, 0);
@@ -1683,7 +1852,8 @@ public class YkaCaptureAnalyzerTest {
             output.write(packet, 0, packet.length);
             for(int index = packet.length; index < paddedLength; index++)
                 output.write(0);
-            writeInt(output, 32 + paddedLength);
+            output.write(packetOptions, 0, packetOptions.length);
+            writeInt(output, blockLength);
         }
         return output.toByteArray();
     }

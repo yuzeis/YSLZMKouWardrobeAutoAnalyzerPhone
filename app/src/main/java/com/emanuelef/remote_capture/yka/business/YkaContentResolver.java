@@ -15,6 +15,7 @@ import java.util.concurrent.CancellationException;
 
 /** Resolves changed opcodes from stable protobuf/content fingerprints, fail-closed on ambiguity. */
 public final class YkaContentResolver {
+    static final String SEA_PARTIAL_DRAW = "profile_sea_partial_draw";
     private static final ThreadLocal<YkaProtocol.ProtobufParseCache> ACTIVE_CACHE =
             new ThreadLocal<>();
     public static final class ResolutionEvidence {
@@ -97,10 +98,18 @@ public final class YkaContentResolver {
             List<? extends List<YkaProtocol.CompactFrame>> clientFlows,
             YkaCompatibilityProfile profile,
             YkaProtocol.ProtobufParseCache cache) {
+        return resolveByFlow(serverFlows, clientFlows, profile, cache, false);
+    }
+
+    public static Result resolveByFlow(
+            List<? extends List<YkaProtocol.CompactFrame>> serverFlows,
+            List<? extends List<YkaProtocol.CompactFrame>> clientFlows,
+            YkaCompatibilityProfile profile, YkaProtocol.ProtobufParseCache cache,
+            boolean sea) {
         YkaProtocol.ProtobufParseCache previous = ACTIVE_CACHE.get();
         if (cache != null) ACTIVE_CACHE.set(cache);
         try {
-            return resolveByFlowInternal(serverFlows, clientFlows, profile);
+            return resolveByFlowInternal(serverFlows, clientFlows, profile, sea);
         } finally {
             if (previous == null) ACTIVE_CACHE.remove();
             else ACTIVE_CACHE.set(previous);
@@ -110,7 +119,7 @@ public final class YkaContentResolver {
     private static Result resolveByFlowInternal(
             List<? extends List<YkaProtocol.CompactFrame>> serverFlows,
             List<? extends List<YkaProtocol.CompactFrame>> clientFlows,
-            YkaCompatibilityProfile profile) {
+            YkaCompatibilityProfile profile, boolean sea) {
         if(serverFlows == null || clientFlows == null || profile == null
                 || serverFlows.size() != clientFlows.size())
             throw new IllegalArgumentException("server/client flow groups must align");
@@ -125,9 +134,9 @@ public final class YkaContentResolver {
                 throw new IllegalArgumentException("flow group is null");
             // Frame offsets are positions within one TCP direction.
             resolvedServer.addAll(preferValidatedProfile(
-                    resolveList(server, profile, false, false)));
+                    resolveList(server, profile, false, false, sea)));
             resolvedClient.addAll(preferValidatedProfile(
-                    resolveList(client, profile, true, hasWardrobeEvidence(server))));
+                    resolveList(client, profile, true, hasWardrobeEvidence(server), false)));
         }
         List<ResolvedFrame> combined = concatResolved(resolvedServer, resolvedClient);
         Map<Long, Set<Long>> semanticByObservedOpcode = new LinkedHashMap<>();
@@ -165,7 +174,7 @@ public final class YkaContentResolver {
     private static List<ResolvedFrame> resolveList(List<YkaProtocol.CompactFrame> input,
                                                     YkaCompatibilityProfile profile,
                                                     boolean clientDirection,
-                                                    boolean allowClientAckFallback) {
+                                                    boolean allowClientAckFallback, boolean sea) {
         List<ResolvedFrame> out = new ArrayList<>();
         for (YkaProtocol.CompactFrame frame : input) {
             checkCancelled();
@@ -198,7 +207,7 @@ public final class YkaContentResolver {
                             "content_fallback", wrapped.commandId));
                 } else if (configured != 0) {
                     out.add(normalized(frame, configured, wrapped.payload,
-                            profileMode(configured, wrapped.payload),
+                            profileMode(configured, wrapped.payload, sea),
                             wrapped.commandId));
                 } else if (contentId != 0) {
                     out.add(normalized(frame, contentId, wrapped.payload,
@@ -223,7 +232,7 @@ public final class YkaContentResolver {
                             "content_fallback", frame.getTypeId()));
                 } else {
                     out.add(normalized(frame, configuredDirect, directPayload,
-                            profileMode(configuredDirect, directPayload),
+                            profileMode(configuredDirect, directPayload, sea),
                             frame.getTypeId()));
                 }
                 continue;
@@ -355,6 +364,41 @@ public final class YkaContentResolver {
                 return false;
         }
         return true;
+    }
+
+    // Only a configured SEA response may contain the two short rows. Never use
+    // this as a fingerprint for discovering unknown opcodes or inferring amounts.
+    private static boolean isSeaPartialDraw(YkaProtocol.ProtobufParseResult p) {
+        if(!isSuccessfulSnapshot(p) || !hasField(p, 3))
+            return false;
+        List<byte[]> rows = YkaProtocol.protobufBytes(p, 7);
+        if(rows.size() < 3 || p.getFields().size() != rows.size() + 2)
+            return false;
+        Set<Long> ids = new LinkedHashSet<>();
+        int missing = 0;
+        for(byte[] row : rows) {
+            YkaProtocol.ProtobufParseResult detail = parse(row);
+            if(detail == null)
+                return false;
+            int fields = detail.getFields().size();
+            if(fields != 2 && fields != 5)
+                return false;
+            // Both shapes contain exactly one varint per field, numbered 1..N.
+            for(int field = 1; field <= fields; field++) {
+                List<BigInteger> values = YkaProtocol.protobufVarints(detail, field);
+                if(values.size() != 1 || values.get(0).bitLength() > 31)
+                    return false;
+            }
+            long id = first(detail, 1);
+            if(id <= 0 || !ids.add(id))
+                return false;
+            if(fields == 2) {
+                if((id != 4 && id != 5) || first(detail, 2) != 1)
+                    return false;
+                missing++;
+            }
+        }
+        return missing == 2;
     }
 
     private static boolean isSuccessfulSnapshot(YkaProtocol.ProtobufParseResult p) {
@@ -511,13 +555,16 @@ public final class YkaContentResolver {
     private static boolean profilePayloadAccepted(long semantic, byte[] payload) {
         return complete(payload);
     }
-    private static String profileMode(long semantic, byte[] payload) {
+    private static String profileMode(long semantic, byte[] payload, boolean sea) {
         if(isExplicitErrorResponse(semantic, payload))
             return "profile_ignored_error";
         if(semantic == 737L || semantic == 740L) {
             YkaProtocol.ProtobufParseResult parsed = parse(payload);
             if(parsed != null && isProfileOperation(semantic, parsed))
                 return "profile_operation";
+            if(sea && semantic == YkaBusiness.LUCKYDRAW_OPERATE_RE
+                    && parsed != null && isSeaPartialDraw(parsed))
+                return SEA_PARTIAL_DRAW;
         }
         return hasStrongSemanticValidator(semantic)
                 && !profilePayloadValidated(semantic, payload)

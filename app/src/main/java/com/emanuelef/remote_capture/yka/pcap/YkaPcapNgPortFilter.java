@@ -91,7 +91,10 @@ public final class YkaPcapNgPortFilter {
                     throw new IllegalArgumentException("PCAPNG block trailer mismatch");
 
                 boolean keepContext = blockType == SECTION_HEADER_BLOCK
-                        || blockType == INTERFACE_DESCRIPTION_BLOCK;
+                        || blockType == INTERFACE_DESCRIPTION_BLOCK
+                        || (blockType == PcapNgReader.CUSTOM_BLOCK
+                            && PcapNgReader.isUidMap(blocks, offset, blockLength, true)
+                            && PcapNgReader.isSeaPackage(blocks, offset));
                 int packetTraits = blockType == ENHANCED_PACKET_BLOCK
                         ? enhancedPacketTraits(blocks, offset, blockLength, ports) : 0;
                 boolean keepPacket = (packetTraits & PACKET_MATCHES) != 0;
