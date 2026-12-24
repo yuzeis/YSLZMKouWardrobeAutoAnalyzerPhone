@@ -140,6 +140,7 @@
     <string name="yka_analyze_failed_status">analysis_status：%1$s\n%2$s：%3$s</string>
     <string name="yka_analyze_capture_too_large">抓包中游戏服务端口的数据超过 64 MiB 上限，无法分析。</string>
     <string name="yka_analyze_service_ports_only">文件超过 64 MiB，只分析了其中游戏服务端口的数据。上面的大小和 SHA-256 对应这部分数据。</string>
+    <string name="yka_analyze_cut_off_tail">文件末尾有 %1$d 字节没有写完整，已跳过。</string>
     <string name="yka_analyze_capture_evidence">大小：%1$d 字节\n数据包：%2$d\n目标协议流：%3$d\n服务端/客户端帧：%4$d / %5$d</string>
     <string name="yka_analyze_sha256">SHA-256：%1$s</string>
     <string name="yka_analyze_decode_errors">解码错误：%1$d</string>

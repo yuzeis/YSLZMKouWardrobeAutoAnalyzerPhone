@@ -25,6 +25,8 @@ public final class YkaPcapNgPortFilter {
     private static final long ENHANCED_PACKET_BLOCK = 6;
     private static final long LITTLE_ENDIAN_MAGIC = 0x1A2B3C4DL;
     private static final int STREAM_BUFFER_BYTES = 1024 * 1024;
+    /** The dumper hands over at most this much at once, so no block of its files is larger. */
+    private static final int MAX_CUT_OFF_BLOCK_BYTES = 512 * 1024;
     private static final int EPB_PACKET_OFFSET = 28;
     private static final int PACKET_MATCHES = 1;
     private static final int PACKET_TCP_PAYLOAD = 2;
@@ -75,14 +77,54 @@ public final class YkaPcapNgPortFilter {
         }
     }
 
+    /** The retained blocks of a capture file. */
+    public static final class FilteredFile {
+        public final byte[] retainedBytes;
+        /** Size of an incomplete last block, which is not part of the retained bytes. */
+        public final int cutOffBytes;
+
+        private FilteredFile(byte[] retainedBytes, int cutOffBytes) {
+            this.retainedBytes = retainedBytes;
+            this.cutOffBytes = cutOffBytes;
+        }
+    }
+
     /**
-     * Filters a complete capture file of any size without holding it in memory.
+     * Returns where the last complete block ends when writing stopped inside the block after
+     * it, for example because the storage was full. Any other damage is left to the reader:
+     * the whole length is returned.
+     */
+    public static int lengthWithoutCutOffBlock(byte[] capture) {
+        if(capture.length < 12 || littleU32(capture, 0) != SECTION_HEADER_BLOCK
+                || littleU32(capture, 8) != LITTLE_ENDIAN_MAGIC)
+            return capture.length;
+        int offset = 0;
+        while(offset < capture.length) {
+            int remaining = capture.length - offset;
+            long blockLength = remaining < 8 ? 0 : littleU32(capture, offset + 4);
+            if(remaining >= 8 && blockLength >= 12 && (blockLength & 3) == 0
+                    && blockLength <= remaining) {
+                offset += (int)blockLength;
+                continue;
+            }
+            return offset > 0 && isCutOff(remaining, blockLength) ? offset : capture.length;
+        }
+        return capture.length;
+    }
+
+    private static boolean isCutOff(int remaining, long blockLength) {
+        return remaining < 8 || (blockLength > remaining && (blockLength & 3) == 0
+                && blockLength <= MAX_CUT_OFF_BLOCK_BYTES);
+    }
+
+    /**
+     * Filters a capture file of any size without holding it in memory.
      *
      * @param maxRetainedBytes largest accepted size of the retained blocks together, and of
      *                         any single block in the file
      */
-    public static byte[] retainTcpPorts(InputStream input, Set<Integer> ports,
-                                        int maxRetainedBytes) throws IOException {
+    public static FilteredFile retainTcpPorts(InputStream input, Set<Integer> ports,
+                                              int maxRetainedBytes) throws IOException {
         ByteArrayOutputStream retained = new ByteArrayOutputStream();
         byte[] buffer = new byte[STREAM_BUFFER_BYTES];
         int filled = 0;
@@ -122,9 +164,10 @@ public final class YkaPcapNgPortFilter {
             filled -= complete;
             System.arraycopy(buffer, complete, buffer, 0, filled);
         }
-        if(filled != 0)
+        if(filled != 0 && (retained.size() == 0
+                || !isCutOff(filled, filled < 8 ? 0 : littleU32(buffer, 4))))
             throw new IllegalArgumentException("truncated PCAPNG block");
-        return retained.toByteArray();
+        return new FilteredFile(retained.toByteArray(), filled);
     }
 
     public static byte[] retainTcpPorts(byte[] blocks, Set<Integer> ports) {

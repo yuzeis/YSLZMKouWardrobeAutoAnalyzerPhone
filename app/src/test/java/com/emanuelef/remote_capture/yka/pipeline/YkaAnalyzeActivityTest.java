@@ -96,12 +96,20 @@ public class YkaAnalyzeActivityTest {
                 () -> new ByteArrayInputStream(file.array()), 148, 148, Set.of(9227));
         Assert.assertFalse(whole.servicePortsOnly);
         Assert.assertArrayEquals(file.array(), whole.bytes);
+        Assert.assertEquals(148, whole.length);
+        Assert.assertEquals(0, whole.cutOffBytes);
         for (long knownSize : new long[]{148, -1}) {
             YkaAnalyzeActivity.LoadedCapture filtered = YkaAnalyzeActivity.loadCapture(
                     () -> new ByteArrayInputStream(file.array()), knownSize, 120, Set.of(9227));
             Assert.assertTrue(filtered.servicePortsOnly);
             Assert.assertArrayEquals(header.array(), filtered.bytes);
+            Assert.assertEquals(header.capacity(), filtered.length);
         }
+        YkaAnalyzeActivity.LoadedCapture cut = YkaAnalyzeActivity.loadCapture(
+                () -> new ByteArrayInputStream(file.array(), 0, 100), 100, 148, Set.of(9227));
+        Assert.assertFalse(cut.servicePortsOnly);
+        Assert.assertEquals(48, cut.length);
+        Assert.assertEquals(52, cut.cutOffBytes);
     }
 
     private static Method readBoundedMethod() throws Exception {

@@ -54,8 +54,10 @@ public class YkaPcapNgPortFilterTest {
                     return super.read(target, offset, Math.min(length, readSize));
                 }
             };
-            Assert.assertArrayEquals(expected, YkaPcapNgPortFilter.retainTcpPorts(
-                    input, Set.of(9227), 2_000_000));
+            YkaPcapNgPortFilter.FilteredFile filtered = YkaPcapNgPortFilter.retainTcpPorts(
+                    input, Set.of(9227), 2_000_000);
+            Assert.assertArrayEquals(expected, filtered.retainedBytes);
+            Assert.assertEquals(0, filtered.cutOffBytes);
         }
     }
 
@@ -65,11 +67,34 @@ public class YkaPcapNgPortFilterTest {
         Assert.assertThrows(YkaPcapNgPortFilter.CaptureTooLargeException.class,
                 () -> YkaPcapNgPortFilter.retainTcpPorts(new ByteArrayInputStream(file),
                         Set.of(9227), file.length - 4));
-        for(byte[] damaged : new byte[][]{Arrays.copyOf(file, file.length - 1),
-                new byte[64], game}) {
+        byte[] badLength = file.clone();
+        badLength[preamble().length + 4] ^= 1;
+        byte[] oversizedBlock = file.clone();
+        ByteBuffer.wrap(oversizedBlock).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(preamble().length + game.length + 4, 1024 * 1024);
+        for(byte[] damaged : new byte[][]{badLength, oversizedBlock,
+                Arrays.copyOf(file, 20), new byte[64], game}) {
+            Assert.assertEquals(damaged.length,
+                    YkaPcapNgPortFilter.lengthWithoutCutOffBlock(damaged));
             Assert.assertThrows(IllegalArgumentException.class,
                     () -> YkaPcapNgPortFilter.retainTcpPorts(new ByteArrayInputStream(damaged),
                             Set.of(9227), 2_000_000));
+        }
+    }
+
+    @Test public void onlyAnIncompleteLastBlockIsCutOff() throws Exception {
+        byte[] game = enhancedPacket(ipv4Tcp(40000, 9227, new byte[600]));
+        byte[] complete = concat(preamble(), game);
+        byte[] file = concat(complete, game);
+        Assert.assertEquals(file.length, YkaPcapNgPortFilter.lengthWithoutCutOffBlock(file));
+        for(int length = complete.length + 1; length < file.length; length++) {
+            byte[] cut = Arrays.copyOf(file, length);
+            Assert.assertEquals(complete.length,
+                    YkaPcapNgPortFilter.lengthWithoutCutOffBlock(cut));
+            YkaPcapNgPortFilter.FilteredFile filtered = YkaPcapNgPortFilter.retainTcpPorts(
+                    new ByteArrayInputStream(cut), Set.of(9227), 2_000_000);
+            Assert.assertArrayEquals(complete, filtered.retainedBytes);
+            Assert.assertEquals(length - complete.length, filtered.cutOffBytes);
         }
     }
 

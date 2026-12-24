@@ -61,6 +61,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     private static final String STATE_DICT_SHA = "yka.dict_sha";
     private static final String CAPTURE = "capture";
     private static final String SERVICE_PORTS_ONLY = "service_ports_only";
+    private static final String CUT_OFF_BYTES = "cut_off_tail_bytes";
     private static final Gson REPORT_GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private final ExecutorService mWorker = Executors.newSingleThreadExecutor();
@@ -244,9 +245,13 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                     () -> getContentResolver().openInputStream(uri),
                     stat == null ? -1 : stat.size, YkaCaptureAnalyzer.MAX_CAPTURE_BYTES,
                     configBundle.compatibilityProfile().servicePorts);
-            report = YkaCaptureAnalyzer.analyze(capture.bytes, configBundle);
-            if(capture.servicePortsOnly && report.has(CAPTURE))
-                report.getAsJsonObject(CAPTURE).addProperty(SERVICE_PORTS_ONLY, true);
+            report = YkaCaptureAnalyzer.analyze(capture.bytes, capture.length,
+                    configBundle, null);
+            JsonObject evidence = objectValue(report, CAPTURE);
+            if(evidence != null && capture.servicePortsOnly)
+                evidence.addProperty(SERVICE_PORTS_ONLY, true);
+            if(evidence != null && capture.cutOffBytes > 0)
+                evidence.addProperty(CUT_OFF_BYTES, capture.cutOffBytes);
         } catch(Throwable error) {
             failure = error;
             if(error instanceof OutOfMemoryError) {
@@ -400,6 +405,9 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                 summary.append('\n').append(getString(R.string.yka_analyze_sha256, sha256));
             if(capture.has(SERVICE_PORTS_ONLY))
                 summary.append('\n').append(getString(R.string.yka_analyze_service_ports_only));
+            if(capture.has(CUT_OFF_BYTES))
+                summary.append('\n').append(getString(R.string.yka_analyze_cut_off_tail,
+                        longValue(capture, CUT_OFF_BYTES)));
             JsonArray errors = arrayValue(capture, "decode_errors");
             if(errors != null && !errors.isEmpty()) {
                 summary.append('\n').append(getString(R.string.yka_analyze_decode_errors,
@@ -492,11 +500,17 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
 
     static final class LoadedCapture {
         final byte[] bytes;
+        /** Bytes to analyze. A last block that was not completely written lies behind them. */
+        final int length;
+        final int cutOffBytes;
         /** The file was over the limit, so {@link #bytes} hold only its service-port data. */
         final boolean servicePortsOnly;
 
-        private LoadedCapture(byte[] bytes, boolean servicePortsOnly) {
+        private LoadedCapture(byte[] bytes, int length, int cutOffBytes,
+                              boolean servicePortsOnly) {
             this.bytes = bytes;
+            this.length = length;
+            this.cutOffBytes = cutOffBytes;
             this.servicePortsOnly = servicePortsOnly;
         }
     }
@@ -508,11 +522,15 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     static LoadedCapture loadCapture(CaptureSource source, long knownSize, int limit,
                                      Set<Integer> servicePorts) throws IOException {
         try(InputStream input = openStream(source)) {
-            return new LoadedCapture(readBounded(input, limit, knownSize), false);
+            byte[] bytes = readBounded(input, limit, knownSize);
+            int length = YkaPcapNgPortFilter.lengthWithoutCutOffBlock(bytes);
+            return new LoadedCapture(bytes, length, bytes.length - length, false);
         } catch(CaptureTooLargeException wholeFile) {
             try(InputStream input = openStream(source)) {
-                return new LoadedCapture(YkaPcapNgPortFilter.retainTcpPorts(
-                        input, servicePorts, limit), true);
+                YkaPcapNgPortFilter.FilteredFile filtered =
+                        YkaPcapNgPortFilter.retainTcpPorts(input, servicePorts, limit);
+                return new LoadedCapture(filtered.retainedBytes,
+                        filtered.retainedBytes.length, filtered.cutOffBytes, true);
             }
         }
     }
