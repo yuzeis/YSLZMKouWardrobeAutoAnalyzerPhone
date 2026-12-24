@@ -87,6 +87,13 @@ public final class YkaUploadService extends Service {
                 ? null : new YkaCollectorEndpoint(fallbackHost, port, true);
         if(YkaCollectorEndpoint.isRetiredHostname(primary.hostname()) || fallback != null)
             throw new IOException("upload requires consent to a current collector");
+        YkaUploadSession.PackagingRequest request = new YkaUploadSession.PackagingRequest();
+        request.host = primaryHost;
+        request.port = port;
+        request.diagnosticSessionId = diagnosticSessionId;
+        request.analysisStatus = analysisStatus;
+        request.failureReason = failureReason;
+        YkaUploadSession.writePackagingRequest(session, request);
         YkaUploadBundleBuilder builder = new YkaUploadBundleBuilder(
                 session.getName(), System.currentTimeMillis(), new YkaPrivateUploadStore(session),
                 analysisStatus, failureReason);
@@ -119,6 +126,12 @@ public final class YkaUploadService extends Service {
         for(File entry : sessions) {
             try {
                 File session = requirePrivateSession(context, entry);
+                YkaUploadSession.PackagingRequest request =
+                        YkaUploadSession.packagingRequest(session);
+                if(request != null) {
+                    if(packageAgain(context, session, request)) queued++;
+                    continue;
+                }
                 YkaPendingUploadState pending = YkaPendingUploadState.load(session);
                 if(!mayResume(pending))
                     continue;
@@ -128,6 +141,43 @@ public final class YkaUploadService extends Service {
             }
         }
         return queued;
+    }
+
+    private static boolean packageAgain(Context context, File session,
+                                        YkaUploadSession.PackagingRequest request)
+            throws IOException {
+        String path = normalizedSessionPath(session);
+        synchronized(RETENTION_LOCK) {
+            // The capture that owns this session may still be packaging it.
+            if(!PREPARING_SESSION_PATHS.add(path)) return false;
+        }
+        try {
+            // An attempt that was cut short can leave its archive behind.
+            File[] archives = session.listFiles((directory, name) -> name.endsWith(".zip"));
+            if(archives != null) for(File archive : archives) deleteTree(archive);
+            enqueue(context, session, request.host, "", request.port,
+                    request.diagnosticSessionId, request.analysisStatus, request.failureReason);
+            return true;
+        } catch(YkaUploadTooLargeException error) {
+            YkaUploadSession.deleteIfNotPending(session);
+            throw error;
+        } finally {
+            releasePreparingSession(session);
+        }
+    }
+
+    /**
+     * Ends an upload whose bundle could not be created: keeps it when a later start can
+     * package it again, otherwise deletes its data. Tells the user which of the two happened.
+     */
+    public static void abandonPreparation(Context context, File session, @Nullable Throwable error) {
+        if(new File(session, YkaPendingUploadState.FILE_NAME).isFile()) return;
+        boolean tooLarge = error instanceof YkaUploadTooLargeException;
+        boolean keep = !tooLarge && YkaUploadSession.packagingRequest(session) != null;
+        if(!keep) YkaUploadSession.deleteIfNotPending(session);
+        postNotice(context, tooLarge ? R.string.yka_upload_too_large
+                : keep ? R.string.yka_upload_not_packaged_kept
+                : R.string.yka_upload_not_packaged);
     }
 
     /** A disclosure applies to the one retained archive shown on screen. */
@@ -227,7 +277,7 @@ public final class YkaUploadService extends Service {
             // escaping back into the capture/UI path.
             Log.w(TAG, "Upload retained for foreground retry after start failure: "
                     + error.getClass().getName());
-            postDeferredNotification(context);
+            postNotice(context, R.string.yka_upload_notification_deferred);
             return false;
         }
     }
@@ -263,7 +313,7 @@ public final class YkaUploadService extends Service {
                 && "android.app.ForegroundServiceStartNotAllowedException".equals(className);
     }
 
-    private static void postDeferredNotification(Context context) {
+    private static void postNotice(Context context, int text) {
         try {
             context = Utils.localizedContext(context);
             NotificationManager manager = (NotificationManager) context.getSystemService(
@@ -281,15 +331,14 @@ public final class YkaUploadService extends Service {
                     .setSmallIcon(R.drawable.ic_logo)
                     .setContentTitle(context.getString(
                             R.string.yka_upload_notification_title))
-                    .setContentText(context.getString(
-                            R.string.yka_upload_notification_deferred))
+                    .setContentText(context.getString(text))
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(
-                            context.getString(R.string.yka_upload_notification_deferred)))
+                            context.getString(text)))
                     .setOnlyAlertOnce(false).setAutoCancel(true)
                     .setContentIntent(action);
             Utils.postNotification(context, RESULT_NOTIFICATION_ID, notification.build());
         } catch(RuntimeException error) {
-            Log.w(TAG, "Could not publish deferred-upload notification: " + error);
+            Log.w(TAG, "Could not publish upload notice: " + error);
         }
     }
 
@@ -347,7 +396,7 @@ public final class YkaUploadService extends Service {
             // leave it queued for an explicit retry instead of crashing the process.
             Log.e(TAG, "Could not enter foreground upload state: " + error);
             releaseStartingSession(path);
-            postDeferredNotification(this);
+            postNotice(this, R.string.yka_upload_notification_deferred);
             return START_NOT_STICKY;
         }
 
@@ -821,7 +870,7 @@ public final class YkaUploadService extends Service {
         if(entries == null) return 0;
         List<File> removable = new ArrayList<>();
         List<File> pending = new ArrayList<>();
-        List<File> preparationOnly = new ArrayList<>();
+        List<File> awaitingPackaging = new ArrayList<>();
         long total = 0L;
         for(File session : entries) {
             total += treeSize(session);
@@ -837,10 +886,11 @@ public final class YkaUploadService extends Service {
                 YkaPendingUploadState.load(session);
                 pending.add(session);
             } catch(IOException invalid) {
-                // A marked preparation failure is retained without a time-based expiry. The
-                // private storage quota below remains the only automatic retention fence.
-                if(YkaUploadSession.hasPreparationFailure(session))
-                    preparationOnly.add(session);
+                // A session waiting to be packaged again is retained without a time-based
+                // expiry. The private storage quota below remains the only retention fence.
+                // Anything else without a pending state can never be sent.
+                if(YkaUploadSession.packagingRequest(session) != null)
+                    awaitingPackaging.add(session);
                 else
                     removable.add(session);
             }
@@ -852,8 +902,8 @@ public final class YkaUploadService extends Service {
             if(deleteSessionTree(context, session)) { total = Math.max(0L, total - size); deleted++; }
         }
         if(total > MAX_RETAINED_SESSION_BYTES) {
-            preparationOnly.sort(Comparator.comparingLong(File::lastModified));
-            for(File session : preparationOnly) {
+            awaitingPackaging.sort(Comparator.comparingLong(File::lastModified));
+            for(File session : awaitingPackaging) {
                 if(total <= MAX_RETAINED_SESSION_BYTES) break;
                 String sessionPath = normalizedSessionPath(session);
                 if(sessionPath.equals(protectedPath)

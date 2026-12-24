@@ -93,6 +93,9 @@
     <string name="yka_upload_notification_deferred">上传已进入队列，打开 YKAPhone 以安全重试。</string>
     <string name="yka_upload_notification_complete">上传成功，单次码：%1$s</string>
     <string name="yka_upload_notification_failed">上传失败：%1$s</string>
+    <string name="yka_upload_too_large">诊断包超过上传大小上限，本次没有上传，暂存的抓包已从手机删除。已保存的解析结果不受影响。请等游戏资源下载完，再从登录界面重新抓取。</string>
+    <string name="yka_upload_not_packaged_kept">诊断包没有生成，尚未上传。数据留在手机里，下次打开 YKAPhone 时会再试一次。</string>
+    <string name="yka_upload_not_packaged">诊断包没有生成，本次没有上传，暂存的抓包已从手机删除。</string>
     <string name="yka_upload_receipt_title">诊断包上传成功</string>
     <string name="yka_upload_receipt_status">状态：服务器已完整接收</string>
     <string name="yka_upload_receipt_name">特征码 / 诊断包名称：%1$s</string>

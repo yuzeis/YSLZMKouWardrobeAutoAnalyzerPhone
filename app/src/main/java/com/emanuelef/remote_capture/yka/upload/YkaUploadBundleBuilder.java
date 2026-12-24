@@ -131,15 +131,15 @@ public final class YkaUploadBundleBuilder {
             if (!file.isFile()) throw new IOException("upload source is not a regular file: " + source.getKey());
             long length = file.length();
             if (length > maxInputBytes - declaredTotal)
-                throw new IOException("raw upload exceeds configured input limit of "
+                throw new YkaUploadTooLargeException("raw upload exceeds configured input limit of "
                         + maxInputBytes + " bytes");
             if ("capture.pcapng".equals(source.getKey())) {
                 if (length > MAX_CAPTURE_INPUT_BYTES - declaredCapture)
-                    throw new IOException("capture.pcapng exceeds the hard 112 MiB limit");
+                    throw new YkaUploadTooLargeException("capture.pcapng exceeds the hard 112 MiB limit");
                 declaredCapture += length;
             } else {
                 if (length > MAX_AUXILIARY_INPUT_BYTES - declaredAuxiliary)
-                    throw new IOException("upload auxiliary files exceed the hard 16 MiB limit");
+                    throw new YkaUploadTooLargeException("upload auxiliary files exceed the hard 16 MiB limit");
                 declaredAuxiliary += length;
             }
             declaredTotal += length;
@@ -172,15 +172,15 @@ public final class YkaUploadBundleBuilder {
                         entries, analysisStatus, failureReason);
                 byte[] manifestBytes = manifest.toJson().getBytes(StandardCharsets.UTF_8);
                 if (manifestBytes.length > maxInputBytes - writtenTotal)
-                    throw new IOException("raw upload exceeds configured input limit of "
+                    throw new YkaUploadTooLargeException("raw upload exceeds configured input limit of "
                             + maxInputBytes + " bytes while snapshotting manifest.json");
                 if (manifestBytes.length > MAX_AUXILIARY_INPUT_BYTES - writtenAuxiliary)
-                    throw new IOException("upload auxiliary files exceed the hard 16 MiB limit");
+                    throw new YkaUploadTooLargeException("upload auxiliary files exceed the hard 16 MiB limit");
                 writeBytes(zip, MANIFEST_PATH, manifestBytes);
             }
             long archiveBytes = archive.length();
             if (archiveBytes > maxArchiveBytes)
-                throw new IOException("upload ZIP exceeds configured archive limit: actual "
+                throw new YkaUploadTooLargeException("upload ZIP exceeds configured archive limit: actual "
                         + archiveBytes + " bytes, limit " + maxArchiveBytes + " bytes");
             YkaUploadBundle bundle = new YkaUploadBundle(archive, manifest,
                     sha256(archive), archiveBytes);
@@ -374,10 +374,10 @@ public final class YkaUploadBundleBuilder {
         byte[] buffer = new byte[BUFFER_SIZE];
         for (int read; (read = in.read(buffer)) >= 0;) {
             if (read > remainingBytes - written)
-                throw new IOException("raw upload exceeds configured input limit of "
+                throw new YkaUploadTooLargeException("raw upload exceeds configured input limit of "
                         + maxInputBytes + " bytes while snapshotting " + archivePath);
             if (read > categoryRemaining - written)
-                throw new IOException(capture
+                throw new YkaUploadTooLargeException(capture
                         ? "capture.pcapng exceeds the hard 112 MiB limit"
                         : "upload auxiliary files exceed the hard 16 MiB limit");
             zip.write(buffer, 0, read);

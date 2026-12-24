@@ -93,6 +93,9 @@
     <string name="yka_upload_notification_deferred">Upload is queued. Open YKAPhone to retry securely.</string>
     <string name="yka_upload_notification_complete">Upload complete. One-time case code: %1$s</string>
     <string name="yka_upload_notification_failed">Upload failed: %1$s</string>
+    <string name="yka_upload_too_large">The diagnostic bundle is over the upload size limit, so it was not uploaded. Its capture data has been deleted from this device. Saved results are not affected. Let the game finish downloading its resources, then capture again from the login screen.</string>
+    <string name="yka_upload_not_packaged_kept">The diagnostic bundle could not be created and has not been uploaded. Its data is kept on this device. YKAPhone tries again the next time it opens.</string>
+    <string name="yka_upload_not_packaged">The diagnostic bundle could not be created, so nothing was uploaded. Its capture data has been deleted from this device.</string>
     <string name="yka_upload_receipt_title">Diagnostic bundle uploaded</string>
     <string name="yka_upload_receipt_status">Status: fully received by the server</string>
     <string name="yka_upload_receipt_name">Case code / diagnostic name: %1$s</string>
