@@ -82,6 +82,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private final YkaConfigBundle mConfigBundle;
     private final YkaConfigDictionaryPairStore.Snapshot mConfigPair;
     private final boolean mCompatibilityMode;
+    private final boolean mSeaTarget;
     private final Set<Integer> mServicePorts;
     private final int mPrimaryServicePort;
     private final Listener mListener;
@@ -129,6 +130,14 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     public YkaAutoCaptureController(Context context, Listener listener,
                                     YkaConfigDictionaryPairStore.Snapshot configPair)
             throws IOException {
+        this(context, listener, configPair, false);
+    }
+
+    /** @param seaTarget whether the capture's only target application is the SEA channel */
+    public YkaAutoCaptureController(Context context, Listener listener,
+                                    YkaConfigDictionaryPairStore.Snapshot configPair,
+                                    boolean seaTarget) throws IOException {
+        mSeaTarget = seaTarget;
         mCompatibilityMode = Prefs.isYkaCompatibilityMode(
                 PreferenceManager.getDefaultSharedPreferences(context));
         if(configPair == null)
@@ -506,7 +515,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         RuntimeException preparationFailure = null;
         try {
             prepared = YkaAutoCaptureProcessor.prepareCapture(
-                    snapshot, snapshotLength, mConfigPair, snapshotSha256);
+                    snapshot, snapshotLength, mConfigPair, snapshotSha256, mSeaTarget);
         } catch(PcapNgException | RuntimeException error) {
             preparationFailure = new IllegalArgumentException(
                     "capture preparation failed: " + safeMessage(error), error);

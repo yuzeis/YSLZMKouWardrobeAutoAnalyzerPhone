@@ -12,8 +12,9 @@ public final class PcapNgReader {
     private static final int EPB = 6;
     static final int CUSTOM_BLOCK = 0x0BAD;
     private static final int PCAPDROID_PEN = 62652;
+    public static final String SEA_PACKAGE_NAME = "com.archosaur.sea.yslzm.gp";
     private static final byte[] SEA_PACKAGE =
-            "com.archosaur.sea.yslzm.gp".getBytes(StandardCharsets.US_ASCII);
+            SEA_PACKAGE_NAME.getBytes(StandardCharsets.US_ASCII);
     private static final int DLT_RAW = 101;
     private static final int MAX = 64 * 1024 * 1024;
     private static final int MAX_PACKETS = 200_000;

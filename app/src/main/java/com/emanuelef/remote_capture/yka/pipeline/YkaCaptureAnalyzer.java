@@ -126,6 +126,7 @@ public final class YkaCaptureAnalyzer {
         private final int packetErrorTotalCount;
         private final List<YkaTcpFlow> observedFlows;
         private final Set<Integer> servicePorts;
+        private final boolean seaTarget;
         private final ReentrantLock decodeCacheLock = new ReentrantLock();
         private final LinkedHashMap<String, DecodedPair> decodeCache =
                 new LinkedHashMap<String, DecodedPair>(MAX_DECODE_CACHE_ENTRIES,
@@ -150,7 +151,7 @@ public final class YkaCaptureAnalyzer {
                                  List<String> packetErrors,
                                  int packetErrorTotalCount,
                                  List<YkaTcpFlow> observedFlows,
-                                Set<Integer> servicePorts) {
+                                Set<Integer> servicePorts, boolean seaTarget) {
             this.captureLength = captureLength;
             this.captureSha256 = captureSha256;
             this.packetCount = packetCount;
@@ -161,6 +162,7 @@ public final class YkaCaptureAnalyzer {
                     new ArrayList<>(observedFlows));
             this.servicePorts = Collections.unmodifiableSet(
                     new LinkedHashSet<>(servicePorts));
+            this.seaTarget = seaTarget;
         }
 
         public int packetCount() {
@@ -355,6 +357,20 @@ public final class YkaCaptureAnalyzer {
                                           Set<Integer> servicePorts,
                                           String precomputedCaptureSha256)
             throws PcapNgException {
+        return prepare(pcapng, captureLength, servicePorts, precomputedCaptureSha256, false);
+    }
+
+    /**
+     * @param seaTarget the VPN admitted only the SEA package, so every connection belongs to
+     *                  it. The capture's own UID map is written once per session and is gone
+     *                  from later analysis windows. Imported files pass {@code false} and
+     *                  rely on that map and the per-packet UID comments.
+     */
+    public static PreparedCapture prepare(byte[] pcapng, int captureLength,
+                                          Set<Integer> servicePorts,
+                                          String precomputedCaptureSha256,
+                                          boolean seaTarget)
+            throws PcapNgException {
         if(pcapng == null || captureLength == 0)
             throw new PcapNgException("capture is empty");
         if(captureLength < 0 || captureLength > pcapng.length)
@@ -373,7 +389,7 @@ public final class YkaCaptureAnalyzer {
         return new PreparedCapture(captureLength,
                 captureSha(pcapng, captureLength, precomputedCaptureSha256),
                 capture.packets.size(), capture.packetErrors(),
-                capture.packetErrorTotalCount(), observedFlows, servicePorts);
+                capture.packetErrorTotalCount(), observedFlows, servicePorts, seaTarget);
     }
 
     /** Analyze without catalogs. A capture cannot become exportable through this overload. */
@@ -913,7 +929,7 @@ public final class YkaCaptureAnalyzer {
             candidate.evidence.addProperty("selected_for_analysis", selected);
             if(!selected)
                 continue;
-            allSelectedFlowsSea &= candidate.flow.sea;
+            allSelectedFlowsSea &= prepared.seaTarget || candidate.flow.sea;
             if(candidate.fatalDecodeFailure)
                 decoderFailed = true;
             if(candidate.partial)

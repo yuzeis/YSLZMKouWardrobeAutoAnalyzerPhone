@@ -18,6 +18,17 @@ public class YkaTargetAppsTest {
                 YkaTargetApps.MUMU_COMPAT_VERSION_CODE));
     }
 
+    @Test public void onlyASingleSeaPackageIsASeaTarget() {
+        String sea = "com.archosaur.sea.yslzm.gp";
+        Assert.assertTrue(YkaTargetApps.isSeaTarget(Collections.singleton(sea)));
+        Assert.assertFalse(YkaTargetApps.isSeaTarget(
+                Collections.singleton(YkaTargetApps.OFFICIAL_PACKAGE)));
+        Assert.assertFalse(YkaTargetApps.isSeaTarget(new LinkedHashSet<>(
+                Arrays.asList(sea, YkaTargetApps.OFFICIAL_PACKAGE))));
+        Assert.assertFalse(YkaTargetApps.isSeaTarget(Collections.emptySet()));
+        Assert.assertFalse(YkaTargetApps.isSeaTarget(null));
+    }
+
     @Test public void futureVersionAndDifferentSignerAreWarningsNotBlockers() {
         String warning = YkaTargetApps.compatibilityWarning("different-signer", 2000L);
 

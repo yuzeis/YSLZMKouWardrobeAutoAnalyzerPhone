@@ -849,7 +849,7 @@ public class CaptureService extends VpnService implements Runnable {
                             public void onFailure(String reason) {
                                 failYkaAutoCapture(reason, generation);
                             }
-                        }, mYkaConfigPair);
+                        }, mYkaConfigPair, YkaTargetApps.isSeaTarget(mSettings.app_filter));
                 Log.i(TAG, "Automatic YKA analysis locator port: "
                         + mYkaAutoCapture.primaryServicePort()
                         + "; full capture limit: "

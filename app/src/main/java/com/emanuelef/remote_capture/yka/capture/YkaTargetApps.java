@@ -15,6 +15,7 @@ import android.os.Build;
 
 import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.model.Prefs;
+import com.emanuelef.remote_capture.yka.pcap.PcapNgReader;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -51,6 +52,12 @@ public final class YkaTargetApps {
                     + "|(?:^|\\.)life\\.makeover(?:\\." + CHANNEL_SUFFIX + ")?$");
 
     private YkaTargetApps() {}
+
+    /** A capture has exactly one target, and the VPN admits only that application's UID. */
+    public static boolean isSeaTarget(Set<String> packageNames) {
+        return packageNames != null && packageNames.size() == 1
+                && packageNames.contains(PcapNgReader.SEA_PACKAGE_NAME);
+    }
 
     /** Only the official channel has a documented shared version-code range. */
     public static boolean usesConfigurationVersionCodes(String packageName) {
