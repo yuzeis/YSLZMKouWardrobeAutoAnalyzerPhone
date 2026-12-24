@@ -94,6 +94,12 @@ public class YkaAutoCaptureLiveFlowTest {
             spool.setHeader(header);
             setField(controller, "mHeaderAdded", true);
 
+            // The game downloads more than the session limit before it logs in.
+            byte[] download = packetBlock(tcp(false, 1, 0x18, 443, new byte[60_000]));
+            for(long sent = 0; sent <= YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES;
+                    sent += download.length)
+                Assert.assertFalse(controller.offerResult(download).matchedTarget);
+
             Assert.assertTrue(controller.offerResult(opening).matchedTarget);
             awaitAnalyzed(controller);
             Assert.assertEquals(List.of("configured_target_not_observed"), outcomes);

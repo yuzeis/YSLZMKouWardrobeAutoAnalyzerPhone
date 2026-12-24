@@ -42,6 +42,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             "ACCOUNT_IDENTITY_CONFLICT";
     public static final String FAILURE_ANALYSIS_CAPACITY =
             "ANALYSIS_CAPACITY_EXHAUSTED";
+    public static final String FAILURE_SESSION_LIMIT = "SESSION_SIZE_LIMIT";
     public static final String FAILURE_ANALYSIS_INPUT_LOST =
             "ANALYSIS_INPUT_LOST";
     private static final long ANALYSIS_COALESCE_MS = 75;
@@ -228,7 +229,6 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private OfferResult offerInternal(byte[] chunk) {
         if(chunk == null || chunk.length == 0)
             return new OfferResult(false, false);
-        boolean discardAtSessionLimit;
         synchronized(mLock) {
             if(mClosed || mCompleted)
                 return new OfferResult(false, false);
@@ -236,13 +236,6 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                 return new OfferResult(true, false);
             if(mSessionLimitReached)
                 return new OfferResult(true, false);
-            discardAtSessionLimit = !fitsSessionLimit(mSessionCaptureBytes, chunk.length);
-            mSessionCaptureBytes = advanceSessionBytes(mSessionCaptureBytes, chunk.length);
-            mSessionLimitReached = sessionLimitReached(mSessionCaptureBytes);
-        }
-        if(discardAtSessionLimit) {
-            finishIfLimitReachedWithoutData();
-            return new OfferResult(true, false);
         }
         YkaPcapNgPortFilter.FilterResult filtered;
         try {
@@ -266,10 +259,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             return new OfferResult(true, false);
         }
         byte[] analysisChunk = filtered.retainedBytes;
-        if(analysisChunk.length == 0) {
-            finishIfLimitReachedWithoutData();
+        if(analysisChunk.length == 0)
             return new OfferResult(true, filtered.matchedTarget);
-        }
         synchronized(mLock) {
             if(mClosed || mCompleted)
                 return new OfferResult(false, filtered.matchedTarget);
@@ -277,6 +268,15 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             // filtered concurrently with the freeze belongs after the frozen watermark.
             if(mFinalizingCandidate)
                 return new OfferResult(true, filtered.matchedTarget);
+            // Only what analysis keeps counts here. A resource download passes through without
+            // using up the session; the native dumper limits the size of a capture file.
+            boolean fits = fitsSessionLimit(mSessionCaptureBytes, analysisChunk.length);
+            mSessionCaptureBytes = advanceSessionBytes(mSessionCaptureBytes, analysisChunk.length);
+            mSessionLimitReached = mSessionLimitReached || sessionLimitReached(mSessionCaptureBytes);
+            if(!fits) {
+                finishIfLimitReachedWithoutData();
+                return new OfferResult(true, filtered.matchedTarget);
+            }
             if(!mHeaderAdded) {
                 byte[] header = CaptureService.getPcapHeader();
                 if(header != null && header.length > 0) {
@@ -781,7 +781,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
             if(!mSessionLimitReached || mClosed || mCompleted)
                 return;
             if(!mHeaderAdded) {
-                stopLocked("automatic session reached " + MAX_SESSION_CAPTURE_BYTES
+                stopLocked(FAILURE_SESSION_LIMIT + ": automatic session reached " + MAX_SESSION_CAPTURE_BYTES
                         + " bytes before a PCAPNG header was available");
                 return;
             }
@@ -797,7 +797,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private void finishIfLimitReachedLocked() {
         if(mSessionLimitReached && !mAnalysisRunning && !mSpool.hasPendingData()
                 && mCandidateResult == null) {
-            stopLocked("automatic session reached " + MAX_SESSION_CAPTURE_BYTES
+            stopLocked(FAILURE_SESSION_LIMIT + ": automatic session reached " + MAX_SESSION_CAPTURE_BYTES
                     + " bytes without a stable export candidate");
         }
     }
@@ -1144,6 +1144,11 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                         first.canonicalSha256, first.c2Base64Sha256).equals(
                         candidateFingerprint(second.accountBindingSha256,
                                 second.canonicalSha256, second.c2Base64Sha256));
+    }
+
+    /** Native limit for the capture in {@code mode}. Zero, no limit, when nothing is stored. */
+    public static int maxDumpBytes(Prefs.DumpMode mode) {
+        return mode == Prefs.DumpMode.NONE ? 0 : MAX_SESSION_CAPTURE_BYTES;
     }
 
     static long advanceSessionBytes(long currentBytes, int incomingBytes) {

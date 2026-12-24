@@ -4,6 +4,7 @@ import android.content.Context;
 
 import androidx.test.core.app.ApplicationProvider;
 
+import com.emanuelef.remote_capture.model.Prefs;
 import com.google.gson.JsonObject;
 
 import org.junit.Assert;
@@ -68,6 +69,32 @@ public class YkaAutoCaptureControllerRobolectricTest {
         } finally {
             controller.close();
         }
+    }
+
+    @Test public void aFullCaptureFileOrAnalysisSpoolEndsWithTheSizeLimitReason() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        TerminalListener full = new TerminalListener();
+        try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, full)) {
+            controller.onNativeSessionLimitReached();
+            assertSizeLimit(full);
+        }
+        TerminalListener spool = new TerminalListener();
+        try(YkaAutoCaptureController controller = new YkaAutoCaptureController(context, spool)) {
+            setField(controller, "mSessionCaptureBytes",
+                    YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES - 1L);
+            Assert.assertFalse(controller.offerResult(tcpPacketBlock(443)).matchedTarget);
+            Assert.assertFalse((boolean)getField(controller, "mCompleted"));
+            controller.offerResult(tcpPacketBlock(controller.primaryServicePort()));
+            assertSizeLimit(spool);
+        }
+    }
+
+    @Test public void onlyAStoredCaptureHasANativeSizeLimit() {
+        Assert.assertEquals(0, YkaAutoCaptureController.maxDumpBytes(Prefs.DumpMode.NONE));
+        for(Prefs.DumpMode mode : new Prefs.DumpMode[] {
+                Prefs.DumpMode.PCAP_FILE, Prefs.DumpMode.TCP_EXPORTER })
+            Assert.assertEquals(YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES,
+                    YkaAutoCaptureController.maxDumpBytes(mode));
     }
 
     @Test public void transientAnalysisMissRetainsValidatedCandidate() throws Exception {
@@ -446,6 +473,12 @@ public class YkaAutoCaptureControllerRobolectricTest {
         setField(controller, "mCaptureGeneration", 7L);
         setField(controller, "mLastAnalyzedCaptureGeneration", 7L);
         setField(controller, "mCandidateConfirmations", 2);
+    }
+
+    private static void assertSizeLimit(TerminalListener listener) throws Exception {
+        Assert.assertTrue(listener.terminal.await(5, TimeUnit.SECONDS));
+        Assert.assertTrue(listener.reason.get(), listener.reason.get().startsWith(
+                YkaAutoCaptureController.FAILURE_SESSION_LIMIT + ":"));
     }
 
     private static void assertInputLoss(YkaAutoCaptureController controller,
