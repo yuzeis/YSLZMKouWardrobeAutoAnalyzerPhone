@@ -201,6 +201,28 @@ public class YkaAutoCaptureStoreTest {
                 YkaAutoCaptureStore.readVerifiedArtifacts(context));
     }
 
+    /** The files were written by the store of Ver1.4-beta1 (93c8b3b) from made-up rows. */
+    @Test public void filesWrittenByVer14StayReadable() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        for(String kind : new String[] { "framed", "unbound" }) {
+            for(String name : new String[] { "yka-auto-J1.txt", "yka-auto-import.json",
+                    "yka-auto-metadata.json", "yka-auto-report.json", "yka-auto-warnings.json" }) {
+                try(java.io.InputStream input = getClass().getResourceAsStream(
+                        "/yka/saved-result-ver1.4/" + kind + "/" + name)) {
+                    Files.copy(input, new File(context.getFilesDir(), name).toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            YkaAutoCaptureStore.VerifiedArtifacts stored =
+                    YkaAutoCaptureStore.readVerifiedArtifacts(context);
+            Assert.assertEquals("[[\"lx29\",40,0,\"\",[73,92]],[\"pp29\",12,3]]",
+                    stored.canonicalJson);
+            Assert.assertEquals("framed".equals(kind) ? "100000000000001" : "", stored.accountId);
+            Assert.assertEquals(List.of("w1\nw2"), stored.warnings);
+            Assert.assertEquals("", stored.c2Base64);
+        }
+    }
+
     @Test public void j1ResultOfVer14OffersItsVerifiedJson() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         YkaConfigDictionaryPairStore.Snapshot pair =
