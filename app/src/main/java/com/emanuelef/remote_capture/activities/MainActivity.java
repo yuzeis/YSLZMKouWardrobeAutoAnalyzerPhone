@@ -1109,12 +1109,17 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         long completedAt = YkaAutoCaptureStore.completedAt(this);
         mYkaStatusExecutor.execute(() -> {
             YkaAutoCaptureStore.VerifiedArtifacts result = null;
+            boolean readFailed = false;
             try {
                 result = YkaAutoCaptureStore.readVerifiedArtifacts(this);
+            } catch(YkaAutoCaptureStore.ResultUnreadableException error) {
+                Log.w(TAG, "Automatic capture result kept for the next resume: " + error);
+                readFailed = true;
             } catch(IOException error) {
                 Log.d(TAG, "Automatic capture result unavailable: " + error);
             }
             final YkaAutoCaptureStore.VerifiedArtifacts verified = result;
+            final boolean keepPrompt = readFailed;
             runOnUiThread(() -> {
                 if(request != mYkaResultRequest || !mYkaResultUiActive || isFinishing() || isDestroyed())
                     return;
@@ -1134,6 +1139,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     // result on disk means that one was lost; never show it as new.
                     if(YkaAutoCaptureStore.isPendingFor(this, verified))
                         showVerifiedYkaAutoCapture(verified, completedAt);
+                    else if(keepPrompt)
+                        // The saved result may still be intact; ask again on the next resume.
+                        showPendingYkaUploadReceipt();
                     else {
                         YkaAutoCaptureStore.clearSessionFlags(this);
                         Utils.showToastLong(this, R.string.yka_auto_capture_failure_message);

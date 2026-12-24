@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonIOException;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -246,6 +247,13 @@ public final class YkaAutoCaptureStore {
         return suppress;
     }
 
+    /** The saved result exists but could not be read just now. It may still be intact. */
+    public static final class ResultUnreadableException extends IOException {
+        private ResultUnreadableException(Exception cause) {
+            super("automatic capture result could not be read", cause);
+        }
+    }
+
     /** Returns verified JSON. C2 is exposed only when its exact signed catalog still exists. */
     public static VerifiedArtifacts readVerifiedArtifacts(Context context) throws IOException {
         File directory = context.getFilesDir();
@@ -258,7 +266,7 @@ public final class YkaAutoCaptureStore {
                     decodeWarnings(envelope.get("warnings")),
                     envelope.getAsJsonObject("metadata"));
         } catch(FileNotFoundException missing) {
-            if(file.exists()) throw missing;
+            if(file.exists()) throw new ResultUnreadableException(missing);
             try {
                 return verifySavedArtifacts(context,
                         read(context, FILE_CANONICAL),
@@ -268,6 +276,8 @@ public final class YkaAutoCaptureStore {
             } catch(RuntimeException error) {
                 throw new IOException("legacy automatic capture artifacts are invalid", error);
             }
+        } catch(JsonIOException error) {
+            throw new ResultUnreadableException(error);
         } catch(RuntimeException error) {
             throw new IOException("automatic capture artifacts are invalid", error);
         }

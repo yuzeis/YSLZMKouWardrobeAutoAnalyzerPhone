@@ -72,6 +72,28 @@ public class YkaAutoCaptureStoreTest {
                 .isJsonNull());
     }
 
+    @Test public void unreadableResultIsToldApartFromADamagedOne() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File committed = new File(context.getFilesDir(), FILE_COMMITTED);
+        // Opening a directory fails the way a file without read permission does.
+        Assert.assertTrue(committed.mkdir());
+        try {
+            Assert.assertThrows(YkaAutoCaptureStore.ResultUnreadableException.class,
+                    () -> YkaAutoCaptureStore.readVerifiedArtifacts(context));
+        } finally {
+            Assert.assertTrue(committed.delete());
+        }
+
+        Files.write(committed.toPath(), new byte[] { '{' });
+        IOException damaged = Assert.assertThrows(IOException.class,
+                () -> YkaAutoCaptureStore.readVerifiedArtifacts(context));
+        Assert.assertFalse(damaged instanceof YkaAutoCaptureStore.ResultUnreadableException);
+        Assert.assertTrue(committed.delete());
+        IOException missing = Assert.assertThrows(IOException.class,
+                () -> YkaAutoCaptureStore.readVerifiedArtifacts(context));
+        Assert.assertFalse(missing instanceof YkaAutoCaptureStore.ResultUnreadableException);
+    }
+
     @Test public void cancelledAndFailedWritesLeaveThePreviousResultAvailable()
             throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
