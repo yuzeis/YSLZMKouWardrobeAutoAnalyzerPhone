@@ -2813,12 +2813,18 @@ public class CaptureService extends VpnService implements Runnable {
                         + YKA_BACKGROUND_CLIPBOARD_STOP_GRACE_MS);
         boolean initialWrite = YkaClipboard.writeImportCode(this,
                 canonicalJson);
+        final boolean landed = Boolean.TRUE.equals(YkaClipboard.holdsImportCode(this));
         for(int i = 0; i < YKA_BACKGROUND_CLIPBOARD_RETRY_DELAYS_MS.length;
             i++) {
             final int attemptIndex = i;
             mHandler.postDelayed(() -> {
                 if(generation != mYkaBackgroundClipboardGeneration)
                     return;
+                if(landed && Boolean.FALSE.equals(YkaClipboard.holdsImportCode(this))) {
+                    // The user has copied something else since; leave it alone.
+                    mYkaBackgroundClipboardGeneration++;
+                    return;
+                }
                 if(!YkaClipboard.writeImportCode(this, canonicalJson)
                         && attemptIndex
                         == YKA_BACKGROUND_CLIPBOARD_RETRY_DELAYS_MS.length - 1)
