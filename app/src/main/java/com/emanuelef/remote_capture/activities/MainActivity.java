@@ -155,6 +155,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private int mYkaClipboardHandoffGeneration;
     private boolean mYkaClipboardHandoffInProgress;
     private boolean mYkaUploadClipboardCopyRequested;
+    private boolean mYkaUploadReceiptAcknowledged;
     private Uri mPcapUri;
     private ExecutorService mPcapExecutor;
     private final BroadcastReceiver mYkaUploadReceiptReceiver = new BroadcastReceiver() {
@@ -1277,7 +1278,11 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             mYkaUploadClipboardCopyRequested = false;
             detachYkaClipboardFocusListener();
             mYkaUploadReceiptDialog = null;
+            // Several uploads can finish before the first receipt is read.
+            if(mYkaUploadReceiptAcknowledged && mYkaResultUiActive)
+                showPendingYkaUploadReceipt();
         });
+        mYkaUploadReceiptAcknowledged = false;
         mYkaUploadReceiptDialog.show();
         AlertDialog dialog = mYkaUploadReceiptDialog;
         attachYkaClipboardFocusListener(dialog,
@@ -1290,8 +1295,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
     private void acknowledgeYkaUploadReceipt(
             YkaUploadReceiptStore.Receipt receipt) {
-        try { YkaUploadReceiptStore.acknowledge(this, receipt); }
-        catch(IOException error) {
+        try {
+            YkaUploadReceiptStore.acknowledge(this, receipt);
+            mYkaUploadReceiptAcknowledged = true;
+        } catch(IOException error) {
             Log.e(TAG, "Could not acknowledge completed upload receipt: " + error);
         }
     }
