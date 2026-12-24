@@ -185,6 +185,55 @@ public class YkaConfigVerifierTest {
         assertRejected(signRoot(tampered), testTrust, false);
     }
 
+    @Test public void acceptsOptionalTimehallCatalogSection() throws Exception {
+        JsonObject root = timehallRoot();
+        JsonObject timehall = root.getAsJsonObject("timehall_catalog");
+        String timehallHash = sha256(YkaConfigVerifier.canonicalBytes(timehall));
+
+        YkaConfigBundle bundle = YkaConfigVerifier.verify(signRoot(root), testTrust,
+                VALID_NOW, YkaConfigVerifier.SHELL_VERSION, 1049, false);
+        Assert.assertEquals(timehallHash, bundle.timehallCatalogSha256());
+        Assert.assertEquals(timehall.toString(), bundle.timehallCatalogJson());
+
+        // A config without the optional section (every signed config so far) stays valid.
+        JsonObject lean = root.deepCopy();
+        lean.remove("timehall_catalog");
+        lean.getAsJsonObject("content_sha256").remove("timehall_catalog");
+        YkaConfigBundle without = YkaConfigVerifier.verify(signRoot(lean), testTrust,
+                VALID_NOW, YkaConfigVerifier.SHELL_VERSION, 1049, false);
+        Assert.assertNull(without.timehallCatalogJson());
+        Assert.assertNull(without.timehallCatalogSha256());
+    }
+
+    @Test public void rejectsTimehallSectionWhoseHashIsStale() throws Exception {
+        JsonObject root = timehallRoot();
+        root.getAsJsonObject("timehall_catalog").addProperty("schema", "tampered");
+        try {
+            YkaConfigVerifier.verify(signRoot(root), testTrust, VALID_NOW,
+                    YkaConfigVerifier.SHELL_VERSION, 1049, false);
+            Assert.fail("expected timehall_catalog hash rejection");
+        } catch(IllegalArgumentException expected) {
+            Assert.assertEquals("timehall_catalog content hash does not match",
+                    expected.getMessage());
+        }
+    }
+
+    @Test public void rejectsTimehallHashWithoutSectionAndSectionWithoutHash()
+            throws Exception {
+        JsonObject orphanHash = builtinRoot.deepCopy();
+        orphanHash.addProperty("config_version", 2);
+        orphanHash.addProperty("config_id", "timehall-orphan-hash-v2");
+        orphanHash.addProperty("issued_at", "2026-01-01T00:00:00Z");
+        orphanHash.addProperty("expires_at", "2030-01-01T00:00:00Z");
+        orphanHash.getAsJsonObject("content_sha256").addProperty("timehall_catalog",
+                sha256("[]".getBytes(StandardCharsets.UTF_8)));
+        assertRejected(signRoot(orphanHash), testTrust, false);
+
+        JsonObject missingHash = timehallRoot();
+        missingHash.getAsJsonObject("content_sha256").remove("timehall_catalog");
+        assertRejected(signRoot(missingHash), testTrust, false);
+    }
+
     @Test public void rejectsConfigurationRequiringNewerShell() throws Exception {
         JsonObject future = builtinRoot.deepCopy();
         future.addProperty("config_version", 2);
@@ -422,6 +471,26 @@ public class YkaConfigVerifierTest {
         Assert.assertEquals(
                 "https://gitee.com/yuzeis/yka/raw/main/config/YKAC1Dictionary.json",
                 source.get("dictionary_url").getAsString());
+    }
+
+    private static JsonObject timehallRoot() throws Exception {
+        JsonObject root = builtinRoot.deepCopy();
+        root.addProperty("config_version", 2);
+        root.addProperty("config_id", "timehall-v2");
+        root.addProperty("issued_at", "2026-01-01T00:00:00Z");
+        root.addProperty("expires_at", "2030-01-01T00:00:00Z");
+        JsonObject timehall = new JsonObject();
+        timehall.addProperty("schema", "yka-timehall/1");
+        JsonArray gacha = new JsonArray();
+        JsonObject pool = new JsonObject();
+        pool.addProperty("id", "g63");
+        pool.addProperty("name", "星罗缚魔");
+        gacha.add(pool);
+        timehall.add("gacha", gacha);
+        root.add("timehall_catalog", timehall);
+        root.getAsJsonObject("content_sha256").addProperty("timehall_catalog",
+                sha256(YkaConfigVerifier.canonicalBytes(timehall)));
+        return root;
     }
 
     private static byte[] signedVersion(long version, String id, String issued,
