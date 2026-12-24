@@ -21,14 +21,8 @@ import com.emanuelef.remote_capture.yka.compat.YkaCompatDiagnosis;
 import com.emanuelef.remote_capture.yka.compat.YkaCompatFailure;
 import com.emanuelef.remote_capture.yka.compat.YkaCompatSnapshot;
 
-import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 /** Process-wide capture diagnostic recorder with bounded durable history. */
@@ -59,6 +53,11 @@ public final class YkaDiagnosticManager {
                 repository = new YkaDiagnosticRepository();
             }
             current = new YkaDiagnosticSession();
+            try {
+                YkaSessionLog.begin(application, current.getSessionId());
+            } catch(RuntimeException error) {
+                Log.w(TAG, "Could not locate the application log: " + error);
+            }
             try {
                 currentCompat = createCompatSnapshot(application);
             } catch(RuntimeException error) {
@@ -328,7 +327,9 @@ public final class YkaDiagnosticManager {
             target.recordError(type, message, stack);
         }
         if(target == current) persistCompatibilityLocked(type);
-        target.put("runtime", "app_log_tail", readLogTail(application));
+        String logTail = application == null ? null
+                : YkaSessionLog.tail(application, target.getSessionId(), MAX_LOG_TAIL_BYTES);
+        if(logTail != null) target.put("runtime", "app_log_tail", logTail);
         repository.update(target);
     }
 
@@ -568,26 +569,5 @@ public final class YkaDiagnosticManager {
         StringWriter value = new StringWriter();
         error.printStackTrace(new PrintWriter(value));
         return value.toString();
-    }
-
-    private static String readLogTail(Context context) {
-        if(context == null) return "";
-        File source = new File(context.getCacheDir(), Log.DEFAULT_LOGGER_PATH);
-        if(!source.isFile()) return "";
-        long skip = Math.max(0L, source.length() - MAX_LOG_TAIL_BYTES);
-        try(BufferedInputStream input = new BufferedInputStream(new FileInputStream(source));
-            ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-            while(skip > 0) {
-                long skipped = input.skip(skip);
-                if(skipped <= 0) break;
-                skip -= skipped;
-            }
-            byte[] buffer = new byte[8192];
-            for(int read; (read = input.read(buffer)) >= 0;)
-                output.write(buffer, 0, read);
-            return output.toString(StandardCharsets.UTF_8.name());
-        } catch(IOException error) {
-            return "log read failed: " + error.getMessage();
-        }
     }
 }

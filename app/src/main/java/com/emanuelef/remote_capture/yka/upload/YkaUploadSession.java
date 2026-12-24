@@ -24,6 +24,7 @@ import com.emanuelef.remote_capture.model.CaptureSettings;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureProcessor;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaSessionLog;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -33,10 +34,8 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.stream.JsonWriter;
 
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -56,13 +55,15 @@ public final class YkaUploadSession {
     private static final String ROOT = "yka-upload-sessions";
     static final String PREPARATION_FAILURE_FILE = "preparation-failed.json";
 
+    private final String sessionId;
     private final File directory;
     private final File pcap;
     private final byte[] pcapHeader;
     private final YkaConfigDictionaryPairStore.Snapshot configPair;
 
-    private YkaUploadSession(File directory, byte[] pcapHeader,
+    private YkaUploadSession(String sessionId, File directory, byte[] pcapHeader,
                              YkaConfigDictionaryPairStore.Snapshot configPair) {
+        this.sessionId = sessionId;
         this.directory = directory;
         this.pcap = new File(directory, "capture.pcapng");
         this.pcapHeader = YkaPrivatePcapDumper.normalizePcapNgHeader(pcapHeader);
@@ -99,7 +100,7 @@ public final class YkaUploadSession {
         File directory = new File(root, safeId).getCanonicalFile();
         if(!isInside(root, directory) || (!directory.isDirectory() && !directory.mkdirs()))
             throw new IOException("could not create private upload session");
-        return new YkaUploadSession(directory, pcapHeader, configPair);
+        return new YkaUploadSession(sessionId, directory, pcapHeader, configPair);
     }
 
     public File directory() { return directory; }
@@ -250,14 +251,9 @@ public final class YkaUploadSession {
         });
     }
 
-    private void writeRuntimeLog(Context context) throws IOException {
-        File source = new File(context.getCacheDir(), Log.DEFAULT_LOGGER_PATH);
-        File destination = file("runtime.log");
-        if(!source.isFile()) {
-            writeText("runtime.log", "");
-            return;
-        }
-        copy(source, destination);
+    void writeRuntimeLog(Context context) throws IOException {
+        writeAtomically("runtime.log",
+                output -> YkaSessionLog.copyTo(context, sessionId, output));
     }
 
     private JsonObject device(Context context) {
@@ -623,15 +619,6 @@ public final class YkaUploadSession {
     private static boolean isInside(File root, File child) {
         String prefix = root.getPath() + File.separator;
         return child.getPath().startsWith(prefix);
-    }
-
-    private static void copy(File source, File destination) throws IOException {
-        try(BufferedInputStream input = new BufferedInputStream(new FileInputStream(source));
-            BufferedOutputStream output = new BufferedOutputStream(new FileOutputStream(destination))) {
-            byte[] buffer = new byte[64 * 1024];
-            for(int read; (read = input.read(buffer)) >= 0;)
-                output.write(buffer, 0, read);
-        }
     }
 
     private static String sha256(byte[] value) {

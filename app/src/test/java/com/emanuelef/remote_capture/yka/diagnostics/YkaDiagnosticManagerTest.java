@@ -6,6 +6,7 @@ import android.content.ContextWrapper;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.preference.PreferenceManager;
 
+import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.model.CaptureSettings;
 import com.emanuelef.remote_capture.model.CaptureStats;
 import com.google.gson.JsonObject;
@@ -17,6 +18,11 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.Collections;
 
 @RunWith(RobolectricTestRunner.class)
@@ -50,6 +56,44 @@ public class YkaDiagnosticManagerTest {
                 stale.getAsJsonObject("upload").get("state").getAsString());
         Assert.assertEquals("LATE_ASYNC_FAILURE",
                 stale.getAsJsonObject("errors").get("type").getAsString());
+    }
+
+    @Test
+    public void eachSessionKeepsOnlyItsOwnPartOfTheApplicationLog() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File log = new File(context.getCacheDir(), Log.DEFAULT_LOGGER_PATH);
+        Files.write(log.toPath(), "before any session\n".getBytes(StandardCharsets.UTF_8));
+        String first = YkaDiagnosticManager.start(context, null);
+        append(log, "first session\n");
+        String second = YkaDiagnosticManager.start(context, null);
+        append(log, "second session\n");
+
+        Assert.assertEquals("first session\n", copy(context, first));
+        Assert.assertEquals("second session\n", copy(context, second));
+        Assert.assertEquals("session\n", YkaSessionLog.tail(context, first, 8));
+        Assert.assertEquals("", copy(context, "session-of-an-earlier-process"));
+
+        Assert.assertTrue(YkaDiagnosticManager.failForSession(context, first,
+                "LATE_ASYNC_FAILURE", "late failure", null));
+        YkaDiagnosticManager.fail(context, "CURRENT_FAILURE", "failure", null);
+        Assert.assertEquals("first session\n", loggedTail(context, first));
+        Assert.assertEquals("second session\n", loggedTail(context, second));
+    }
+
+    private static void append(File file, String text) throws Exception {
+        Files.write(file.toPath(), text.getBytes(StandardCharsets.UTF_8),
+                StandardOpenOption.APPEND);
+    }
+
+    private static String copy(Context context, String sessionId) throws Exception {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        YkaSessionLog.copyTo(context, sessionId, output);
+        return output.toString("UTF-8");
+    }
+
+    private static String loggedTail(Context context, String sessionId) {
+        return JsonParser.parseString(YkaDiagnosticManager.currentJsonForSession(context, sessionId))
+                .getAsJsonObject().getAsJsonObject("runtime").get("app_log_tail").getAsString();
     }
 
     @Test
