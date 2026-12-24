@@ -13,6 +13,8 @@ import android.os.Build;
 import android.os.PersistableBundle;
 import android.util.Log;
 
+import androidx.annotation.Nullable;
+
 /** Exact-text clipboard handoff for verified YKA import data. */
 public final class YkaClipboard {
     private static final String TAG = "YkaClipboard";
@@ -30,6 +32,26 @@ public final class YkaClipboard {
 
     public static boolean writeImportCode(Context context, String canonicalJson) {
         return copy(context, IMPORT_LABEL, canonicalJson, false);
+    }
+
+    /**
+     * Whether the clip on the clipboard is an import code from this app, or null when Android
+     * hides the clipboard, as it does in the background since Android 10. Looks only at the
+     * clip's label, which does not count as reading what the user copied.
+     */
+    @Nullable
+    public static Boolean holdsImportCode(Context context) {
+        try {
+            ClipboardManager clipboard = (ClipboardManager)context.getSystemService(
+                    Context.CLIPBOARD_SERVICE);
+            ClipDescription current = clipboard == null ? null
+                    : clipboard.getPrimaryClipDescription();
+            return current == null ? null
+                    : current.getLabel() != null && IMPORT_LABEL.contentEquals(current.getLabel());
+        } catch(RuntimeException error) {
+            Log.w(TAG, "Clipboard description unavailable: " + error);
+            return null;
+        }
     }
 
     public static boolean isImportCodeCurrent(Context context,

@@ -308,27 +308,99 @@ public class YkaUploadServiceTest {
         Assert.assertFalse(orphan.exists());
     }
 
-    @Test public void startupCleanupRetainsMarkedPreparationFailureWithoutTimeExpiry()
+    @Test
+    @Config(sdk = 27)
+    public void bundleThatCouldNotBeCreatedIsKeptAndPackagedOnTheNextStart()
             throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         String sessionId = "failed-preparation-" + System.nanoTime();
-        YkaUploadSession upload = YkaUploadSession.create(context, sessionId);
-        File session = upload.directory();
+        File session = createSources(context, sessionId);
+        File missing = new File(session, "import-code.json");
         try {
-            try(FileOutputStream output = new FileOutputStream(upload.pcapFile())) {
-                output.write(new byte[4096]);
-            }
-            upload.markPreparationFailure("TEST_FAILURE", "synthetic failure");
-            File marker = new File(session, YkaUploadSession.PREPARATION_FAILURE_FILE);
-            ageRetentionFixture(session, marker, "recorded_at_epoch_ms");
+            Assert.assertTrue(missing.delete());
+            IOException failure = Assert.assertThrows(IOException.class,
+                    () -> enqueue(context, session));
+            YkaUploadService.abandonPreparation(context, session, failure);
+            Assert.assertNotNull(findNotification(context,
+                    context.getString(R.string.yka_upload_not_packaged_kept)));
+            setTreeLastModified(session,
+                    System.currentTimeMillis() - TimeUnit.DAYS.toMillis(30));
 
             YkaUploadService.cleanupRetainedSessions(context, null);
-
-            Assert.assertTrue(marker.isFile());
+            Assert.assertTrue(session.isDirectory());
             Assert.assertNull(YkaUploadService.nextUploadForReview(context));
+
+            Files.write(missing.toPath(), new byte[] { 1 });
+            Files.write(new File(session, "yka-upload-cut-short.zip").toPath(), new byte[] { 1 });
+            YkaUploadService.protectPreparingSession(session);
+            Assert.assertEquals("a capture still owns the session",
+                    0, YkaUploadService.retryAllPending(acceptingForegroundStart(context)));
+            YkaUploadService.releasePreparingSession(session);
+            Assert.assertEquals(1,
+                    YkaUploadService.retryAllPending(acceptingForegroundStart(context)));
+            YkaPendingUploadState pending = YkaPendingUploadState.load(session);
+            Assert.assertEquals(sessionId, pending.diagnosticSessionId());
+            File[] archives = session.listFiles((directory, name) -> name.endsWith(".zip"));
+            Assert.assertNotNull(archives);
+            Assert.assertEquals(1, archives.length);
+            Assert.assertEquals(archives[0], pending.bundle().archive());
         } finally {
             deleteTree(session);
         }
+    }
+
+    @Test
+    @Config(sdk = 27)
+    public void captureOverTheUploadLimitIsDeletedAndReported() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File session = createSources(context, "too-large-" + System.nanoTime());
+        try(RandomAccessFile capture = new RandomAccessFile(
+                new File(session, "capture.pcapng"), "rw")) {
+            capture.setLength(YkaUploadBundleBuilder.MAX_CAPTURE_INPUT_BYTES + 1L);
+        }
+        YkaUploadTooLargeException failure = Assert.assertThrows(
+                YkaUploadTooLargeException.class, () -> enqueue(context, session));
+        YkaUploadService.abandonPreparation(context, session, failure);
+        Assert.assertFalse(session.exists());
+        Assert.assertNotNull(findNotification(context,
+                context.getString(R.string.yka_upload_too_large)));
+    }
+
+    @Test
+    @Config(sdk = 27)
+    public void failureBeforePackagingLeavesNothingBehind() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File session = createSources(context, "no-inputs-" + System.nanoTime());
+        YkaUploadService.abandonPreparation(context, session, new IOException("synthetic"));
+        Assert.assertFalse(session.exists());
+        Assert.assertNotNull(findNotification(context,
+                context.getString(R.string.yka_upload_not_packaged)));
+
+        File queued = createPendingSession(context, "already-queued-");
+        try {
+            YkaUploadService.abandonPreparation(context, queued, new IOException("synthetic"));
+            Assert.assertNotNull(YkaPendingUploadState.load(queued).bundle());
+        } finally {
+            deleteTree(queued);
+        }
+    }
+
+    private static File createSources(Context context, String sessionId) throws Exception {
+        File session = new File(new File(context.getNoBackupFilesDir(), "yka-upload-sessions"),
+                sessionId);
+        Assert.assertTrue(session.mkdirs());
+        for(String path : YkaUploadBundleBuilder.REQUIRED_PATHS) {
+            File source = new File(session, path);
+            File parent = source.getParentFile();
+            Assert.assertTrue(parent.isDirectory() || parent.mkdirs());
+            Files.write(source.toPath(), path.getBytes(StandardCharsets.UTF_8));
+        }
+        return session;
+    }
+
+    private static void enqueue(Context context, File session) throws IOException {
+        YkaUploadService.enqueue(acceptingForegroundStart(context), session,
+                "collector.example.test", "", 443, session.getName());
     }
 
     @Test public void startupCleanupRetainsLocalPendingSessionWithoutTimeExpiry()

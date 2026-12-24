@@ -227,6 +227,22 @@ class C2RebaseValidation(unittest.TestCase):
             if members and pool.get("mapping_confidence") == "verified":
                 self.assertTrue(set(pool.get("main_fashion_ids") or []) <= set(members), pool["key"])
 
+    def test_optional_timehall_section_is_hashed_kept_and_removable(self) -> None:
+        import gen_release
+
+        config = json.loads((ROOT / "app/src/main/assets/yka/YKAConfigBuiltin.json").read_text(encoding="utf-8"))
+        released = config["content_sha256"]
+        self.assertEqual(released, gen_release.section_hashes(config))
+
+        payload = ROOT / "tools/content_update/timehall_catalog.json"
+        gen_release.apply_timehall(config, payload, False)
+        gen_release.apply_timehall(config, None, False)
+        self.assertEqual({**released, "timehall_catalog": hashlib.sha256(payload.read_bytes()).hexdigest().upper()},
+                         gen_release.section_hashes(config))
+
+        gen_release.apply_timehall(config, None, True)
+        self.assertEqual(released, gen_release.section_hashes(config))
+
     def test_synthetic_catalog_5x3_max_n6_roundtrip(self) -> None:
         source_pools = [pool for pool in CATALOG["ordinary"] if pool["n"] >= 6][:5]
         self.assertEqual(5, len(source_pools))

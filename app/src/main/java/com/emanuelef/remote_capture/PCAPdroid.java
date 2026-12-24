@@ -36,6 +36,7 @@ import com.emanuelef.remote_capture.model.CtrlPermissions;
 import com.emanuelef.remote_capture.model.MatchList;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
+import com.emanuelef.remote_capture.yka.compat.YkaRetiredData;
 import com.emanuelef.remote_capture.yka.config.YkaConfigUpdater;
 
 import java.lang.ref.WeakReference;
@@ -126,6 +127,7 @@ public class PCAPdroid extends Application {
         YkaTargetApps.autoSelectKnownTargetIfUnset(this,
                 PreferenceManager.getDefaultSharedPreferences(this));
         YkaConfigUpdater.schedule(this);
+        YkaRetiredData.deleteInBackground(this);
     }
 
     public static @NonNull PCAPdroid getInstance() {

@@ -7,8 +7,10 @@ import android.content.pm.PackageInfo;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.preference.PreferenceManager;
 
+import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.model.CaptureSettings;
 import com.emanuelef.remote_capture.model.Prefs;
+import com.emanuelef.remote_capture.yka.diagnostics.YkaDiagnosticManager;
 import com.emanuelef.remote_capture.yka.pcap.PcapNgReader;
 
 import org.junit.Assert;
@@ -20,6 +22,7 @@ import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import org.robolectric.shadows.ShadowPackageManager;
 
 import com.google.gson.JsonObject;
@@ -51,6 +54,23 @@ public class YkaUploadSessionCompatTest {
                 Assert.assertEquals(capture.getAsJsonArray("frames").get(index),
                         JsonParser.parseString(lines.get(index)));
             }
+        } finally {
+            deleteTree(session.directory());
+        }
+    }
+
+    @Test public void uploadedRuntimeLogStartsWithTheConsentedSession() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File log = new File(context.getCacheDir(), Log.DEFAULT_LOGGER_PATH);
+        Files.write(log.toPath(), "earlier local-only session\n".getBytes(StandardCharsets.UTF_8));
+        String sessionId = YkaDiagnosticManager.start(context, null);
+        Files.write(log.toPath(), "consented session\n".getBytes(StandardCharsets.UTF_8),
+                StandardOpenOption.APPEND);
+        YkaUploadSession session = YkaUploadSession.create(context, sessionId);
+        try {
+            session.writeRuntimeLog(context);
+            Assert.assertEquals("consented session\n",
+                    read(new File(session.directory(), "runtime.log")));
         } finally {
             deleteTree(session.directory());
         }

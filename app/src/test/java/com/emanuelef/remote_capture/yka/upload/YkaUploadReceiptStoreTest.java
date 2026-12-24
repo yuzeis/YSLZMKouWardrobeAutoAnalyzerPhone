@@ -122,6 +122,46 @@ public class YkaUploadReceiptStoreTest {
         }
     }
 
+    @Test public void receiptsCompletedBeforeTheFirstIsReadAreShownInTurn() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        try {
+            String[] codes = { "YKA-0000000000000000000000A1", "YKA-0000000000000000000000B2",
+                    "YKA-0000000000000000000000C3" };
+            for(String code : codes)
+                YkaUploadReceiptStore.writeCompleted(context, completeResult("queued", code));
+            // The same case reported again by a resumed upload is not a new receipt.
+            YkaUploadReceiptStore.writeCompleted(context, completeResult("queued", codes[2]));
+
+            for(String code : codes) {
+                YkaUploadReceiptStore.Receipt receipt = YkaUploadReceiptStore.readPending(context);
+                Assert.assertNotNull(receipt);
+                Assert.assertEquals(code, receipt.caseCode);
+                YkaUploadReceiptStore.acknowledge(context, receipt);
+            }
+            Assert.assertNull(YkaUploadReceiptStore.readPending(context));
+
+            YkaUploadReceiptStore.writeCompleted(context, completeResult("later", CASE_CODE));
+            YkaUploadReceiptStore.Receipt later = YkaUploadReceiptStore.readPending(context);
+            Assert.assertNotNull(later);
+            Assert.assertEquals(CASE_CODE, later.caseCode);
+        } finally {
+            cleanup(context);
+        }
+    }
+
+    @Test public void damagedOldReceiptDoesNotBlockTheNewOne() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        try {
+            java.nio.file.Files.write(resultFile(context).toPath(), new byte[] { '{' });
+            YkaUploadReceiptStore.writeCompleted(context, completeResult("new", CASE_CODE));
+            YkaUploadReceiptStore.Receipt receipt = YkaUploadReceiptStore.readPending(context);
+            Assert.assertNotNull(receipt);
+            Assert.assertEquals("new", receipt.sessionId);
+        } finally {
+            cleanup(context);
+        }
+    }
+
     @Test public void protocolRejectsNonServerCaseCode() {
         Assert.assertTrue(YkaUploadProtocol.isValidCaseCode(CASE_CODE));
         Assert.assertFalse(YkaUploadProtocol.isValidCaseCode("YKA-abcdef"));
@@ -136,10 +176,14 @@ public class YkaUploadReceiptStoreTest {
     }
 
     private static JsonObject completeResult(String sessionId) {
+        return completeResult(sessionId, CASE_CODE);
+    }
+
+    private static JsonObject completeResult(String sessionId, String caseCode) {
         JsonObject value = new JsonObject();
         value.addProperty("status", "complete");
         value.addProperty("session_id", sessionId);
-        value.addProperty("case_code", CASE_CODE);
+        value.addProperty("case_code", caseCode);
         value.addProperty("archive_sha256", ARCHIVE_SHA256);
         return value;
     }

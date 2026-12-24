@@ -1551,6 +1551,20 @@ public class YkaCaptureAnalyzerTest {
         }
     }
 
+    @Test public void completeSessionBeforeACutOffBlockStillExports() throws Exception {
+        byte[] whole = drawSnapshotCapture(frame(737, drawSnapshot(
+                countedDrawPool(4, 3), countedDrawPool(81, 7))), "com.zulong.yslzm");
+        // The first five bytes of another enhanced packet block.
+        byte[] cut = concat(whole, new byte[]{6, 0, 0, 0, (byte)0x84});
+        int length = YkaPcapNgPortFilter.lengthWithoutCutOffBlock(cut);
+        Assert.assertEquals(whole.length, length);
+        JsonObject report = YkaCaptureAnalyzer.analyze(cut, length,
+                asset("YKAPoolCatalog.json"), asset("YKACompactCatalog.json"), null, null);
+        Assert.assertTrue(report.get("export_allowed").getAsBoolean());
+        Assert.assertEquals(YkaCaptureAnalyzer.captureSha256(whole),
+                report.getAsJsonObject("capture").get("sha256").getAsString());
+    }
+
     @Test public void seaDrawShapeRequiresSeaPacketAttribution() throws Exception {
         byte[] lottery = frame(737, drawSnapshot(
                 shortDrawPool(4), countedDrawPool(81, 7), shortDrawPool(5)));

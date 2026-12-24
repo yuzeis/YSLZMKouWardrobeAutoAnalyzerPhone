@@ -3,9 +3,12 @@ package com.emanuelef.remote_capture.yka.pcap;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.Set;
 
 public class YkaPcapNgPortFilterTest {
@@ -33,6 +36,66 @@ public class YkaPcapNgPortFilterTest {
         Assert.assertArrayEquals(result.retainedBytes,
                 YkaPcapNgPortFilter.retainTcpPorts(chunk, Set.of(9227)));
         Assert.assertTrue(result.matchedTarget);
+    }
+
+    @Test public void streamedFileKeepsTheSameBlocksForEveryReadSize() throws Exception {
+        byte[] download = enhancedPacket(ipv4Tcp(40000, 443, new byte[60_000]));
+        byte[] game = enhancedPacket(ipv4Tcp(40000, 9227, new byte[]{4, 5, 6}));
+        // Larger than the read buffer, so it has to grow.
+        byte[] otherBlock = new byte[1_500_000];
+        ByteBuffer.wrap(otherBlock).order(ByteOrder.LITTLE_ENDIAN).putInt(0, 5)
+                .putInt(4, otherBlock.length).putInt(otherBlock.length - 4, otherBlock.length);
+        byte[] file = concat(concat(preamble(), download),
+                concat(concat(game, otherBlock), concat(download, game)));
+        byte[] expected = concat(preamble(), concat(game, game));
+        for(int readSize : new int[]{7, 8192, file.length}) {
+            InputStream input = new ByteArrayInputStream(file) {
+                @Override public synchronized int read(byte[] target, int offset, int length) {
+                    return super.read(target, offset, Math.min(length, readSize));
+                }
+            };
+            YkaPcapNgPortFilter.FilteredFile filtered = YkaPcapNgPortFilter.retainTcpPorts(
+                    input, Set.of(9227), 2_000_000);
+            Assert.assertArrayEquals(expected, filtered.retainedBytes);
+            Assert.assertEquals(0, filtered.cutOffBytes);
+        }
+    }
+
+    @Test public void streamedFileRejectsTooMuchTargetDataAndDamagedInput() throws Exception {
+        byte[] game = enhancedPacket(ipv4Tcp(40000, 9227, new byte[600]));
+        byte[] file = concat(preamble(), concat(game, game));
+        Assert.assertThrows(YkaPcapNgPortFilter.CaptureTooLargeException.class,
+                () -> YkaPcapNgPortFilter.retainTcpPorts(new ByteArrayInputStream(file),
+                        Set.of(9227), file.length - 4));
+        byte[] badLength = file.clone();
+        badLength[preamble().length + 4] ^= 1;
+        byte[] oversizedBlock = file.clone();
+        ByteBuffer.wrap(oversizedBlock).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(preamble().length + game.length + 4, 1024 * 1024);
+        for(byte[] damaged : new byte[][]{badLength, oversizedBlock,
+                Arrays.copyOf(file, 20), new byte[64], game}) {
+            Assert.assertEquals(damaged.length,
+                    YkaPcapNgPortFilter.lengthWithoutCutOffBlock(damaged));
+            Assert.assertThrows(IllegalArgumentException.class,
+                    () -> YkaPcapNgPortFilter.retainTcpPorts(new ByteArrayInputStream(damaged),
+                            Set.of(9227), 2_000_000));
+        }
+    }
+
+    @Test public void onlyAnIncompleteLastBlockIsCutOff() throws Exception {
+        byte[] game = enhancedPacket(ipv4Tcp(40000, 9227, new byte[600]));
+        byte[] complete = concat(preamble(), game);
+        byte[] file = concat(complete, game);
+        Assert.assertEquals(file.length, YkaPcapNgPortFilter.lengthWithoutCutOffBlock(file));
+        for(int length = complete.length + 1; length < file.length; length++) {
+            byte[] cut = Arrays.copyOf(file, length);
+            Assert.assertEquals(complete.length,
+                    YkaPcapNgPortFilter.lengthWithoutCutOffBlock(cut));
+            YkaPcapNgPortFilter.FilteredFile filtered = YkaPcapNgPortFilter.retainTcpPorts(
+                    new ByteArrayInputStream(cut), Set.of(9227), 2_000_000);
+            Assert.assertArrayEquals(complete, filtered.retainedBytes);
+            Assert.assertEquals(length - complete.length, filtered.cutOffBytes);
+        }
     }
 
     @Test public void filteredResultDoesNotTreatContextAsTarget() {

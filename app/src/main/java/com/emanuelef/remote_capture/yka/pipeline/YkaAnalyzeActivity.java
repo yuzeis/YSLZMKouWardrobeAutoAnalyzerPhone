@@ -25,6 +25,8 @@ import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
 import com.emanuelef.remote_capture.yka.export.YkaShareFiles;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
+import com.emanuelef.remote_capture.yka.pcap.YkaPcapNgPortFilter;
+import com.emanuelef.remote_capture.yka.pcap.YkaPcapNgPortFilter.CaptureTooLargeException;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -40,6 +42,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -56,6 +59,9 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     private static final String STATE_DICT_ID = "yka.dict_id";
     private static final String STATE_DICT_VERSION = "yka.dict_version";
     private static final String STATE_DICT_SHA = "yka.dict_sha";
+    private static final String CAPTURE = "capture";
+    private static final String SERVICE_PORTS_ONLY = "service_ports_only";
+    private static final String CUT_OFF_BYTES = "cut_off_tail_bytes";
     private static final Gson REPORT_GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private final ExecutorService mWorker = Executors.newSingleThreadExecutor();
@@ -235,17 +241,17 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
             Utils.UriStat stat = Utils.getUriStat(this, uri);
             // This viewer opens a transient grant or a grant already owned by the app.
             // The URI can be used again when Android recreates the Activity.
-            try(InputStream input = getContentResolver().openInputStream(uri)) {
-                if(input == null)
-                    throw new IOException("content provider returned no stream");
-                byte[] capture = readBounded(input, YkaCaptureAnalyzer.MAX_CAPTURE_BYTES,
-                        stat == null ? -1 : stat.size);
-                try {
-                    report = YkaCaptureAnalyzer.analyze(capture, configBundle);
-                } finally {
-                    capture = null;
-                }
-            }
+            LoadedCapture capture = loadCapture(
+                    () -> getContentResolver().openInputStream(uri),
+                    stat == null ? -1 : stat.size, YkaCaptureAnalyzer.MAX_CAPTURE_BYTES,
+                    configBundle.compatibilityProfile().servicePorts);
+            report = YkaCaptureAnalyzer.analyze(capture.bytes, capture.length,
+                    configBundle, null);
+            JsonObject evidence = objectValue(report, CAPTURE);
+            if(evidence != null && capture.servicePortsOnly)
+                evidence.addProperty(SERVICE_PORTS_ONLY, true);
+            if(evidence != null && capture.cutOffBytes > 0)
+                evidence.addProperty(CUT_OFF_BYTES, capture.cutOffBytes);
         } catch(Throwable error) {
             failure = error;
             if(error instanceof OutOfMemoryError) {
@@ -281,7 +287,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
             mReportCompatibilityMode = compatibilityMode;
             mReportExportAllowed = exportAllowed;
             mReportDisplayStatus = status;
-            if(finalFailure != null && safeMessage(finalFailure).contains("67108864"))
+            if(finalFailure instanceof CaptureTooLargeException)
                 mStatus.setText(R.string.yka_analyze_capture_too_large);
             else
                 mStatus.setText(finalFailure == null
@@ -386,7 +392,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
 
     private String buildSummary(JsonObject report) {
         StringBuilder summary = new StringBuilder();
-        JsonObject capture = objectValue(report, "capture");
+        JsonObject capture = objectValue(report, CAPTURE);
         if(capture != null) {
             summary.append(getString(R.string.yka_analyze_capture_evidence,
                     longValue(capture, "size_bytes"),
@@ -397,6 +403,11 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
             String sha256 = stringValue(capture, "sha256", "");
             if(!sha256.isEmpty())
                 summary.append('\n').append(getString(R.string.yka_analyze_sha256, sha256));
+            if(capture.has(SERVICE_PORTS_ONLY))
+                summary.append('\n').append(getString(R.string.yka_analyze_service_ports_only));
+            if(capture.has(CUT_OFF_BYTES))
+                summary.append('\n').append(getString(R.string.yka_analyze_cut_off_tail,
+                        longValue(capture, CUT_OFF_BYTES)));
             JsonArray errors = arrayValue(capture, "decode_errors");
             if(errors != null && !errors.isEmpty()) {
                 summary.append('\n').append(getString(R.string.yka_analyze_decode_errors,
@@ -483,13 +494,57 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
         });
     }
 
-    private static byte[] readBounded(InputStream input, int limit) throws IOException {
-        return readBounded(input, limit, -1);
+    interface CaptureSource {
+        @Nullable InputStream open() throws IOException;
+    }
+
+    static final class LoadedCapture {
+        final byte[] bytes;
+        /** Bytes to analyze. A last block that was not completely written lies behind them. */
+        final int length;
+        final int cutOffBytes;
+        /** The file was over the limit, so {@link #bytes} hold only its service-port data. */
+        final boolean servicePortsOnly;
+
+        private LoadedCapture(byte[] bytes, int length, int cutOffBytes,
+                              boolean servicePortsOnly) {
+            this.bytes = bytes;
+            this.length = length;
+            this.cutOffBytes = cutOffBytes;
+            this.servicePortsOnly = servicePortsOnly;
+        }
+    }
+
+    /**
+     * Reads the whole file when it fits. A larger one is mostly game downloads, so it is
+     * read again keeping only the service ports, and the limit applies to what remains.
+     */
+    static LoadedCapture loadCapture(CaptureSource source, long knownSize, int limit,
+                                     Set<Integer> servicePorts) throws IOException {
+        try(InputStream input = openStream(source)) {
+            byte[] bytes = readBounded(input, limit, knownSize);
+            int length = YkaPcapNgPortFilter.lengthWithoutCutOffBlock(bytes);
+            return new LoadedCapture(bytes, length, bytes.length - length, false);
+        } catch(CaptureTooLargeException wholeFile) {
+            try(InputStream input = openStream(source)) {
+                YkaPcapNgPortFilter.FilteredFile filtered =
+                        YkaPcapNgPortFilter.retainTcpPorts(input, servicePorts, limit);
+                return new LoadedCapture(filtered.retainedBytes,
+                        filtered.retainedBytes.length, filtered.cutOffBytes, true);
+            }
+        }
+    }
+
+    private static InputStream openStream(CaptureSource source) throws IOException {
+        InputStream input = source.open();
+        if(input == null)
+            throw new IOException("content provider returned no stream");
+        return input;
     }
 
     private static byte[] readBounded(InputStream input, int limit, long knownSize) throws IOException {
         if(knownSize > limit)
-            throw new IOException("input exceeds " + limit + " bytes");
+            throw new CaptureTooLargeException(limit);
         if(knownSize > 0 && knownSize <= limit) {
             byte[] data = new byte[(int) knownSize];
             int offset = 0;
@@ -506,7 +561,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
             // Reject before allocating/copying the already-full buffer into a second
             // accumulator, otherwise an oversized import briefly doubles its peak.
             if(knownSize >= limit)
-                throw new IOException("input exceeds " + limit + " bytes");
+                throw new CaptureTooLargeException(limit);
             ByteArrayOutputStream remainder = new ByteArrayOutputStream(
                     Math.min(limit, Math.max(data.length + 8192, 8192)));
             remainder.write(data, 0, data.length);
@@ -524,7 +579,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                                                 int total, int limit)
             throws IOException {
         if(total > limit)
-            throw new IOException("input exceeds " + limit + " bytes");
+            throw new CaptureTooLargeException(limit);
         byte[] buffer = new byte[8192];
         while(true) {
             int read = input.read(buffer);
@@ -532,7 +587,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                 break;
             total += read;
             if(total > limit)
-                throw new IOException("input exceeds " + limit + " bytes");
+                throw new CaptureTooLargeException(limit);
             output.write(buffer, 0, read);
         }
         return output.toByteArray();
