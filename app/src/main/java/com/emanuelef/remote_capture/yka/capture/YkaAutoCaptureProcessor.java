@@ -376,31 +376,33 @@ public final class YkaAutoCaptureProcessor {
             YkaConfigDictionaryPairStore.Snapshot pair) throws PcapNgException {
         if(pair == null)
             throw new IllegalArgumentException("verified pair is missing");
-        return prepareCapture(pcapng, captureLength, pair.config(), null);
+        return prepareCapture(pcapng, captureLength, pair.config(), null, false);
     }
 
     /**
      * @param captureSha256 upper-case SHA-256 of the first {@code captureLength} bytes
      *                      when the caller already has it, otherwise {@code null}
+     * @param seaTarget     whether this live capture admits only the SEA package
      */
     static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
             byte[] pcapng, int captureLength,
-            YkaConfigDictionaryPairStore.Snapshot pair, String captureSha256)
+            YkaConfigDictionaryPairStore.Snapshot pair, String captureSha256,
+            boolean seaTarget)
             throws PcapNgException {
         if(pair == null)
             throw new IllegalArgumentException("verified pair is missing");
-        return prepareCapture(pcapng, captureLength, pair.config(), captureSha256);
+        return prepareCapture(pcapng, captureLength, pair.config(), captureSha256, seaTarget);
     }
 
     private static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
             byte[] pcapng, int captureLength, YkaConfigBundle bundle)
             throws PcapNgException {
-        return prepareCapture(pcapng, captureLength, bundle, null);
+        return prepareCapture(pcapng, captureLength, bundle, null, false);
     }
 
     private static YkaCaptureAnalyzer.PreparedCapture prepareCapture(
             byte[] pcapng, int captureLength, YkaConfigBundle bundle,
-            String precomputedSha256)
+            String precomputedSha256, boolean seaTarget)
             throws PcapNgException {
         Set<Integer> servicePorts = new LinkedHashSet<>(
                 YkaCompatibilityProfile.builtIn().servicePorts);
@@ -409,7 +411,7 @@ public final class YkaAutoCaptureProcessor {
         String captureSha256 = precomputedSha256 != null ? precomputedSha256
                 : YkaCaptureAnalyzer.captureSha256(pcapng, captureLength);
         return YkaCaptureAnalyzer.prepare(pcapng, captureLength,
-                servicePorts, captureSha256);
+                servicePorts, captureSha256, seaTarget);
     }
 
     static Result processFastest(YkaCaptureAnalyzer.PreparedCapture prepared,

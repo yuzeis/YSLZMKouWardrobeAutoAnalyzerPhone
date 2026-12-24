@@ -60,6 +60,30 @@ class WebViewerTests(unittest.TestCase):
         self.assertEqual("2026-08-04T03:21:36+00:00", payload["received_at"])
         self.assertEqual("2026-08-04 11:21:36 UTC+8", payload["received_at_display"])
 
+    def test_start_removes_captures_of_an_interrupted_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = root / "work"
+            left = work / "YKA-TEST-interrupted" / "capture.pcapng"
+            left.parent.mkdir(parents=True)
+            left.write_bytes(b"capture")
+            (work / "tool-output").write_bytes(b"output")
+            at_bind: list[bool] = []
+
+            class Listener:
+                def __init__(self, *_: object) -> None:
+                    at_bind.append(left.exists())
+
+                def serve_forever(self) -> None:
+                    at_bind.append(any(work.iterdir()))
+
+            with mock.patch.multiple(server, PASSWORD="local-test", WORK_ROOT=work,
+                                     RESULT_ROOT=root / "results", HOST_STATS=mock.Mock(),
+                                     ReusableThreadingHTTPServer=Listener):
+                server.main()
+        # A second instance fails to bind and so never touches a running analysis.
+        self.assertEqual([True, False], at_bind)
+
     def test_page_has_polling_and_visible_new_package_notice(self) -> None:
         self.assertIn('id="new-package-banner"', server.PAGE)
         self.assertIn("新诊断包已接收", server.PAGE)

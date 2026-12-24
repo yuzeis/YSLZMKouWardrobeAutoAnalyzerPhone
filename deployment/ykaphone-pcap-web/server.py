@@ -873,6 +873,15 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
             self.connection_slots.release()
 
 
+def remove_stale_work() -> None:
+    """Delete capture copies left by an instance that died during an analysis."""
+    for entry in WORK_ROOT.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
+
+
 def main() -> None:
     if not PASSWORD:
         raise SystemExit("YKAPWEB_PASSWORD must be configured")
@@ -881,6 +890,8 @@ def main() -> None:
     HOST_STATS.cpu_percent()
     HOST_STATS.network_rate()
     server = ReusableThreadingHTTPServer((BIND_HOST, PORT), ApplicationHandler)
+    # The port is bound and no request is served yet, so nothing here is in use.
+    remove_stale_work()
     print("YKAP web listening on " + BIND_HOST + ":" + str(PORT), flush=True)
     server.serve_forever()
 

@@ -17,6 +17,10 @@ from tools.build_release_catalog_v3 import parse_lottery_cfg, parse_shot_cfg, pa
 
 SCALE, DEFAULT_WIDTH = 1_000_000, 261
 CDN = "https://kcjl-1413803122.cos.ap-guangzhou.myqcloud.com/static"
+SECTIONS = ("compatibility_profiles", "compact_catalog", "compact_registry", "pool_catalog")
+TIMEHALL = "timehall_catalog"
+TIMEHALL_REMINDER = ("this config carries timehall_catalog: clients before Ver1.9-beta1 (10901) reject the whole "
+                     "config and stop receiving updates; do not publish it while they are still in use")
 EXCLUDED_REASON = "\u65e0\u540c\u540d\u6e38\u620f\u6570\u636e\uff0c\u65e0\u6cd5\u5224\u5b9a\u62e5\u6709\u72b6\u6001"
 
 
@@ -208,6 +212,21 @@ def pick(game, name, extracted):
     raise SystemExit(f"required game table missing in {game}: {name}")
 
 
+def apply_timehall(cfg, path, drop):
+    """Optional section: --timehall sets it, --drop-timehall removes it, neither keeps the previous release's."""
+    if drop:
+        cfg.pop(TIMEHALL, None)
+    elif path is not None:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not payload:
+            raise SystemExit("--timehall payload must be a non-empty JSON object")
+        cfg[TIMEHALL] = payload
+
+
+def section_hashes(cfg):
+    return {k: sha(canonical(cfg[k])).upper() for k in SECTIONS + ((TIMEHALL,) if TIMEHALL in cfg else ())}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tree", type=Path, required=True, help="YkaPhone tree holding the current signed pair")
@@ -216,6 +235,10 @@ def main():
     ap.add_argument("--labels", type=Path, required=True, help="visual labels json (see README)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--issued-at", default=None, help="UTC like 2026-10-01T08:00:00Z (default: now - 1h)")
+    timehall = ap.add_mutually_exclusive_group()
+    timehall.add_argument("--timehall", type=Path, help="timehall_catalog payload JSON (see TOOL.md); "
+                          "omitted = keep the section of the current config, if it has one")
+    timehall.add_argument("--drop-timehall", action="store_true", help="remove the section from the config")
     args = ap.parse_args()
     now = datetime.datetime.now(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
     issued = args.issued_at or (now - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -408,6 +431,7 @@ def main():
     cfg["config_id"] = "%s-v%08d" % (stamp, cfg["config_version"])
     cfg["issued_at"] = issued
     cfg["pool_catalog"] = pc
+    apply_timehall(cfg, args.timehall, args.drop_timehall)
     report = {"issued_at": issued, "mini_program_revision": rev, "new_keys": new_keys, "included": included,
               "excluded": excluded, "new_backgrounds": new_bg, "paired_front": paired, "tail": unpaired,
               "reresolved": reresolved, "newly_included": newly_included, "refreshed": refreshed,
@@ -447,8 +471,10 @@ def main():
                        "REMINDER": "new catalog id %d: update the test pins in README section 6 before building an APK"
                                    % new_id})
     validate_pool_subset(cfg["pool_catalog"], cfg["compact_catalog"])
-    cfg["content_sha256"] = {k: sha(canonical(cfg[k])).upper() for k in
-                             ("compatibility_profiles", "compact_catalog", "compact_registry", "pool_catalog")}
+    cfg["content_sha256"] = section_hashes(cfg)
+    if TIMEHALL in cfg:
+        report["timehall_catalog_sha256"] = cfg["content_sha256"][TIMEHALL]
+        report["REMINDER_TIMEHALL"] = TIMEHALL_REMINDER
     outputs["config.unsigned.json"] = cfg
     args.out.mkdir(parents=True, exist_ok=True)
     for name, value in outputs.items():

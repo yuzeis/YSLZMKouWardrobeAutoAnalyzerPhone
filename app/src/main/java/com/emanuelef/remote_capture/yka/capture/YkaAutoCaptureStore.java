@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonIOException;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -137,8 +138,7 @@ public final class YkaAutoCaptureStore {
             VerifiedArtifacts verified = verifyArtifacts(
                     requiredString(stored, "canonical_json"),
                     requiredString(stored, "c2_base64"), decodeWarnings(stored.get("warnings")),
-                    stored.getAsJsonObject("metadata"), capturePair.catalog(),
-                    requiredString(metadata, REPORT_SHA256));
+                    stored.getAsJsonObject("metadata"), capturePair.catalog());
             PreparedArtifacts artifacts = new PreparedArtifacts(staging,
                     new File(directory, FILE_COMMITTED), verified);
             prepared = true;
@@ -247,71 +247,45 @@ public final class YkaAutoCaptureStore {
         return suppress;
     }
 
+    /** The saved result exists but could not be read just now. It may still be intact. */
+    public static final class ResultUnreadableException extends IOException {
+        private ResultUnreadableException(Exception cause) {
+            super("automatic capture result could not be read", cause);
+        }
+    }
+
     /** Returns verified JSON. C2 is exposed only when its exact signed catalog still exists. */
     public static VerifiedArtifacts readVerifiedArtifacts(Context context) throws IOException {
-        return readCapture(context, false).artifacts;
-    }
-
-    /** Reads the verified export and its local report from the same opened result file. */
-    public static SavedCapture readCaptureForAssets(Context context) throws IOException {
-        return readCapture(context, true);
-    }
-
-    private static SavedCapture readCapture(Context context, boolean forAssets) throws IOException {
         File directory = context.getFilesDir();
         File file = new File(directory, FILE_COMMITTED);
         try {
             JsonObject envelope = readEnvelope(file);
-            JsonObject metadata = envelope.getAsJsonObject("metadata");
-            JsonObject report = envelope.getAsJsonObject("report");
-            String storedReportSha = metadata.has(REPORT_SHA256)
-                    ? requiredString(metadata, REPORT_SHA256) : null;
-            String reportSha = storedReportSha == null || forAssets
-                    ? reportSha256(report) : storedReportSha;
-            VerifiedArtifacts artifacts = verifySavedArtifacts(context,
+            return verifySavedArtifacts(context,
                     requiredString(envelope, "canonical_json"),
                     requiredString(envelope, "c2_base64"),
-                    decodeWarnings(envelope.get("warnings")), metadata, reportSha);
-            if(!forAssets) return new SavedCapture(artifacts, null, null, null, "");
-
-            if(storedReportSha != null && !storedReportSha.equals(reportSha))
-                throw new IOException("automatic capture report SHA-256 mismatch");
-            JsonObject identity = metadata.getAsJsonObject("account_identity");
-            if(!identity.equals(report.get("account_identity")))
-                throw new IOException("automatic capture report identity mismatch");
-            Long capturedAt = metadata.has(CAPTURED_AT) && storedReportSha != null
-                    ? requiredPositiveLong(metadata.get(CAPTURED_AT), CAPTURED_AT) : null;
-            Long gameVersion = metadata.has(GAME_VERSION) && storedReportSha != null
-                    ? requiredPositiveLong(metadata.get(GAME_VERSION), GAME_VERSION) : null;
-            // The framed identity fingerprint has already been verified against the export.
-            String ownerKey = YkaAutoCaptureProcessor.BINDING_FRAMED_ACCOUNT.equals(
-                    artifacts.bindingMode) ? requiredString(identity, "fingerprint_sha256") : "";
-            return new SavedCapture(artifacts, report, capturedAt, gameVersion, ownerKey);
+                    decodeWarnings(envelope.get("warnings")),
+                    envelope.getAsJsonObject("metadata"));
         } catch(FileNotFoundException missing) {
-            if(file.exists()) throw missing;
-            if(forAssets && !new File(directory, FILE_CANONICAL).exists()
-                    && !new File(directory, FILE_C2_BASE64).exists()
-                    && !new File(directory, FILE_WARNINGS).exists()
-                    && !new File(directory, FILE_METADATA).exists())
-                return null;
+            if(file.exists()) throw new ResultUnreadableException(missing);
             try {
-                VerifiedArtifacts artifacts = verifySavedArtifacts(context,
+                return verifySavedArtifacts(context,
                         read(context, FILE_CANONICAL),
                         read(context, FILE_C2_BASE64),
                         decodeWarnings(JsonParser.parseString(read(context, FILE_WARNINGS))),
-                        JsonParser.parseString(read(context, FILE_METADATA)).getAsJsonObject(), "");
-                return new SavedCapture(artifacts, null, null, null, "");
+                        JsonParser.parseString(read(context, FILE_METADATA)).getAsJsonObject());
             } catch(RuntimeException error) {
                 throw new IOException("legacy automatic capture artifacts are invalid", error);
             }
+        } catch(JsonIOException error) {
+            throw new ResultUnreadableException(error);
         } catch(RuntimeException error) {
             throw new IOException("automatic capture artifacts are invalid", error);
         }
     }
 
     private static VerifiedArtifacts verifySavedArtifacts(Context context, String canonical,
-            String c2Base64, ArrayList<String> warnings, JsonObject metadata,
-            String reportSha256) throws IOException {
+            String c2Base64, ArrayList<String> warnings, JsonObject metadata)
+            throws IOException {
         String configId = requiredString(metadata, "config_id");
         long configVersion = requiredPositiveLong(metadata.get("config_version"), "config_version");
         String configSha = requiredString(metadata, "config_payload_sha256");
@@ -329,14 +303,14 @@ public final class YkaAutoCaptureStore {
             pair = null;
         }
         return verifyArtifacts(canonical, c2Base64, warnings, metadata,
-                pair == null ? null : pair.catalog(), reportSha256);
+                pair == null ? null : pair.catalog());
     }
 
     static VerifiedArtifacts verifyArtifacts(String canonical, String c2Base64,
                                              ArrayList<String> warnings,
                                              JsonObject metadata,
-                                             YkaCompactCodec.Catalog catalog,
-                                             String reportSha256) throws IOException {
+                                             YkaCompactCodec.Catalog catalog)
+            throws IOException {
         try {
             if(!canonical.equals(YkaExportCodec.canonicalizeJsonText(canonical)))
                 throw new IllegalArgumentException("canonical JSON changed during verification");
@@ -453,7 +427,7 @@ public final class YkaAutoCaptureStore {
                     canonicalSha256, exposeC2 ? c2Base64Sha256 : "", expectedBinding, configId,
                     configVersion, configPayloadSha, dictionaryId, dictionaryVersion,
                     dictionaryPayloadSha, parserMode, assetProvenance, bindingMode,
-                    catalogId, catalogContentSha256, reportSha256);
+                    catalogId, catalogContentSha256);
         } catch(RuntimeException error) {
             throw new IOException("automatic capture artifacts failed verification: "
                     + error.getMessage(), error);
@@ -607,7 +581,6 @@ public final class YkaAutoCaptureStore {
         public final String bindingMode;
         public final int catalogId;
         public final String catalogContentSha256;
-        public final String reportSha256;
 
         private VerifiedArtifacts(String canonicalJson, String c2Base64,
                                   ArrayList<String> warnings, String accountId,
@@ -618,7 +591,7 @@ public final class YkaAutoCaptureStore {
                                   String dictionaryPayloadSha256,
                                   String parserMode, String assetProvenance,
                                   String bindingMode, int catalogId,
-                                  String catalogContentSha256, String reportSha256) {
+                                  String catalogContentSha256) {
             this.canonicalJson = canonicalJson;
             this.c2Base64 = c2Base64;
             this.warnings = new ArrayList<>(warnings);
@@ -637,25 +610,6 @@ public final class YkaAutoCaptureStore {
             this.bindingMode = bindingMode;
             this.catalogId = catalogId;
             this.catalogContentSha256 = catalogContentSha256;
-            this.reportSha256 = reportSha256;
         }
     }
-
-    public static final class SavedCapture {
-        public final VerifiedArtifacts artifacts;
-        public final JsonObject report;
-        public final Long capturedAt;
-        public final Long gameVersion;
-        public final String localOwnerKey;
-
-        private SavedCapture(VerifiedArtifacts artifacts, JsonObject report, Long capturedAt,
-                             Long gameVersion, String localOwnerKey) {
-            this.artifacts = artifacts;
-            this.report = report;
-            this.capturedAt = capturedAt;
-            this.gameVersion = gameVersion;
-            this.localOwnerKey = localOwnerKey;
-        }
-    }
-
 }

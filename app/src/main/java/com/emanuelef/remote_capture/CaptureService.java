@@ -97,6 +97,7 @@ import com.emanuelef.remote_capture.yka.upload.YkaUploadConsent;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadManifest;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadService;
 import com.emanuelef.remote_capture.yka.upload.YkaUploadSession;
+import com.emanuelef.remote_capture.yka.upload.YkaUploadTooLargeException;
 import com.pcapdroid.mitm.MitmAPI;
 
 import java.io.File;
@@ -849,7 +850,7 @@ public class CaptureService extends VpnService implements Runnable {
                             public void onFailure(String reason) {
                                 failYkaAutoCapture(reason, generation);
                             }
-                        }, mYkaConfigPair);
+                        }, mYkaConfigPair, YkaTargetApps.isSeaTarget(mSettings.app_filter));
                 Log.i(TAG, "Automatic YKA analysis locator port: "
                         + mYkaAutoCapture.primaryServicePort()
                         + "; full capture limit: "
@@ -2466,8 +2467,6 @@ public class CaptureService extends VpnService implements Runnable {
         String uploadFailureReason = failedAnalysis && (failureReason == null
                 || failureReason.trim().isEmpty()) ? "automatic YKA analysis failed"
                 : failureReason;
-        YkaUploadSession session = upload.session;
-        CaptureSettings settings = upload.settings;
         Thread dumper = upload.dumperThread;
         if(dumper != null && dumper != Thread.currentThread()) {
             try {
@@ -2475,9 +2474,6 @@ public class CaptureService extends VpnService implements Runnable {
             } catch(InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 Log.e(TAG, "Interrupted while sealing online-upload PCAP");
-                if(session != null)
-                    session.markPreparationFailure("PCAP_SEAL_INTERRUPTED",
-                            "Interrupted while sealing the online-upload PCAP");
                 recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
                         "PCAP_SEAL_INTERRUPTED",
                         "Interrupted while sealing the online-upload PCAP", interrupted);
@@ -2487,9 +2483,6 @@ public class CaptureService extends VpnService implements Runnable {
             }
             if(dumper.isAlive()) {
                 Log.e(TAG, "Online-upload PCAP did not seal before the deadline");
-                if(session != null)
-                    session.markPreparationFailure("PCAP_SEAL_TIMEOUT",
-                            "Online-upload PCAP did not seal before the deadline");
                 recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
                         "PCAP_SEAL_TIMEOUT",
                         "Online-upload PCAP did not seal before the deadline", null);
@@ -2521,14 +2514,14 @@ public class CaptureService extends VpnService implements Runnable {
             return;
         }
         if(settings == null) {
-            session.markPreparationFailure("UPLOAD_SETTINGS_MISSING",
-                    "Capture settings disappeared before packaging");
             recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
                     "UPLOAD_SETTINGS_MISSING",
                     "Capture settings disappeared before packaging", null);
             YkaUploadService.releasePreparingSession(session.directory());
             return;
         }
+        String primary = settings.collector_address;
+        String fallback = settings.yka_upload_consented_fallback_host;
         try {
             String diagnosticJson = YkaDiagnosticManager.currentJsonForSession(this,
                     upload.diagnosticSessionId);
@@ -2538,32 +2531,28 @@ public class CaptureService extends VpnService implements Runnable {
                         diagnosticJson);
             else
                 session.complete(this, settings, result, diagnosticJson);
-            String primary = settings.collector_address;
-            String fallback = settings.yka_upload_consented_fallback_host;
             YkaUploadService.enqueue(this, session.directory(), primary, fallback,
                     settings.collector_port, upload.diagnosticSessionId,
                      failedAnalysis ? YkaUploadManifest.ANALYSIS_STATUS_FAILED
                              : YkaUploadManifest.ANALYSIS_STATUS_SUCCESS,
                     effectiveFailureReason);
-            Map<String, Object> queued = new LinkedHashMap<>();
-            queued.put("state", "queued");
-            queued.put("primary_host", primary);
-            queued.put("fallback_host", fallback);
-            YkaDiagnosticManager.putAllForSession(this, upload.diagnosticSessionId,
-                    "upload", queued);
         } catch(Exception | OutOfMemoryError error) {
             Log.e(TAG, "Could not prepare secure online upload: " + error);
-            // The user explicitly authorized this diagnostic evidence. Preserve it for the
-            // documented local retry window even when packaging fails.
-            session.markPreparationFailure("UPLOAD_PREPARATION_FAILED",
-                    "Could not prepare the secure online upload: "
-                            + error.getClass().getSimpleName());
             recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
-                    "UPLOAD_PREPARATION_FAILED",
+                    error instanceof YkaUploadTooLargeException
+                            ? "UPLOAD_TOO_LARGE" : "UPLOAD_PREPARATION_FAILED",
                     "Could not prepare the secure online upload", error);
+            YkaUploadService.abandonPreparation(this, session.directory(), error);
+            return;
         } finally {
             YkaUploadService.releasePreparingSession(session.directory());
         }
+        Map<String, Object> queued = new LinkedHashMap<>();
+        queued.put("state", "queued");
+        queued.put("primary_host", primary);
+        queued.put("fallback_host", fallback);
+        YkaDiagnosticManager.putAllForSession(this, upload.diagnosticSessionId,
+                "upload", queued);
     }
 
     private void deferOnlineUploadPreparation(YkaUploadPreparation upload, Thread dumper,
@@ -2579,16 +2568,12 @@ public class CaptureService extends VpnService implements Runnable {
                     try { dumper.join(TimeUnit.SECONDS.toMillis(30)); }
                     catch(InterruptedException error) {
                         interrupted = true;
-                        session.markPreparationFailure("PCAP_CLEANUP_INTERRUPTED",
-                                "Interrupted while waiting for the PCAP dumper to stop");
                         recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
                                 "PCAP_CLEANUP_INTERRUPTED",
                                 "Interrupted while waiting for the PCAP dumper to stop",
                                 error);
                     }
                     if(interrupted || dumper.isAlive()) {
-                        session.markPreparationFailure("PCAP_DUMPER_STILL_ACTIVE",
-                                "PCAP dumper was still active after the cleanup deadline");
                         recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
                                 "PCAP_DUMPER_STILL_ACTIVE",
                                 "PCAP dumper was still active after the cleanup deadline", null);
@@ -2615,14 +2600,20 @@ public class CaptureService extends VpnService implements Runnable {
         try {
             deferred.start();
         } catch(RuntimeException | OutOfMemoryError error) {
-            session.markPreparationFailure("UPLOAD_DEFER_THREAD_FAILED",
-                    "Could not start deferred online-upload preparation");
-            recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
-                    "UPLOAD_DEFER_THREAD_FAILED",
+            abandonOnlineUpload(upload, "UPLOAD_DEFER_THREAD_FAILED",
                     "Could not start deferred online-upload preparation", error);
-            if(dumper == null || !dumper.isAlive())
-                YkaUploadService.releasePreparingSession(session.directory());
         }
+    }
+
+    private void abandonOnlineUpload(YkaUploadPreparation upload, String code,
+                                     String message, Throwable error) {
+        recordYkaUploadPreparationFailure(upload.diagnosticSessionId, code, message, error);
+        // A dumper that is still writing keeps its directory. The next process start cleans it.
+        if(upload.session == null
+                || (upload.dumperThread != null && upload.dumperThread.isAlive())) return;
+        File directory = upload.session.directory();
+        YkaUploadService.abandonPreparation(this, directory, error);
+        YkaUploadService.releasePreparingSession(directory);
     }
 
     private void recordYkaUploadPreparationFailure(String diagnosticSessionId,
@@ -2822,12 +2813,18 @@ public class CaptureService extends VpnService implements Runnable {
                         + YKA_BACKGROUND_CLIPBOARD_STOP_GRACE_MS);
         boolean initialWrite = YkaClipboard.writeImportCode(this,
                 canonicalJson);
+        final boolean landed = Boolean.TRUE.equals(YkaClipboard.holdsImportCode(this));
         for(int i = 0; i < YKA_BACKGROUND_CLIPBOARD_RETRY_DELAYS_MS.length;
             i++) {
             final int attemptIndex = i;
             mHandler.postDelayed(() -> {
                 if(generation != mYkaBackgroundClipboardGeneration)
                     return;
+                if(landed && Boolean.FALSE.equals(YkaClipboard.holdsImportCode(this))) {
+                    // The user has copied something else since; leave it alone.
+                    mYkaBackgroundClipboardGeneration++;
+                    return;
+                }
                 if(!YkaClipboard.writeImportCode(this, canonicalJson)
                         && attemptIndex
                         == YKA_BACKGROUND_CLIPBOARD_RETRY_DELAYS_MS.length - 1)
@@ -2882,15 +2879,7 @@ public class CaptureService extends VpnService implements Runnable {
                     () -> prepareOnlineUpload(upload, result, failureReason), threadName);
             preparation.start();
         } catch(RuntimeException | OutOfMemoryError error) {
-            YkaUploadSession session = upload.session;
-            if(session != null) {
-                session.markPreparationFailure("UPLOAD_PREPARATION_THREAD_FAILED",
-                        "Could not start online-upload preparation");
-                if(upload.dumperThread == null || !upload.dumperThread.isAlive())
-                    YkaUploadService.releasePreparingSession(session.directory());
-            }
-            recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
-                    "UPLOAD_PREPARATION_THREAD_FAILED",
+            abandonOnlineUpload(upload, "UPLOAD_PREPARATION_THREAD_FAILED",
                     "Could not start online-upload preparation", error);
         }
     }
@@ -2920,15 +2909,7 @@ public class CaptureService extends VpnService implements Runnable {
             preparation.start();
         } catch(RuntimeException | OutOfMemoryError error) {
             handoff.fail("UPLOAD_PREPARATION_THREAD_FAILED: upload coordinator did not start");
-            YkaUploadSession session = upload.session;
-            if(session != null) {
-                session.markPreparationFailure("UPLOAD_PREPARATION_THREAD_FAILED",
-                        "Could not start online-upload coordinator");
-                if(upload.dumperThread == null || !upload.dumperThread.isAlive())
-                    YkaUploadService.releasePreparingSession(session.directory());
-            }
-            recordYkaUploadPreparationFailure(upload.diagnosticSessionId,
-                    "UPLOAD_PREPARATION_THREAD_FAILED",
+            abandonOnlineUpload(upload, "UPLOAD_PREPARATION_THREAD_FAILED",
                     "Could not start online-upload coordinator", error);
         }
     }

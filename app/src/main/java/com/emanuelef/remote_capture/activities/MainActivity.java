@@ -90,7 +90,6 @@ import com.emanuelef.remote_capture.model.ListInfo;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
-import com.emanuelef.remote_capture.yka.assets.YkaAssetsActivity;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureController;
 import com.emanuelef.remote_capture.yka.capture.YkaTargetApps;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
@@ -156,6 +155,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
     private int mYkaClipboardHandoffGeneration;
     private boolean mYkaClipboardHandoffInProgress;
     private boolean mYkaUploadClipboardCopyRequested;
+    private boolean mYkaUploadReceiptAcknowledged;
     private Uri mPcapUri;
     private ExecutorService mPcapExecutor;
     private final BroadcastReceiver mYkaUploadReceiptReceiver = new BroadcastReceiver() {
@@ -771,8 +771,6 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
         if(id == R.id.yka_analyze) {
             startActivity(new Intent(MainActivity.this, YkaAnalyzeActivity.class));
-        } else if(id == R.id.yka_assets) {
-            startActivity(new Intent(this, YkaAssetsActivity.class));
         } else if(id == R.id.yka_export) {
             openLatestYkaExport();
         } else if(id == R.id.yka_compression_guide) {
@@ -1111,12 +1109,17 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
         long completedAt = YkaAutoCaptureStore.completedAt(this);
         mYkaStatusExecutor.execute(() -> {
             YkaAutoCaptureStore.VerifiedArtifacts result = null;
+            boolean readFailed = false;
             try {
                 result = YkaAutoCaptureStore.readVerifiedArtifacts(this);
+            } catch(YkaAutoCaptureStore.ResultUnreadableException error) {
+                Log.w(TAG, "Automatic capture result kept for the next resume: " + error);
+                readFailed = true;
             } catch(IOException error) {
                 Log.d(TAG, "Automatic capture result unavailable: " + error);
             }
             final YkaAutoCaptureStore.VerifiedArtifacts verified = result;
+            final boolean keepPrompt = readFailed;
             runOnUiThread(() -> {
                 if(request != mYkaResultRequest || !mYkaResultUiActive || isFinishing() || isDestroyed())
                     return;
@@ -1136,6 +1139,9 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                     // result on disk means that one was lost; never show it as new.
                     if(YkaAutoCaptureStore.isPendingFor(this, verified))
                         showVerifiedYkaAutoCapture(verified, completedAt);
+                    else if(keepPrompt)
+                        // The saved result may still be intact; ask again on the next resume.
+                        showPendingYkaUploadReceipt();
                     else {
                         YkaAutoCaptureStore.clearSessionFlags(this);
                         Utils.showToastLong(this, R.string.yka_auto_capture_failure_message);
@@ -1155,7 +1161,6 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                         result.accountId, result.configId, result.configVersion,
                         result.configPayloadSha256, result.dictionaryId, result.dictionaryVersion,
                         result.dictionaryPayloadSha256, result.c2Base64);
-                intent.putExtra(YkaExportActivity.EXTRA_AUTOMATIC_REPORT_SHA256, result.reportSha256);
                 runOnUiThread(() -> {
                     if(isFinishing() || isDestroyed() || !mYkaResultUiActive) return;
                     startActivity(intent);
@@ -1281,7 +1286,11 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             mYkaUploadClipboardCopyRequested = false;
             detachYkaClipboardFocusListener();
             mYkaUploadReceiptDialog = null;
+            // Several uploads can finish before the first receipt is read.
+            if(mYkaUploadReceiptAcknowledged && mYkaResultUiActive)
+                showPendingYkaUploadReceipt();
         });
+        mYkaUploadReceiptAcknowledged = false;
         mYkaUploadReceiptDialog.show();
         AlertDialog dialog = mYkaUploadReceiptDialog;
         attachYkaClipboardFocusListener(dialog,
@@ -1294,8 +1303,10 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
 
     private void acknowledgeYkaUploadReceipt(
             YkaUploadReceiptStore.Receipt receipt) {
-        try { YkaUploadReceiptStore.acknowledge(this, receipt); }
-        catch(IOException error) {
+        try {
+            YkaUploadReceiptStore.acknowledge(this, receipt);
+            mYkaUploadReceiptAcknowledged = true;
+        } catch(IOException error) {
             Log.e(TAG, "Could not acknowledge completed upload receipt: " + error);
         }
     }

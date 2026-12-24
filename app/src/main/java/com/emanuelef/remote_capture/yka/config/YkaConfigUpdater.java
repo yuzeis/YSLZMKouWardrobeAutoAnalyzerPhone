@@ -11,6 +11,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
+import com.emanuelef.remote_capture.PCAPdroid;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -64,6 +65,9 @@ public final class YkaConfigUpdater {
 
     /** Unconditional check; used at process start. */
     public static void schedule(Context context) {
+        // Unit tests start the real application class and must not depend on the network.
+        if(PCAPdroid.isUnderTest())
+            return;
         Context app = context.getApplicationContext();
         LAST_CHECK.set(SystemClock.elapsedRealtime());
         schedule(app, EXECUTOR, target -> {
