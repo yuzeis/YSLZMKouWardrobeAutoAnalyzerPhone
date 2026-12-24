@@ -23,10 +23,12 @@ public final class YkaConfigBundle {
     private final String compactCatalogJson;
     private final String compactRegistryJson;
     private final String poolCatalogJson;
+    private final String timehallCatalogJson;
     private final String compatibilityProfilesSha256;
     private final String compactCatalogSha256;
     private final String compactRegistrySha256;
     private final String poolCatalogSha256;
+    private final String timehallCatalogSha256;
     private final String signedPayloadSha256;
     private final YkaCompatibilityProfile compatibilityProfile;
     // Parsed once during verification; immutable, so every caller can share it.
@@ -37,9 +39,11 @@ public final class YkaConfigBundle {
                     String targetPackage, long minimumGameVersion,
                     long maximumGameVersion, String compatibilityProfilesJson,
                     String compactCatalogJson, String compactRegistryJson,
-                    String poolCatalogJson, String compatibilityProfilesSha256,
+                    String poolCatalogJson, String timehallCatalogJson,
+                    String compatibilityProfilesSha256,
                     String compactCatalogSha256, String compactRegistrySha256,
-                    String poolCatalogSha256, String signedPayloadSha256,
+                    String poolCatalogSha256, String timehallCatalogSha256,
+                    String signedPayloadSha256,
                     YkaCompatibilityProfile compatibilityProfile,
                     YkaCompactCodec.Catalog compactCatalog) {
         this.schemaVersion = schemaVersion;
@@ -55,10 +59,12 @@ public final class YkaConfigBundle {
         this.compactCatalogJson = compactCatalogJson;
         this.compactRegistryJson = compactRegistryJson;
         this.poolCatalogJson = poolCatalogJson;
+        this.timehallCatalogJson = timehallCatalogJson;
         this.compatibilityProfilesSha256 = compatibilityProfilesSha256;
         this.compactCatalogSha256 = compactCatalogSha256;
         this.compactRegistrySha256 = compactRegistrySha256;
         this.poolCatalogSha256 = poolCatalogSha256;
+        this.timehallCatalogSha256 = timehallCatalogSha256;
         this.signedPayloadSha256 = signedPayloadSha256;
         this.compatibilityProfile = compatibilityProfile;
         this.compactCatalog = compactCatalog;
@@ -73,9 +79,10 @@ public final class YkaConfigBundle {
                 issuedAtMillis, expiresAtMillis, minShellVersion, targetPackage,
                 minimumGameVersion, maximumGameVersion, compatibilityProfilesJson,
                 compactCatalogJson, compactRegistryJson, poolCatalogJson,
-                compatibilityProfilesSha256, compactCatalogSha256,
-                compactRegistrySha256, poolCatalogSha256, signedPayloadSha256,
-                compatibilityProfile, compactCatalog);
+                timehallCatalogJson, compatibilityProfilesSha256,
+                compactCatalogSha256, compactRegistrySha256, poolCatalogSha256,
+                timehallCatalogSha256, signedPayloadSha256, compatibilityProfile,
+                compactCatalog);
     }
 
     public int schemaVersion() { return schemaVersion; }
@@ -91,10 +98,13 @@ public final class YkaConfigBundle {
     public String compactCatalogJson() { return compactCatalogJson; }
     public String compactRegistryJson() { return compactRegistryJson; }
     public String poolCatalogJson() { return poolCatalogJson; }
+    /** Null when the signed config does not carry the optional timehall_catalog section. */
+    public String timehallCatalogJson() { return timehallCatalogJson; }
     public String compatibilityProfilesSha256() { return compatibilityProfilesSha256; }
     public String compactCatalogSha256() { return compactCatalogSha256; }
     public String compactRegistrySha256() { return compactRegistrySha256; }
     public String poolCatalogSha256() { return poolCatalogSha256; }
+    public String timehallCatalogSha256() { return timehallCatalogSha256; }
     public String signedPayloadSha256() { return signedPayloadSha256; }
     public YkaCompatibilityProfile compatibilityProfile() { return compatibilityProfile; }
     public YkaCompactCodec.Catalog compactCatalog() { return compactCatalog; }

@@ -216,6 +216,8 @@ def main():
     ap.add_argument("--labels", type=Path, required=True, help="visual labels json (see README)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--issued-at", default=None, help="UTC like 2026-10-01T08:00:00Z (default: now - 1h)")
+    ap.add_argument("--timehall", type=Path, default=None,
+                    help="optional timehall_catalog payload JSON (see TOOL.md); omitted = keep current section")
     args = ap.parse_args()
     now = datetime.datetime.now(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
     issued = args.issued_at or (now - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -408,6 +410,11 @@ def main():
     cfg["config_id"] = "%s-v%08d" % (stamp, cfg["config_version"])
     cfg["issued_at"] = issued
     cfg["pool_catalog"] = pc
+    if args.timehall is not None:
+        timehall = json.loads(args.timehall.read_text(encoding="utf-8"))
+        if not isinstance(timehall, dict) or not timehall:
+            raise SystemExit("--timehall payload must be a non-empty JSON object")
+        cfg["timehall_catalog"] = timehall
     report = {"issued_at": issued, "mini_program_revision": rev, "new_keys": new_keys, "included": included,
               "excluded": excluded, "new_backgrounds": new_bg, "paired_front": paired, "tail": unpaired,
               "reresolved": reresolved, "newly_included": newly_included, "refreshed": refreshed,
@@ -447,8 +454,11 @@ def main():
                        "REMINDER": "new catalog id %d: update the test pins in README section 6 before building an APK"
                                    % new_id})
     validate_pool_subset(cfg["pool_catalog"], cfg["compact_catalog"])
-    cfg["content_sha256"] = {k: sha(canonical(cfg[k])).upper() for k in
-                             ("compatibility_profiles", "compact_catalog", "compact_registry", "pool_catalog")}
+    hash_sections = ["compatibility_profiles", "compact_catalog", "compact_registry", "pool_catalog"]
+    if "timehall_catalog" in cfg:
+        hash_sections.append("timehall_catalog")
+        report["timehall_catalog_sha256"] = sha(canonical(cfg["timehall_catalog"])).upper()
+    cfg["content_sha256"] = {k: sha(canonical(cfg[k])).upper() for k in hash_sections}
     outputs["config.unsigned.json"] = cfg
     args.out.mkdir(parents=True, exist_ok=True)
     for name, value in outputs.items():

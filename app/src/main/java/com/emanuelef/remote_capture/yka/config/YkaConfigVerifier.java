@@ -71,6 +71,8 @@ public final class YkaConfigVerifier {
     private static final Set<String> SECTION_NAMES = new HashSet<>(Arrays.asList(
             "compatibility_profiles", "compact_catalog", "compact_registry",
             "pool_catalog"));
+    /** Optional 限时阁 catalog section: configs without it (<= 1.8) stay valid. */
+    private static final String TIMEHALL_SECTION = "timehall_catalog";
     private static final Comparator<String> UNICODE_CODE_POINT_ORDER =
             YkaConfigVerifier::compareByCodePoint;
 
@@ -137,7 +139,10 @@ public final class YkaConfigVerifier {
                                                        long installedGameVersion) {
         JsonObject root = parseObject(strictUtf8(documentBytes), "configuration");
         JsonObject trust = parseObject(strictUtf8(trustBytes), "trust store");
-        requireExactKeys(root, ROOT_KEYS, "configuration root");
+        Set<String> rootKeys = new HashSet<>(ROOT_KEYS);
+        if(root.has(TIMEHALL_SECTION))
+            rootKeys.add(TIMEHALL_SECTION);
+        requireExactKeys(root, rootKeys, "configuration root");
 
         int schemaVersion = requiredInt(root, "schema_version", 1, 1);
         long configVersion = requiredLong(root, "config_version", 1,
@@ -189,7 +194,13 @@ public final class YkaConfigVerifier {
         verifySignature(key, canonicalPayload, signatureBytes);
 
         JsonObject hashes = requiredObject(root, "content_sha256");
-        requireExactKeys(hashes, SECTION_NAMES, "content_sha256");
+        JsonObject timehall = null;
+        Set<String> expectedHashes = new HashSet<>(SECTION_NAMES);
+        if(root.has(TIMEHALL_SECTION)) {
+            timehall = requiredObject(root, TIMEHALL_SECTION);
+            expectedHashes.add(TIMEHALL_SECTION);
+        }
+        requireExactKeys(hashes, expectedHashes, "content_sha256");
         JsonObject profiles = requiredObject(root, "compatibility_profiles");
         JsonObject compact = requiredObject(root, "compact_catalog");
         JsonObject registry = requiredObject(root, "compact_registry");
@@ -199,11 +210,14 @@ public final class YkaConfigVerifier {
         String compactHash = verifySectionHash(hashes, "compact_catalog", compact);
         String registryHash = verifySectionHash(hashes, "compact_registry", registry);
         String poolsHash = verifySectionHash(hashes, "pool_catalog", pools);
+        String timehallHash = timehall == null ? null
+                : verifySectionHash(hashes, TIMEHALL_SECTION, timehall);
 
         String profilesJson = profiles.toString();
         String compactJson = compact.toString();
         String registryJson = registry.toString();
         String poolsJson = pools.toString();
+        String timehallJson = timehall == null ? null : timehall.toString();
         YkaCompatibilityProfile profile = YkaCompatibilityProfile.load(profilesJson);
         validateActivePackage(profiles, profile.profileId, targetPackage);
         YkaCompactCodec.Catalog compactCatalog = YkaCompactCodec.loadCatalog(
@@ -214,8 +228,9 @@ public final class YkaConfigVerifier {
         YkaConfigBundle verified = new YkaConfigBundle(schemaVersion, configVersion,
                 configId, issuedAt, expiresAt, minimumShell, targetPackage,
                 minimumGame, maximumGame, profilesJson, compactJson, registryJson,
-                poolsJson, profilesHash, compactHash, registryHash, poolsHash,
-                sha256(canonicalPayload), profile, compactCatalog);
+                poolsJson, timehallJson, profilesHash, compactHash, registryHash,
+                poolsHash, timehallHash, sha256(canonicalPayload), profile,
+                compactCatalog);
         YkaCatalogBundle.validateSignedConfig(verified);
         return verified;
     }
