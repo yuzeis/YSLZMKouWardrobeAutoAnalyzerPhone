@@ -117,6 +117,7 @@
     <string name="yka_auto_capture_success_copy_retry_message">Traffic was captured successfully, but Android did not confirm the automatic clipboard write. Tap Copy import code to retry.</string>
     <string name="yka_auto_capture_failure_title">Raw JSON handoff failed</string>
     <string name="yka_auto_capture_failure_message">Traffic was captured, but the import result could not be saved or verified. Start capture again.</string>
+    <string name="yka_auto_capture_size_limit_message">The capture reached its 512 MiB limit before any wardrobe data was read, so it was stopped. The game was most likely downloading resources. Capture again once the download has finished, or choose “No dump”.</string>
     <string name="yka_auto_capture_input_lost_message">Some captured data could not be analyzed, so no import code was exported. Check available storage and start capture again. If it happens again, check the diagnostics.</string>
     <string name="yka_auto_capture_cancelled_message">Capture stopped before the result was saved, so this result was not kept. Start capture again.</string>
     <string name="yka_auto_capture_wardrobe_hint_message">Connected to the game server, but no wardrobe data has arrived yet. Open the wardrobe in the game; capture keeps running.</string>

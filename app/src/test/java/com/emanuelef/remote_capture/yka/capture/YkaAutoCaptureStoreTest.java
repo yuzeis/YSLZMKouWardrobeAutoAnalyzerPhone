@@ -201,6 +201,73 @@ public class YkaAutoCaptureStoreTest {
                 YkaAutoCaptureStore.readVerifiedArtifacts(context));
     }
 
+    /** The files were written by the store of Ver1.4-beta1 (93c8b3b) from made-up rows. */
+    @Test public void filesWrittenByVer14StayReadable() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        for(String kind : new String[] { "framed", "unbound" }) {
+            for(String name : new String[] { "yka-auto-J1.txt", "yka-auto-import.json",
+                    "yka-auto-metadata.json", "yka-auto-report.json", "yka-auto-warnings.json" }) {
+                try(java.io.InputStream input = getClass().getResourceAsStream(
+                        "/yka/saved-result-ver1.4/" + kind + "/" + name)) {
+                    Files.copy(input, new File(context.getFilesDir(), name).toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            YkaAutoCaptureStore.VerifiedArtifacts stored =
+                    YkaAutoCaptureStore.readVerifiedArtifacts(context);
+            Assert.assertEquals("[[\"lx29\",40,0,\"\",[73,92]],[\"pp29\",12,3]]",
+                    stored.canonicalJson);
+            Assert.assertEquals("framed".equals(kind) ? "100000000000001" : "", stored.accountId);
+            Assert.assertEquals(List.of("w1\nw2"), stored.warnings);
+            Assert.assertEquals("", stored.c2Base64);
+        }
+    }
+
+    @Test public void j1ResultOfVer14OffersItsVerifiedJson() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaConfigDictionaryPairStore.Snapshot pair =
+                YkaConfigDictionaryPairStore.open(context).snapshot();
+        YkaAutoCaptureProcessor.Result original = result(pair, 1, true);
+        commit(context, pair, original);
+        JsonObject envelope = readCommitted(context);
+        // Ver1.3 and Ver1.4 wrote schema 3: a J1 code, and no C2 file or catalog fields.
+        JsonObject metadata = envelope.getAsJsonObject("metadata");
+        for(String field : new String[] { "c2_base64_sha256", "c2_format_version", "catalog_id",
+                "catalog_content_sha256", "report_sha256", "captured_at_epoch_ms" })
+            metadata.remove(field);
+        metadata.addProperty("schema_version", 3);
+        String j1Sha256 = "A1".repeat(32);
+        metadata.addProperty("j1_sha256", j1Sha256);
+        JsonObject identity = metadata.getAsJsonObject("account_identity");
+        String binding = identity.has("fingerprint_sha256")
+                ? YkaAutoCaptureProcessor.accountBindingSha256(
+                        identity.get("fingerprint_sha256").getAsString(),
+                        original.canonicalSha256, j1Sha256)
+                : YkaAutoCaptureProcessor.wardrobeBindingSha256(
+                        original.canonicalSha256, j1Sha256);
+        metadata.addProperty("account_binding_sha256", binding);
+        metadata.addProperty("export_binding_sha256", binding);
+        writeLegacyFiles(context, envelope, metadata);
+        Files.delete(context.getFilesDir().toPath().resolve("yka-auto-c2-base64.txt"));
+        Files.delete(new File(context.getFilesDir(), FILE_COMMITTED).toPath());
+
+        YkaAutoCaptureStore.VerifiedArtifacts stored =
+                YkaAutoCaptureStore.readVerifiedArtifacts(context);
+        Assert.assertEquals(original.canonicalJson, stored.canonicalJson);
+        Assert.assertEquals(original.accountId, stored.accountId);
+        Assert.assertEquals("", stored.c2Base64);
+
+        metadata.addProperty("j1_sha256", "B2".repeat(32));
+        writeLegacyFiles(context, envelope, metadata);
+        Assert.assertThrows(IOException.class, () ->
+                YkaAutoCaptureStore.readVerifiedArtifacts(context));
+
+        // The first capture with the new release replaces it.
+        commit(context, pair, original);
+        Assert.assertEquals(original.c2Base64,
+                YkaAutoCaptureStore.readVerifiedArtifacts(context).c2Base64);
+    }
+
     @Test public void committedFileRecordsTheReportDigestAndCaptureMetadata() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         YkaConfigDictionaryPairStore.Snapshot pair =
