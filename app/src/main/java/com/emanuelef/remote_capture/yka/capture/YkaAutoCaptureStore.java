@@ -63,7 +63,9 @@ public final class YkaAutoCaptureStore {
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
     private static File sCleanedStagingDirectory;
 
-    // Legacy schema 4 artifacts still remain readable until the first new commit.
+    // Results of Ver1.3 to Ver1.6 stay readable until the first new commit. Up to Ver1.4
+    // they carry a J1 code in place of C2, and only their JSON is offered.
+    private static final long SCHEMA_J1 = 3;
     private static final String FILE_CANONICAL = "yka-auto-import.json";
     private static final String FILE_C2_BASE64 = "yka-auto-c2-base64.txt";
     private static final String FILE_WARNINGS = "yka-auto-warnings.json";
@@ -268,11 +270,13 @@ public final class YkaAutoCaptureStore {
         } catch(FileNotFoundException missing) {
             if(file.exists()) throw new ResultUnreadableException(missing);
             try {
+                JsonObject metadata = JsonParser.parseString(
+                        read(context, FILE_METADATA)).getAsJsonObject();
                 return verifySavedArtifacts(context,
                         read(context, FILE_CANONICAL),
-                        read(context, FILE_C2_BASE64),
+                        isJ1Result(metadata) ? "" : read(context, FILE_C2_BASE64),
                         decodeWarnings(JsonParser.parseString(read(context, FILE_WARNINGS))),
-                        JsonParser.parseString(read(context, FILE_METADATA)).getAsJsonObject());
+                        metadata);
             } catch(RuntimeException error) {
                 throw new IOException("legacy automatic capture artifacts are invalid", error);
             }
@@ -306,6 +310,10 @@ public final class YkaAutoCaptureStore {
                 pair == null ? null : pair.catalog());
     }
 
+    private static boolean isJ1Result(JsonObject metadata) {
+        return requiredPositiveLong(metadata.get("schema_version"), "schema_version") == SCHEMA_J1;
+    }
+
     static VerifiedArtifacts verifyArtifacts(String canonical, String c2Base64,
                                              ArrayList<String> warnings,
                                              JsonObject metadata,
@@ -322,26 +330,38 @@ public final class YkaAutoCaptureStore {
             if(!canonicalSha256.equals(requiredString(metadata,
                     "canonical_json_sha256")))
                 throw new IllegalArgumentException("canonical JSON SHA-256 mismatch");
-            if(!c2Base64Sha256.equals(requiredString(metadata,
-                    "c2_base64_sha256")))
-                throw new IllegalArgumentException("C2 Base64 SHA-256 mismatch");
-
-            int catalogId = requiredInt(metadata, "catalog_id");
-            if(catalogId < 1)
-                throw new IllegalArgumentException("invalid C2 catalog ID");
-            String catalogContentSha256 = requiredString(metadata,
-                    "catalog_content_sha256");
-            if(catalog != null && (catalog.catalogIdValue() != catalogId
-                    || !catalog.contentSha256().equals(catalogContentSha256)))
-                throw new IllegalArgumentException("C2 catalog metadata mismatch");
-
             long schema = requiredPositiveLong(metadata.get("schema_version"),
                     "schema_version");
+            // The export binding covers the JSON and the code that was saved with it.
+            String codeSha256;
+            int catalogId = 0;
+            String catalogContentSha256 = "";
+            if(schema == SCHEMA_J1) {
+                if(!c2Base64.isEmpty())
+                    throw new IllegalArgumentException("unexpected C2 in a J1 result");
+                codeSha256 = requiredString(metadata, "j1_sha256");
+            } else {
+                codeSha256 = c2Base64Sha256;
+                if(!c2Base64Sha256.equals(requiredString(metadata,
+                        "c2_base64_sha256")))
+                    throw new IllegalArgumentException("C2 Base64 SHA-256 mismatch");
+                catalogId = requiredInt(metadata, "catalog_id");
+                if(catalogId < 1)
+                    throw new IllegalArgumentException("invalid C2 catalog ID");
+                catalogContentSha256 = requiredString(metadata,
+                        "catalog_content_sha256");
+                if(catalog != null && (catalog.catalogIdValue() != catalogId
+                        || !catalog.contentSha256().equals(catalogContentSha256)))
+                    throw new IllegalArgumentException("C2 catalog metadata mismatch");
+                if(!catalogContentSha256.matches("[0-9A-Fa-f]{64}"))
+                    throw new IllegalArgumentException("C2 catalog SHA is invalid");
+            }
+
             String accountId = requiredString(metadata, "account_id");
             JsonObject identity = metadata.getAsJsonObject("account_identity");
             String bindingMode;
             String expectedBinding;
-            if(schema == 4) {
+            if(schema == 4 || schema == SCHEMA_J1) {
                 bindingMode = requiredString(metadata, "binding_mode");
                 String exportBinding = requiredString(metadata, "export_binding_sha256");
                 if(!exportBinding.equals(requiredString(metadata, "account_binding_sha256")))
@@ -360,7 +380,7 @@ public final class YkaAutoCaptureStore {
                         throw new IllegalArgumentException("account identity evidence is invalid");
                     requireAuthenticationFrameTypes(identity);
                     expectedBinding = YkaAutoCaptureProcessor.accountBindingSha256(
-                            fingerprint, canonicalSha256, c2Base64Sha256);
+                            fingerprint, canonicalSha256, codeSha256);
                 } else if(YkaAutoCaptureProcessor.BINDING_WARDROBE_ONLY.equals(bindingMode)) {
                     if(!accountId.isEmpty() || identity == null
                             || !"observed_absent".equals(requiredString(identity, "status"))
@@ -373,7 +393,7 @@ public final class YkaAutoCaptureStore {
                             || identity.has("server_id"))
                         throw new IllegalArgumentException("unbound account metadata is invalid");
                     expectedBinding = YkaAutoCaptureProcessor.wardrobeBindingSha256(
-                            canonicalSha256, c2Base64Sha256);
+                            canonicalSha256, codeSha256);
                 } else {
                     throw new IllegalArgumentException("binding mode is invalid");
                 }
@@ -406,8 +426,7 @@ public final class YkaAutoCaptureStore {
             String dictionaryPayloadSha = requiredString(metadata,
                     "dictionary_payload_sha256");
             if(!configPayloadSha.matches("[0-9A-F]{64}")
-                    || !dictionaryPayloadSha.matches("[0-9A-F]{64}")
-                    || !catalogContentSha256.matches("[0-9A-Fa-f]{64}"))
+                    || !dictionaryPayloadSha.matches("[0-9A-F]{64}"))
                 throw new IllegalArgumentException("generation payload SHA is invalid");
             boolean exposeC2 = catalog != null && !c2Base64.isEmpty();
             if(c2Base64.isEmpty() && metadata.has("c2_format_version")

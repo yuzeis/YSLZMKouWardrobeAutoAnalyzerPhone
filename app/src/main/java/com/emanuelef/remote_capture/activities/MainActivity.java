@@ -1038,7 +1038,7 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
             settings.snaplen = 0;
             settings.max_pkts_per_flow = 0;
             settings.max_dump_size =
-                    YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES;
+                    YkaAutoCaptureController.maxDumpBytes(settings.dump_mode);
             settings.pcap_dump_tcp_port = 0;
             if(settings.dump_mode == Prefs.DumpMode.TCP_EXPORTER) {
                 // Bind capture to the exact endpoint shown in this consent dialog.

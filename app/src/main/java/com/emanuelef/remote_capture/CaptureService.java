@@ -636,7 +636,7 @@ public class CaptureService extends VpnService implements Runnable {
             mSettings.pcapng_format = true;
             mSettings.full_payload = false;
             mSettings.max_dump_size =
-                    YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES;
+                    YkaAutoCaptureController.maxDumpBytes(mSettings.dump_mode);
             // Keep the complete game capture on disk. The live analyzer filters service
             // packets before retaining them in Java heap.
             mSettings.pcap_dump_tcp_port = 0;
@@ -853,8 +853,7 @@ public class CaptureService extends VpnService implements Runnable {
                         }, mYkaConfigPair, YkaTargetApps.isSeaTarget(mSettings.app_filter));
                 Log.i(TAG, "Automatic YKA analysis locator port: "
                         + mYkaAutoCapture.primaryServicePort()
-                        + "; full capture limit: "
-                        + YkaAutoCaptureController.MAX_SESSION_CAPTURE_BYTES);
+                        + "; full capture limit: " + mSettings.max_dump_size);
             } catch(IOException | RuntimeException error) {
                 Log.e(TAG, "Could not initialize automatic YKA analysis: " + error);
                 return abortStartWithYkaFailure("AUTO_ANALYZER_INIT_FAILED",
@@ -2667,6 +2666,8 @@ public class CaptureService extends VpnService implements Runnable {
     }
 
     private static int ykaCaptureFailureMessage(String reason) {
+        if(reason != null && reason.startsWith(YkaAutoCaptureController.FAILURE_SESSION_LIMIT))
+            return R.string.yka_auto_capture_size_limit_message;
         if(reason != null && reason.startsWith(YkaAutoCaptureController.FAILURE_ANALYSIS_INPUT_LOST))
             return R.string.yka_auto_capture_input_lost_message;
         if(reason != null && reason.startsWith(
