@@ -138,7 +138,8 @@
     <string name="yka_analyze_running">Analyzing capture…</string>
     <string name="yka_analyze_status">analysis_status: %1$s</string>
     <string name="yka_analyze_failed_status">analysis_status: %1$s\n%2$s: %3$s</string>
-    <string name="yka_analyze_capture_too_large">Capture is larger than the safe 64 MiB limit; analysis stopped before loading it.</string>
+    <string name="yka_analyze_capture_too_large">The game service data in this capture is larger than the 64 MiB limit, so it cannot be analyzed.</string>
+    <string name="yka_analyze_service_ports_only">The file is larger than 64 MiB, so only its game service data was analyzed. The size and SHA-256 above describe that data.</string>
     <string name="yka_analyze_capture_evidence">Size: %1$d bytes\nPackets: %2$d\nTarget protocol flows: %3$d\nServer/client frames: %4$d / %5$d</string>
     <string name="yka_analyze_sha256">SHA-256: %1$s</string>
     <string name="yka_analyze_decode_errors">Decode errors: %1$d</string>

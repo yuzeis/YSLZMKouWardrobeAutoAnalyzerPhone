@@ -6,6 +6,10 @@
 package com.emanuelef.remote_capture.yka.pcap;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.util.Arrays;
 import java.util.Set;
 
 /**
@@ -19,6 +23,8 @@ public final class YkaPcapNgPortFilter {
     private static final long SECTION_HEADER_BLOCK = 0x0A0D0D0AL;
     private static final long INTERFACE_DESCRIPTION_BLOCK = 1;
     private static final long ENHANCED_PACKET_BLOCK = 6;
+    private static final long LITTLE_ENDIAN_MAGIC = 0x1A2B3C4DL;
+    private static final int STREAM_BUFFER_BYTES = 1024 * 1024;
     private static final int EPB_PACKET_OFFSET = 28;
     private static final int PACKET_MATCHES = 1;
     private static final int PACKET_TCP_PAYLOAD = 2;
@@ -60,6 +66,65 @@ public final class YkaPcapNgPortFilter {
             super(message, cause);
             this.matchedTarget = matchedTarget;
         }
+    }
+
+    /** The data to analyze is larger than the analyzer accepts. */
+    public static final class CaptureTooLargeException extends IOException {
+        public CaptureTooLargeException(int limit) {
+            super("input exceeds " + limit + " bytes");
+        }
+    }
+
+    /**
+     * Filters a complete capture file of any size without holding it in memory.
+     *
+     * @param maxRetainedBytes largest accepted size of the retained blocks together, and of
+     *                         any single block in the file
+     */
+    public static byte[] retainTcpPorts(InputStream input, Set<Integer> ports,
+                                        int maxRetainedBytes) throws IOException {
+        ByteArrayOutputStream retained = new ByteArrayOutputStream();
+        byte[] buffer = new byte[STREAM_BUFFER_BYTES];
+        int filled = 0;
+        boolean sectionSeen = false;
+        boolean ended = false;
+        while(!ended) {
+            if(Thread.currentThread().isInterrupted())
+                throw new InterruptedIOException("capture filtering was interrupted");
+            int read = input.read(buffer, filled, buffer.length - filled);
+            ended = read < 0;
+            if(read > 0)
+                filled += read;
+            if(!sectionSeen && filled >= 12) {
+                if(littleU32(buffer, 0) != SECTION_HEADER_BLOCK
+                        || littleU32(buffer, 8) != LITTLE_ENDIAN_MAGIC)
+                    throw new IllegalArgumentException("not a little-endian PCAPNG capture");
+                sectionSeen = true;
+            }
+            int complete = 0;
+            while(sectionSeen && filled - complete >= 8) {
+                long blockLength = littleU32(buffer, complete + 4);
+                if(blockLength < 12 || blockLength > maxRetainedBytes || (blockLength & 3) != 0)
+                    throw new IllegalArgumentException("invalid PCAPNG block length");
+                if(blockLength > filled - complete) {
+                    if(blockLength > buffer.length)
+                        buffer = Arrays.copyOf(buffer, (int)blockLength);
+                    break;
+                }
+                complete += (int)blockLength;
+            }
+            if(complete == 0)
+                continue;
+            byte[] kept = retainTcpPorts(Arrays.copyOf(buffer, complete), ports);
+            if(kept.length > maxRetainedBytes - retained.size())
+                throw new CaptureTooLargeException(maxRetainedBytes);
+            retained.write(kept, 0, kept.length);
+            filled -= complete;
+            System.arraycopy(buffer, complete, buffer, 0, filled);
+        }
+        if(filled != 0)
+            throw new IllegalArgumentException("truncated PCAPNG block");
+        return retained.toByteArray();
     }
 
     public static byte[] retainTcpPorts(byte[] blocks, Set<Integer> ports) {

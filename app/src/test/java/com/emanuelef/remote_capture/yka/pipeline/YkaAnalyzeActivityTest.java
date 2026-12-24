@@ -9,9 +9,12 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Set;
 
 @RunWith(RobolectricTestRunner.class)
 public class YkaAnalyzeActivityTest {
@@ -78,6 +81,27 @@ public class YkaAnalyzeActivityTest {
         byte[] expected = "123456".getBytes(StandardCharsets.UTF_8);
         byte[] actual = invoke(method, new ByteArrayInputStream(expected), 16, 4);
         Assert.assertArrayEquals(expected, actual);
+    }
+
+    @Test
+    public void oversizedFileFallsBackToItsServicePortData() throws Exception {
+        // Section and interface blocks only: nothing in the file belongs to the service port.
+        ByteBuffer header = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
+        for (int value : new int[]{0x0A0D0D0A, 28, 0x1A2B3C4D, 1, -1, -1, 28, 1, 20, 101, 0, 20})
+            header.putInt(value);
+        ByteBuffer file = ByteBuffer.allocate(148).order(ByteOrder.LITTLE_ENDIAN);
+        file.put(header.array()).putInt(5).putInt(100).putInt(144, 100);
+
+        YkaAnalyzeActivity.LoadedCapture whole = YkaAnalyzeActivity.loadCapture(
+                () -> new ByteArrayInputStream(file.array()), 148, 148, Set.of(9227));
+        Assert.assertFalse(whole.servicePortsOnly);
+        Assert.assertArrayEquals(file.array(), whole.bytes);
+        for (long knownSize : new long[]{148, -1}) {
+            YkaAnalyzeActivity.LoadedCapture filtered = YkaAnalyzeActivity.loadCapture(
+                    () -> new ByteArrayInputStream(file.array()), knownSize, 120, Set.of(9227));
+            Assert.assertTrue(filtered.servicePortsOnly);
+            Assert.assertArrayEquals(header.array(), filtered.bytes);
+        }
     }
 
     private static Method readBoundedMethod() throws Exception {
