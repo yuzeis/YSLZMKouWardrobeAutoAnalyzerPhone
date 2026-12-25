@@ -195,6 +195,22 @@ public class YkaMiaomiaoExportTest {
                 () -> YkaMiaomiaoExport.convert(rawFixture(), POOL_CATALOG, null, 0));
     }
 
+    @Test public void validatesAUserSuppliedCatalog() {
+        YkaMiaomiaoExport.validateCatalog(WEB_CATALOG);
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> YkaMiaomiaoExport.validateCatalog(""));
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> YkaMiaomiaoExport.validateCatalog("{"));
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> YkaMiaomiaoExport.validateCatalog("[]"));
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> YkaMiaomiaoExport.validateCatalog("{\"pools\":{},\"banners\":{},"
+                        + "\"fashionIdsByName\":{}}"));
+        Assert.assertThrows(IllegalArgumentException.class,
+                () -> YkaMiaomiaoExport.validateCatalog("{\"pools\":{},\"banners\":{},"
+                        + "\"fashionIdsByName\":{},\"account\":{\"id\":\"1\"}}"));
+    }
+
     private static JsonObject rawFixture() {
         return JsonParser.parseString("{"
                 + "\"wardrobe\":{\"fashions\":["
