@@ -58,6 +58,10 @@
     <string name="yka_data_export_raw_failed">原始数据生成失败：%1$s</string>
     <string name="yka_data_export_miaomiao_ready">喵喵数据：%1$d 字节\n%2$d 期 · %3$d 套 · %4$d 部件 · %5$d 齐套\n扩色 %6$d · 千幻 %7$d · 特姿 %8$d · 背景 %9$d · 图鉴 %10$d · 分解物 %11$d\n充值记录和非服装分解物没有抓取，备份里是空的。</string>
     <string name="yka_data_export_miaomiao_failed">喵喵数据生成失败：%1$s</string>
+    <string name="yka_data_export_import_catalog">导入喵喵目录</string>
+    <string name="yka_data_export_replace_catalog">更换喵喵目录</string>
+    <string name="yka_data_export_miaomiao_catalog_needed">还没有导入喵喵目录。点上方「导入喵喵目录」选择 JSON 目录文件。</string>
+    <string name="yka_data_export_catalog_failed">喵喵目录导入失败</string>
     <string name="yka_data_export_lizhi_json_only">荔枝导入码：JSON %1$d 字节（C2 Base64 暂不可用）</string>
     <string name="yka_data_export_copied">已复制当前内容</string>
     <string name="yka_data_export_choose_first">当前没有可复制的导出内容</string>

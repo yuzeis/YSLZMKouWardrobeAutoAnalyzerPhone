@@ -69,6 +69,38 @@ public final class YkaMiaomiaoExport {
         }
     }
 
+    /** Checks that a user-supplied Miaomiao catalog has the fields the converter reads. */
+    public static void validateCatalog(String webCatalogJson) {
+        if(webCatalogJson == null || webCatalogJson.isBlank())
+            throw new IllegalArgumentException("喵喵目录为空");
+        JsonElement parsed;
+        try {
+            parsed = JsonParser.parseString(webCatalogJson);
+        } catch(RuntimeException error) {
+            throw new IllegalArgumentException("喵喵目录不是有效的 JSON", error);
+        }
+        if(parsed == null || !parsed.isJsonObject())
+            throw new IllegalArgumentException("喵喵目录必须是 JSON 对象");
+        JsonObject web = parsed.getAsJsonObject();
+        requireCatalogObject(web, "pools");
+        requireCatalogObject(web, "banners");
+        requireCatalogObject(web, "fashionIdsByName");
+        JsonObject account = requireCatalogObject(web, "account");
+        String id = string(account, "id");
+        if(id == null || id.isBlank())
+            throw new IllegalArgumentException("喵喵目录缺少 account.id");
+        String name = string(account, "name");
+        if(name == null || name.isBlank())
+            throw new IllegalArgumentException("喵喵目录缺少 account.name");
+    }
+
+    private static JsonObject requireCatalogObject(JsonObject catalog, String key) {
+        JsonElement value = catalog.get(key);
+        if(value == null || !value.isJsonObject())
+            throw new IllegalArgumentException("喵喵目录缺少 " + key + " 对象");
+        return value.getAsJsonObject();
+    }
+
     public static Result convert(JsonObject raw, String poolCatalogJson, String webCatalogJson) {
         return convert(raw, poolCatalogJson, webCatalogJson, System.currentTimeMillis());
     }

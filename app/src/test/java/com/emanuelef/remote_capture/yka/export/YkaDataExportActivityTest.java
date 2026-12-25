@@ -1,5 +1,6 @@
 package com.emanuelef.remote_capture.yka.export;
 
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
@@ -26,8 +27,10 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowDialog;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +48,12 @@ public class YkaDataExportActivityTest {
     /** FileProvider keeps its roots in a static map, but every test has a data directory of its own. */
     @Before @After public void forgetFileProviderRoots() {
         ReflectionHelpers.<Map<?, ?>>getStaticField(FileProvider.class, "sCache").clear();
+    }
+
+    @Before @After public void clearStoredCatalog() {
+        File catalog = storedCatalog(ApplicationProvider.getApplicationContext());
+        //noinspection ResultOfMethodCallIgnored
+        catalog.delete();
     }
 
     @Test public void lizhiShowsTheImportCodeAndTheOldPageStaysReachable() throws Exception {
@@ -93,6 +102,76 @@ public class YkaDataExportActivityTest {
         Assert.assertTrue(status, status.contains("背景 88"));
         // The photo list is incomplete, but Miaomiao does not use it.
         Assert.assertFalse(status, status.contains("没有抓全"));
+        page.pause().stop().destroy();
+    }
+
+    @Test public void catalogButtonIsVisibleAndOpensADocumentPicker() throws Exception {
+        ActivityController<YkaDataExportActivity> page = open(report(true, 3), List.of());
+        YkaDataExportActivity activity = page.get();
+        View button = activity.findViewById(R.id.yka_data_export_catalog);
+        Assert.assertEquals(View.VISIBLE, button.getVisibility());
+        Assert.assertEquals("导入喵喵目录", ((TextView)button).getText().toString());
+
+        button.performClick();
+        Intent pick = Shadows.shadowOf(activity).getNextStartedActivity();
+        Assert.assertNotNull(pick);
+        Assert.assertEquals(Intent.ACTION_OPEN_DOCUMENT, pick.getAction());
+        page.pause().stop().destroy();
+    }
+
+    @Test public void rejectsAnInvalidCatalogAndKeepsTheBundledOne() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        ActivityController<YkaDataExportActivity> page = open(report(true, 3), List.of());
+        YkaDataExportActivity activity = page.get();
+        activity.findViewById(R.id.yka_data_export_kind_miaomiao).performClick();
+        Assert.assertTrue(status(activity), status(activity).contains("喵喵数据："));
+        View button = activity.findViewById(R.id.yka_data_export_catalog);
+        Uri bad = writeCatalog(context, "bad.json", "{\"pools\":{}}");
+
+        ReflectionHelpers.callInstanceMethod(activity, "onCatalogPicked",
+                ReflectionHelpers.ClassParameter.from(Uri.class, bad));
+        await(activity, () -> button.isEnabled()
+                && !status(activity).contains("正在生成导出内容")
+                && status(activity).contains("喵喵数据："));
+
+        Assert.assertFalse(storedCatalog(context).exists());
+        Assert.assertEquals("导入喵喵目录", ((TextView)button).getText().toString());
+        Dialog dialog = ShadowDialog.getLatestDialog();
+        if(dialog != null && dialog.isShowing()) dialog.dismiss();
+        page.pause().stop().destroy();
+    }
+
+    @Test public void importsACustomCatalogAndUsesItInsteadOfTheBundledOne() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        ActivityController<YkaDataExportActivity> page = open(report(true, 3), List.of());
+        YkaDataExportActivity activity = page.get();
+        View button = activity.findViewById(R.id.yka_data_export_catalog);
+        String catalogJson = "{\"pools\":{},\"banners\":{},\"fashionIdsByName\":{},"
+                + "\"account\":{\"id\":\"other_app\",\"name\":\"Other App\"}}";
+        Uri good = writeCatalog(context, "good.json", catalogJson);
+
+        ReflectionHelpers.callInstanceMethod(activity, "onCatalogPicked",
+                ReflectionHelpers.ClassParameter.from(Uri.class, good));
+        await(activity, () -> storedCatalog(context).isFile()
+                && button.isEnabled()
+                && ((TextView)button).getText().toString().equals("更换喵喵目录")
+                && status(activity).contains("0 期 · 0 套"));
+
+        Assert.assertEquals(catalogJson, new String(Files.readAllBytes(
+                storedCatalog(context).toPath()), StandardCharsets.UTF_8));
+        String output = text(activity, R.id.yka_data_export_output);
+        Assert.assertTrue(output, output.contains("yslz-handbook"));
+        Assert.assertTrue(output, output.contains("other_app"));
+        page.pause().stop().destroy();
+
+        page = open(report(true, 3), List.of());
+        YkaDataExportActivity reopened = page.get();
+        Assert.assertEquals("更换喵喵目录",
+                ((TextView)reopened.findViewById(R.id.yka_data_export_catalog))
+                        .getText().toString());
+        reopened.findViewById(R.id.yka_data_export_kind_miaomiao).performClick();
+        Assert.assertTrue(status(reopened), status(reopened).contains("0 期 · 0 套"));
+        Assert.assertTrue(text(reopened, R.id.yka_data_export_output).contains("other_app"));
         page.pause().stop().destroy();
     }
 
@@ -148,6 +227,17 @@ public class YkaDataExportActivityTest {
         } finally {
             Assert.assertTrue(directory.delete());
         }
+    }
+
+    private static File storedCatalog(Context context) {
+        return new File(new File(context.getFilesDir(), "yka"), "miaomiao_catalog.json");
+    }
+
+    private static Uri writeCatalog(Context context, String name, String content) throws Exception {
+        Uri uri = Uri.parse("content://yka.test/" + name + "-" + System.nanoTime());
+        Shadows.shadowOf(context.getContentResolver()).registerInputStream(uri,
+                new ByteArrayInputStream(content.getBytes(StandardCharsets.UTF_8)));
+        return uri;
     }
 
     private static ActivityController<YkaDataExportActivity> open(JsonObject report,

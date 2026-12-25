@@ -15,9 +15,19 @@ The export screen (opened from a successful auto capture result or from
   (`yslz-handbook` v2). It is computed from the raw document with the bundled
   catalog `app/src/main/assets/yka/YKAWebExportCatalog.json` and the verified
   pool catalog. The set names and numbers of the bundled catalog come from that
-  page and are included with the consent of its author. Without the file, the
-  page does not show the Miaomiao button. Recharge records and items other than
-  clothes are not captured, so they stay empty in the backup.
+  page and are included with the consent of its author. Recharge records and
+  items other than clothes are not captured, so they stay empty in the backup.
+  A runtime catalog can override the bundled one: the export page shows a
+  **Import Miaomiao catalog** button below the tabs, next to Lizhi and
+  Miaomiao. Choosing a JSON file validates it, copies it to the app-private
+  path `files/yka/miaomiao_catalog.json`, and regenerates the Miaomiao output;
+  the button then becomes **Replace Miaomiao catalog**. This also lets other
+  tools use the format by generating a compatible catalog, without rebuilding
+  the APK. Imported catalogs are limited to 4 MiB and must contain object
+  values for `pools`, `banners` and `fashionIdsByName`, plus non-empty
+  `account.id` and `account.name`. Clearing app data removes the imported
+  catalog and falls back to the bundled one. If neither catalog exists, the
+  Miaomiao tab stays visible so that a catalog can be imported.
 
 The page shows at most the first 20,000 characters; copying, saving and sharing
 always use the full text. When a snapshot is incomplete, the status names the
