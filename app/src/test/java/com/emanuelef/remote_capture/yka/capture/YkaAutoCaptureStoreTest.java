@@ -46,6 +46,21 @@ import java.util.List;
 public class YkaAutoCaptureStoreTest {
     private static final String FILE_COMMITTED = "yka-auto-result.json";
 
+    @Test public void reportIsOnlyReturnedForTheExactCommittedCanonicalJson()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        YkaConfigDictionaryPairStore.Snapshot pair =
+                YkaConfigDictionaryPairStore.open(context).snapshot();
+        YkaAutoCaptureProcessor.Result result = result(pair, 1, true);
+        commit(context, pair, result);
+
+        JsonObject report = YkaAutoCaptureStore.readReportFor(context, result.canonicalJson);
+        Assert.assertNotNull(report);
+        Assert.assertTrue(report.get("nullable").isJsonNull());
+        Assert.assertNull(YkaAutoCaptureStore.readReportFor(context, "{}"));
+        Assert.assertNull(YkaAutoCaptureStore.readReportFor(context, null));
+    }
+
     @Test public void stagesAndVerifiesNewResultBeforeReplacingCommittedResult()
             throws Exception {
         Context context = ApplicationProvider.getApplicationContext();

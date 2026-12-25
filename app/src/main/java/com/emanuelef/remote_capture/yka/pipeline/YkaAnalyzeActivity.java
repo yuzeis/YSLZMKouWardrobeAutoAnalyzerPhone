@@ -22,7 +22,7 @@ import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
-import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
+import com.emanuelef.remote_capture.yka.export.YkaDataExportActivity;
 import com.emanuelef.remote_capture.yka.export.YkaShareFiles;
 import com.emanuelef.remote_capture.yka.importer.YkaWechatImport;
 import com.emanuelef.remote_capture.yka.pcap.YkaPcapNgPortFilter;
@@ -373,9 +373,12 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
                         ? report.getAsJsonObject("account_identity") : null;
                 String accountId = identity != null && identity.has("account_id")
                         ? identity.get("account_id").getAsString() : "";
-                Intent intent = YkaExportActivity.createIntent(this, result.code, sourceName,
-                        new ArrayList<>(result.warnings), accountId, configBundle.configId(),
-                        configBundle.configVersion(), configBundle.signedPayloadSha256(),
+                JsonObject exportReport = YkaCompatibilityMode.apply(
+                        sourceReport.deepCopy(), compatibilityMode);
+                Intent intent = YkaDataExportActivity.createIntent(this, result.code, "",
+                        exportReport, sourceName, new ArrayList<>(result.warnings), accountId,
+                        configBundle.configId(), configBundle.configVersion(),
+                        configBundle.signedPayloadSha256(),
                         configPair == null ? "" : configPair.dictionary().dictionaryId(),
                         configPair == null ? 0 : configPair.dictionary().dictionaryVersion(),
                         configPair == null ? "" : configPair.dictionary().payloadSha());

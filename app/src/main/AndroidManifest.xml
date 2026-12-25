@@ -58,6 +58,11 @@
             android:exported="false" />
 
         <activity
+            android:name=".yka.export.YkaDataExportActivity"
+            android:parentActivityName=".activities.MainActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".yka.help.YkaCompressionGuideActivity"
             android:parentActivityName=".activities.MainActivity"
             android:exported="false" />

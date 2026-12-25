@@ -96,6 +96,7 @@ import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.config.YkaConfigUpdater;
 import com.emanuelef.remote_capture.yka.export.YkaClipboard;
+import com.emanuelef.remote_capture.yka.export.YkaDataExportActivity;
 import com.emanuelef.remote_capture.yka.export.YkaExportActivity;
 import com.emanuelef.remote_capture.yka.help.YkaCompressionGuideActivity;
 import com.emanuelef.remote_capture.yka.pipeline.YkaAnalyzeActivity;
@@ -1156,11 +1157,13 @@ public class MainActivity extends BaseActivity implements NavigationView.OnNavig
                                @Nullable Runnable afterLaunch) {
         mYkaStatusExecutor.execute(() -> {
             try {
-                Intent intent = YkaExportActivity.createIntent(this, result.canonicalJson,
-                        getString(R.string.yka_auto_capture_source), result.warnings,
-                        result.accountId, result.configId, result.configVersion,
+                com.google.gson.JsonObject report =
+                        YkaAutoCaptureStore.readReportFor(this, result.canonicalJson);
+                Intent intent = YkaDataExportActivity.createIntent(this, result.canonicalJson,
+                        result.c2Base64, report, getString(R.string.yka_auto_capture_source),
+                        result.warnings, result.accountId, result.configId, result.configVersion,
                         result.configPayloadSha256, result.dictionaryId, result.dictionaryVersion,
-                        result.dictionaryPayloadSha256, result.c2Base64);
+                        result.dictionaryPayloadSha256);
                 runOnUiThread(() -> {
                     if(isFinishing() || isDestroyed() || !mYkaResultUiActive) return;
                     startActivity(intent);
