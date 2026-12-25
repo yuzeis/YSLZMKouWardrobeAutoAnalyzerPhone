@@ -1,0 +1,220 @@
+package com.emanuelef.remote_capture.yka.export;
+
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Looper;
+import android.view.View;
+import android.widget.TextView;
+
+import androidx.core.content.FileProvider;
+import androidx.test.core.app.ApplicationProvider;
+
+import com.emanuelef.remote_capture.R;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
+import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
+import org.robolectric.util.ReflectionHelpers;
+
+import java.io.File;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeSet;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 28, qualifiers = "zh")
+public class YkaDataExportActivityTest {
+    private static final String CANONICAL = "[[\"lx29\",0,0]]";
+
+    /** FileProvider keeps its roots in a static map, but every test has a data directory of its own. */
+    @Before @After public void forgetFileProviderRoots() {
+        ReflectionHelpers.<Map<?, ?>>getStaticField(FileProvider.class, "sCache").clear();
+    }
+
+    @Test public void lizhiShowsTheImportCodeAndTheOldPageStaysReachable() throws Exception {
+        ActivityController<YkaDataExportActivity> page = open(report(true, 3), List.of("w1"));
+        YkaDataExportActivity activity = page.get();
+        Assert.assertEquals(CANONICAL, text(activity, R.id.yka_data_export_output));
+        Assert.assertTrue(status(activity).contains("w1"));
+
+        activity.findViewById(R.id.yka_data_export_import).performClick();
+        Intent next = Shadows.shadowOf(activity).getNextStartedActivity();
+        Assert.assertEquals(YkaExportActivity.class.getName(), next.getComponent().getClassName());
+        Assert.assertNull(next.getExtras());
+        page.pause().stop().destroy();
+    }
+
+    /** Every part and background of the bundled catalog must resolve to a game ID. */
+    @Test public void miaomiaoCoversTheBundledCatalogAlsoForAnOlderConfiguration()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        JsonObject web;
+        try(InputStreamReader reader = new InputStreamReader(
+                context.getAssets().open("yka/YKAWebExportCatalog.json"), StandardCharsets.UTF_8)) {
+            web = JsonParser.parseReader(reader).getAsJsonObject();
+        }
+        TreeSet<Integer> ids = new TreeSet<>();
+        for(Map.Entry<String, JsonElement> entry
+                : web.getAsJsonObject("fashionIdsByName").entrySet())
+            for(JsonElement id : entry.getValue().getAsJsonArray()) ids.add(id.getAsInt());
+        JsonArray locks = new JsonArray();
+        for(Map.Entry<String, JsonElement> entry : web.getAsJsonObject("extraBg").entrySet())
+            locks.add(entry.getValue());
+        JsonObject report = report(true, ids);
+        report.getAsJsonObject("shot_src_unlocks").add("owned_tmp_ids", locks);
+        report.getAsJsonObject("photo_info").getAsJsonArray("records").get(0).getAsJsonObject()
+                .addProperty("complete", false);
+
+        // The intent names a configuration that is not kept on this device.
+        ActivityController<YkaDataExportActivity> page = open(report, List.of());
+        YkaDataExportActivity activity = page.get();
+        View button = activity.findViewById(R.id.yka_data_export_kind_miaomiao);
+        Assert.assertEquals(View.VISIBLE, button.getVisibility());
+        Assert.assertTrue(button.isEnabled());
+        button.performClick();
+        String status = status(activity);
+        Assert.assertTrue(status, status.contains("211 套 · 1939 部件 · 211 齐套"));
+        Assert.assertTrue(status, status.contains("背景 88"));
+        // The photo list is incomplete, but Miaomiao does not use it.
+        Assert.assertFalse(status, status.contains("没有抓全"));
+        page.pause().stop().destroy();
+    }
+
+    @Test public void rawDataNamesWhatWasNotCapturedAndCarriesTheWarnings() throws Exception {
+        ActivityController<YkaDataExportActivity> page = open(report(false, 3), List.of("w1"));
+        YkaDataExportActivity activity = page.get();
+        activity.findViewById(R.id.yka_data_export_kind_raw).performClick();
+        String status = status(activity);
+        Assert.assertTrue(status, status.contains("w1"));
+        Assert.assertTrue(status, status.contains("没有抓全：衣柜 · 抽数 · 拍照 · 背景和场景"));
+        page.pause().stop().destroy();
+
+        page = open(report(true, 3), List.of());
+        page.get().findViewById(R.id.yka_data_export_kind_raw).performClick();
+        Assert.assertFalse(status(page.get()).contains("没有抓全"));
+        page.pause().stop().destroy();
+    }
+
+    @Test public void longRawDataIsShownInPartAndSharedInFull() throws Exception {
+        ActivityController<YkaDataExportActivity> page = open(report(true, 4000), List.of());
+        YkaDataExportActivity activity = page.get();
+        activity.findViewById(R.id.yka_data_export_kind_raw).performClick();
+        String shown = text(activity, R.id.yka_data_export_output);
+        Assert.assertEquals(YkaDataExportActivity.MAX_PREVIEW_CHARS, shown.length());
+
+        activity.findViewById(R.id.yka_data_export_share).performClick();
+        await(activity, () -> Shadows.shadowOf(activity).peekNextStartedActivity() != null);
+        Intent chooser = Shadows.shadowOf(activity).getNextStartedActivity();
+        Intent send = chooser.getParcelableExtra(Intent.EXTRA_INTENT);
+        Uri uri = send.getParcelableExtra(Intent.EXTRA_STREAM);
+        File file = new File(YkaShareFiles.directory(activity), uri.getLastPathSegment());
+        String shared = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        Assert.assertTrue(shared.startsWith(shown));
+        Assert.assertTrue(status(activity), status(activity).contains(
+                "共 " + shared.length() + " 个"));
+        Assert.assertEquals(4000, JsonParser.parseString(shared).getAsJsonObject()
+                .getAsJsonObject("wardrobe").getAsJsonArray("fashions").size());
+        Assert.assertFalse(shared.contains("100000000000001"));
+        page.pause().stop().destroy();
+    }
+
+    @Test public void importCodeSurvivesAReportThatCannotBeStaged() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        File directory = YkaShareFiles.directory(context);
+        Files.write(directory.toPath(), new byte[0]);
+        try {
+            ActivityController<YkaDataExportActivity> page = open(report(true, 3), List.of());
+            YkaDataExportActivity activity = page.get();
+            Assert.assertEquals(CANONICAL, text(activity, R.id.yka_data_export_output));
+            Assert.assertFalse(activity.findViewById(R.id.yka_data_export_kind_raw).isEnabled());
+            Assert.assertTrue(status(activity), status(activity).contains("抓包报告读取失败"));
+            page.pause().stop().destroy();
+        } finally {
+            Assert.assertTrue(directory.delete());
+        }
+    }
+
+    private static ActivityController<YkaDataExportActivity> open(JsonObject report,
+                                                                  List<String> warnings)
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        Intent intent = YkaDataExportActivity.createIntent(context, CANONICAL, "", report,
+                "test", new ArrayList<>(warnings), "100000000000001", "no-such-config", 1,
+                "A".repeat(64), "no-such-dictionary", 1, "B".repeat(64));
+        ActivityController<YkaDataExportActivity> page =
+                Robolectric.buildActivity(YkaDataExportActivity.class, intent).setup();
+        await(page.get(), () -> !text(page.get(), R.id.yka_data_export_output).isEmpty());
+        return page;
+    }
+
+    private static JsonObject report(boolean complete, int fashions) {
+        List<Integer> ids = new ArrayList<>();
+        for(int index = 0; index < fashions; index++) ids.add(100 + index);
+        return report(complete, ids);
+    }
+
+    private static JsonObject report(boolean complete, Iterable<Integer> fashions) {
+        JsonObject report = JsonParser.parseString("{"
+                + "\"account_identity\":{\"account_id\":\"100000000000001\","
+                + "\"channel\":\"zulong\",\"server_id\":\"7\"},"
+                + "\"data_coverage\":{\"wardrobe_presence\":{}},"
+                + "\"lottery\":{\"draw_count\":{\"status\":\"observed_present\","
+                + "\"by_pool_id\":{\"91\":38}}},"
+                + "\"photo_info\":{\"records\":[{\"photo_ids\":[11]}]},"
+                + "\"shot_src_unlocks\":{\"owned_tmp_ids\":[900]}}").getAsJsonObject();
+        JsonObject wardrobe = report.getAsJsonObject("data_coverage")
+                .getAsJsonObject("wardrobe_presence");
+        JsonArray items = new JsonArray();
+        for(int id : fashions) {
+            JsonObject item = new JsonObject();
+            item.addProperty("kind", "standard");
+            item.addProperty("fashion_index", id);
+            item.addProperty("owned", true);
+            item.addProperty("ui_owned", true);
+            item.addProperty("count", 1);
+            items.add(item);
+        }
+        wardrobe.add("fashions", items);
+        wardrobe.addProperty("snapshot_complete", complete);
+        wardrobe.addProperty("standard_wardrobe_complete", complete);
+        report.getAsJsonObject("lottery").getAsJsonObject("draw_count")
+                .addProperty("snapshot_complete", complete);
+        report.getAsJsonObject("photo_info").getAsJsonArray("records").get(0).getAsJsonObject()
+                .addProperty("complete", complete);
+        report.getAsJsonObject("shot_src_unlocks").addProperty("snapshot_complete", complete);
+        return report;
+    }
+
+    private static String status(YkaDataExportActivity activity) {
+        return text(activity, R.id.yka_data_export_status);
+    }
+
+    private static String text(YkaDataExportActivity activity, int id) {
+        return ((TextView)activity.findViewById(id)).getText().toString();
+    }
+
+    private static void await(YkaDataExportActivity activity,
+                              java.util.function.BooleanSupplier done) throws Exception {
+        for(int round = 0; round < 400 && !done.getAsBoolean(); round++) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            Thread.sleep(25);
+        }
+        Assert.assertTrue(status(activity), done.getAsBoolean());
+    }
+}

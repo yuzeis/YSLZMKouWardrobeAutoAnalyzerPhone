@@ -256,6 +256,31 @@ public final class YkaAutoCaptureStore {
         }
     }
 
+    /**
+     * Returns the committed report only when it belongs to the exact canonical JSON
+     * being exported. The report of older releases is a separate file that no hash ties
+     * to the result, so callers continue with the Lizhi import code alone in that case.
+     */
+    public static JsonObject readReportFor(Context context, String canonicalJson) {
+        if(canonicalJson == null || canonicalJson.isEmpty())
+            return null;
+        File file = new File(context.getFilesDir(), FILE_COMMITTED);
+        if(!file.isFile())
+            return null;
+        try {
+            JsonObject envelope = readEnvelope(file);
+            JsonElement canonical = envelope.get("canonical_json");
+            if(canonical == null || !canonical.isJsonPrimitive()
+                    || !canonicalJson.equals(canonical.getAsString()))
+                return null;
+            JsonElement report = envelope.get("report");
+            return report != null && report.isJsonObject()
+                    ? report.getAsJsonObject() : null;
+        } catch(IOException | RuntimeException error) {
+            return null;
+        }
+    }
+
     /** Returns verified JSON. C2 is exposed only when its exact signed catalog still exists. */
     public static VerifiedArtifacts readVerifiedArtifacts(Context context) throws IOException {
         File directory = context.getFilesDir();
