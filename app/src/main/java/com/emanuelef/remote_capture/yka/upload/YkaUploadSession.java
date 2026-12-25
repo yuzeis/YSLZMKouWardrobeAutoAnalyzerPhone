@@ -22,6 +22,7 @@ import com.emanuelef.remote_capture.BuildConfig;
 import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.model.CaptureSettings;
+import com.emanuelef.remote_capture.yka.business.YkaAccountFacts;
 import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureProcessor;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
@@ -178,7 +179,8 @@ public final class YkaUploadSession {
         JsonObject capture = result.report.has("capture")
                 && result.report.get("capture").isJsonObject()
                 ? result.report.getAsJsonObject("capture") : new JsonObject();
-        writeCommonArtifacts(context, settings, capture, GSON.toJson(result.report),
+        writeCommonArtifacts(context, settings, capture,
+                GSON.toJson(YkaAccountFacts.withoutRecharge(result.report)),
                 diagnosticJson, true);
         writeText("canonical.json", result.canonicalJson);
         writeText("import-code.json", result.c2Base64);

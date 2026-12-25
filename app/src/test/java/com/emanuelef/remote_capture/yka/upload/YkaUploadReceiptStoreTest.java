@@ -123,6 +123,7 @@ public class YkaUploadReceiptStoreTest {
     }
 
     @Test public void receiptsCompletedBeforeTheFirstIsReadAreShownInTurn() throws Exception {
+        needsReplacingRename();
         Context context = ApplicationProvider.getApplicationContext();
         try {
             String[] codes = { "YKA-0000000000000000000000A1", "YKA-0000000000000000000000B2",
@@ -150,6 +151,7 @@ public class YkaUploadReceiptStoreTest {
     }
 
     @Test public void damagedOldReceiptDoesNotBlockTheNewOne() throws Exception {
+        needsReplacingRename();
         Context context = ApplicationProvider.getApplicationContext();
         try {
             java.nio.file.Files.write(resultFile(context).toPath(), new byte[] { '{' });
@@ -160,6 +162,14 @@ public class YkaUploadReceiptStoreTest {
         } finally {
             cleanup(context);
         }
+    }
+
+    /**
+     * AtomicFile renames the new file over the old one. Android and Linux allow that; on
+     * Windows File.renameTo does not replace a file, so a second write never arrives.
+     */
+    private static void needsReplacingRename() {
+        org.junit.Assume.assumeTrue(File.separatorChar == '/');
     }
 
     @Test public void protocolRejectsNonServerCaseCode() {

@@ -69,7 +69,20 @@ section: an entry missing there is unknown, not unowned.
     "draws": [ { "lottery_pool_id": 91, "amount": 38 } ]
   },
   "photo": { "complete": true, "photo_ids": [11], "photo_decos": [21] },
-  "shot_src": { "complete": true, "owned_lock_ids": [900] }
+  "shot_src": { "complete": true, "owned_lock_ids": [900] },
+  "items": {
+    "names_from_game_resource": 363576,
+    "captured_at": 1798200000,
+    "poses": { "complete": true, "owned": [
+      { "id": 3948, "name": "可爱攻势", "unlocked_at": 1700000000 } ] },
+    "photo_frames": {}, "scenes": {}, "cute_shots": {}, "effects": {},
+    "avatars": {},
+    "avatar_frames": { "complete": true, "owned": [
+      { "id": 3, "name": "芷兰玉树", "expires_at": 1799000000 } ] },
+    "chat_bubbles": {},
+    "furniture": { "complete": true, "owned": [
+      { "id": 1787, "name": "测试家具1", "count": 3, "placed": 1 } ] }
+  }
 }
 ```
 
@@ -81,6 +94,66 @@ entry is emitted only for `standard` and `diy_instance` kinds. `draws` is
 ordered by `lottery_pool_id` and is populated from the complete per-pool draw
 snapshot, falling back to the observed pool presence list when the complete
 snapshot is unavailable.
+
+### Items other than clothes
+
+Experimental: read from the CN client only, and checked with one account. The
+section is missing in results saved before Ver1.9-beta4-experimental, for the
+SEA server, and when no single connection could be selected.
+
+- Every type has the same form; the empty objects above stand for it. An entry
+  missing from `owned` is not owned only if `complete` is `true`.
+- `id` is the game's own ID. For poses, photo frames, scenes, cute shots and
+  effects it equals the lock ID in `shot_src.owned_lock_ids`; locks of other
+  kinds (stickers and so on) are only listed there. `name` is absent for an ID
+  that is newer than the bundled tables.
+- Times are seconds since 1970. Avatar frames and bubbles that had expired at
+  `captured_at` are left out; the others have `expires_at` if they expire.
+- Furniture counts pieces: `count` in all, `placed` of them standing in the home.
+  The game sends it only when the player enters the own home, so it is complete
+  only in a capture with the setting **Also capture furniture**, or in an
+  imported PCAPNG file that covers that moment.
+
+### Recharge records
+
+Experimental, and only in the document when **Include recharge records** is
+ticked on the page. The game keeps states and counters, not a list of payments.
+There is no amount and no date of a purchase, and nothing here proves that
+something was *not* bought in the past.
+
+```
+"recharge": {
+  "packages": { "complete": true, "bought": [
+    { "limit_id": 102963, "gift_id": 579, "kind": "直购礼包", "name": "…",
+      "activity_ids": [102959], "count": 1, "count_resets_at": 1799000000 } ] },
+  "timed": { "activity_id": 134122, "name": "幻羽栖光", "period": "12.15-01.04",
+             "points": 130, "tiers": [
+    { "tier": 1, "id": 134125, "points_needed": 1, "reached": true } ] },
+  "festival": { "complete": true, "reached": [
+    { "achievement_id": 2481, "activity_id": 57225, "name": "…", "period": "7.17-8.6" } ] },
+  "month_cards": [ { "reward_type": 4, "name": "甄选", "starts_at": 0, "ends_at": 0 } ],
+  "passes": [ { "reward_type": 283, "kind": "通行证", "name": "…",
+                "activity_ids": [134359, 134358], "period": "12.25~1.23", "paid": true } ],
+  "first_recharge": true,
+  "vip": { "level": 3, "experience": 200 }
+}
+```
+
+- `packages` has the purchases that the game still counts. A daily or weekly
+  count disappears once `count_resets_at` has passed.
+- `timed` is the cumulative recharge event that is running, or `null` when none
+  or more than one is open: one counter serves all of them, so points of earlier
+  events are not known.
+- `passes` lists the seasons that are open. `paid` is `null` when the client
+  would need more information to tell.
+- `first_recharge` and `vip` are `null` when they were not received.
+
+The analysis report that can be saved, shared or sent for a diagnosis never has
+this section. A diagnostic upload also contains the raw capture, which holds
+everything the game sent.
+
+The names come from `app/src/main/assets/yka/YKAGameItems.json`; see
+`tools/game_tables/TOOL.md`.
 
 ## Adding a new export target
 

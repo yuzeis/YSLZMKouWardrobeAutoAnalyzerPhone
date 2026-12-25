@@ -22,9 +22,11 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
+import com.emanuelef.remote_capture.yka.business.YkaAccountFacts;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
+import com.google.android.material.checkbox.MaterialCheckBox;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -89,6 +91,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
 
     private MaterialButtonToggleGroup mKindGroup;
     private MaterialButtonToggleGroup mFormatGroup;
+    private MaterialCheckBox mRechargeBox;
     private MaterialButton mCatalogButton;
     private MaterialButton mCatalogResetButton;
     private TextView mSource;
@@ -164,6 +167,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         mOutput = findViewById(R.id.yka_data_export_output);
         mKindGroup = findViewById(R.id.yka_data_export_kind);
         mFormatGroup = findViewById(R.id.yka_data_export_format);
+        mRechargeBox = findViewById(R.id.yka_data_export_recharge);
         mCatalogButton = findViewById(R.id.yka_data_export_catalog);
         mCatalogResetButton = findViewById(R.id.yka_data_export_catalog_reset);
         if(savedInstanceState != null) {
@@ -189,6 +193,8 @@ public final class YkaDataExportActivity extends AppCompatActivity {
             mSelectedSub = checkedId == R.id.yka_data_export_format_c2 ? SUB_C2 : SUB_JSON;
             showSelected();
         });
+        // Off again whenever the page opens: sharing one's purchases is a choice of the moment.
+        mRechargeBox.setOnCheckedChangeListener((box, checked) -> showSelected());
         findViewById(R.id.yka_data_export_copy).setOnClickListener(view -> copyOutput());
         findViewById(R.id.yka_data_export_save).setOnClickListener(view -> {
             if(requireOutput()) {
@@ -263,8 +269,22 @@ public final class YkaDataExportActivity extends AppCompatActivity {
                             MAX_REPORT_BYTES);
                     JsonObject report = JsonParser.parseString(reportJson).getAsJsonObject();
                     JsonObject raw = YkaRawExport.build(report);
+                    YkaAccountExport account = new YkaAccountExport(readAsset(
+                            YkaAccountExport.TABLES_ASSET));
+                    JsonObject items = account.items(report);
+                    if(items != null) {
+                        raw.add("items", items);
+                        loaded.items = items;
+                    }
+                    JsonObject recharge = account.recharge(report);
+                    if(recharge != null) {
+                        JsonObject withRecharge = raw.deepCopy();
+                        withRecharge.add("recharge", recharge);
+                        loaded.rawWithRecharge = YkaRawExport.toJson(withRecharge);
+                        loaded.rechargePackages = recharge.getAsJsonObject("packages")
+                                .getAsJsonArray("bought").size();
+                    }
                     loaded.raw = YkaRawExport.toJson(raw);
-                    loaded.rawBytes = loaded.raw.getBytes(StandardCharsets.UTF_8).length;
                     JsonArray fashions = raw.getAsJsonObject("wardrobe")
                             .getAsJsonArray("fashions");
                     JsonArray diy = raw.getAsJsonObject("wardrobe")
@@ -346,6 +366,8 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         boolean isLizhi = KIND_LIZHI.equals(mSelectedKind);
         mFormatGroup.setVisibility(isLizhi
                 ? android.view.View.VISIBLE : android.view.View.GONE);
+        mRechargeBox.setVisibility(KIND_RAW.equals(mSelectedKind)
+                && !mData.rawWithRecharge.isEmpty() ? View.VISIBLE : View.GONE);
         showCatalogButtons();
         String text = selectedOutput();
         mOutput.setText(preview(text));
@@ -403,10 +425,11 @@ public final class YkaDataExportActivity extends AppCompatActivity {
     private String kindStatus() {
         if(KIND_RAW.equals(mSelectedKind)) {
             if(!mData.raw.isEmpty()) {
-                return getString(R.string.yka_data_export_raw_ready, mData.rawBytes,
+                return getString(R.string.yka_data_export_raw_ready, selectedOutput()
+                        .getBytes(StandardCharsets.UTF_8).length,
                         mData.rawFashions, mData.rawDiy, mData.rawDraws,
                         mData.rawPhotos, mData.rawPhotoDecos, mData.rawShots)
-                        + reportErrorSuffix();
+                        + itemStatus() + reportErrorSuffix();
             }
             return getString(R.string.yka_data_export_raw_failed,
                     mData.rawError == null ? "unavailable" : mData.rawError);
@@ -451,6 +474,38 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         return text;
     }
 
+    /** Counts per item type. The home is a case of its own: it needs a visit in the game. */
+    private String itemStatus() {
+        if(mData.items == null)
+            return "\n" + getString(R.string.yka_data_export_items_missing);
+        ArrayList<String> counts = new ArrayList<>();
+        ArrayList<String> incomplete = new ArrayList<>();
+        String[] names = getResources().getStringArray(R.array.yka_data_export_item_types);
+        boolean furniture = false;
+        for(int index = 0; index < names.length; index++) {
+            String type = YkaAccountExport.ITEM_TYPES[index];
+            JsonObject section = mData.items.getAsJsonObject(type);
+            boolean complete = section.get("complete").getAsBoolean();
+            if(YkaAccountFacts.FURNITURE.equals(type)) furniture = complete;
+            else if(!complete) incomplete.add(names[index]);
+            if(complete) counts.add(names[index] + " "
+                    + section.getAsJsonArray("owned").size());
+        }
+        StringBuilder text = new StringBuilder();
+        if(!counts.isEmpty())
+            text.append('\n').append(getString(R.string.yka_data_export_items_ready,
+                    String.join(" · ", counts)));
+        if(!incomplete.isEmpty())
+            text.append('\n').append(getString(R.string.yka_data_export_incomplete,
+                    String.join(" · ", incomplete)));
+        if(!furniture)
+            text.append('\n').append(getString(R.string.yka_data_export_no_furniture));
+        if(mRechargeBox.isChecked() && !mData.rawWithRecharge.isEmpty())
+            text.append('\n').append(getString(R.string.yka_data_export_recharge_included,
+                    mData.rechargePackages));
+        return text.toString();
+    }
+
     private String reportErrorSuffix() {
         if(mData.reportError == null)
             return "";
@@ -459,12 +514,17 @@ public final class YkaDataExportActivity extends AppCompatActivity {
 
     private String selectedOutput() {
         if(KIND_RAW.equals(mSelectedKind))
-            return mData.raw;
+            return rawOutput();
         if(KIND_MIAOMIAO.equals(mSelectedKind))
             return mData.miaomiao;
         if(SUB_C2.equals(effectiveSub()))
             return mData.c2;
         return mData.canonical;
+    }
+
+    private String rawOutput() {
+        return mRechargeBox.isChecked() && !mData.rawWithRecharge.isEmpty()
+                ? mData.rawWithRecharge : mData.raw;
     }
 
     private String effectiveSub() {
@@ -528,7 +588,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
     }
 
     private String outputFor(String kind, String sub) {
-        if(KIND_RAW.equals(kind)) return mData.raw;
+        if(KIND_RAW.equals(kind)) return rawOutput();
         if(KIND_MIAOMIAO.equals(kind)) return mData.miaomiao;
         if(SUB_C2.equals(sub) && !mData.c2.isEmpty()) return mData.c2;
         return mData.canonical;
@@ -706,6 +766,12 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         }
     }
 
+    private String readAsset(String path) throws IOException {
+        try(InputStream stream = getAssets().open(path)) {
+            return decodeUtf8(readBounded(stream, YkaMiaomiaoCatalog.MAX_BYTES));
+        }
+    }
+
     private YkaMiaomiaoExport.Result convertMiaomiao(JsonObject raw,
             @Nullable YkaConfigDictionaryPairStore.Snapshot pair, String catalog)
             throws IOException {
@@ -717,7 +783,15 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         if(poolCatalog == null || poolCatalog.isBlank())
             throw new IOException("matching pool catalog is unavailable");
         YkaMiaomiaoExport.validateCatalog(catalog);
-        return YkaMiaomiaoExport.convert(raw, poolCatalog, catalog, System.currentTimeMillis());
+        try {
+            return YkaMiaomiaoExport.convert(raw, poolCatalog, catalog,
+                    System.currentTimeMillis());
+        } catch(UnsupportedOperationException | IllegalStateException | ClassCastException
+                | NumberFormatException error) {
+            // Gson names only the Java type it found, which says nothing to a user.
+            throw new IOException("an entry of the catalog has an unexpected type ("
+                    + safeMessage(error) + ")", error);
+        }
     }
 
     private void showCatalogButtons() {
@@ -833,9 +907,13 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         int canonicalBytes;
         String lizhiError;
         String raw = "";
+        String rawWithRecharge = "";
+        int rechargePackages;
+        /** Null for a result that was saved before the items were read. */
+        JsonObject items;
         String rawError;
         List<String> incomplete = new ArrayList<>();
-        int rawBytes, rawFashions, rawDiy, rawDraws, rawPhotos, rawPhotoDecos, rawShots;
+        int rawFashions, rawDiy, rawDraws, rawPhotos, rawPhotoDecos, rawShots;
         String miaomiao = "";
         String miaomiaoError;
         int miaomiaoBytes;

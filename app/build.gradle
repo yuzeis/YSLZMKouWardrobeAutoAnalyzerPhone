@@ -31,7 +31,7 @@ android {
         compileSdk 35
         targetSdk 35
         versionCode 10904
-        versionName "Ver1.9-beta4-GesegneteWeihnachten"
+        versionName "Ver1.9-beta4-experimental-GesegneteWeihnachten"
         buildConfigField 'String', 'YKA_COLLECTOR_HOST', ykaCollectorHost ? '"' + ykaCollectorHost + '"' : 'null'
 
         // only include full translations

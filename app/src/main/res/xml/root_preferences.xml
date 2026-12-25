@@ -39,6 +39,13 @@
             app:summary="@string/yka_compatibility_mode_summary"
             app:defaultValue="true"
             app:iconSpaceReserved="false" />
+
+        <SwitchPreference
+            app:key="yka_capture_furniture"
+            app:title="@string/yka_capture_furniture"
+            app:summary="@string/yka_capture_furniture_summary"
+            app:defaultValue="false"
+            app:iconSpaceReserved="false" />
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/yka_upload_settings" app:iconSpaceReserved="false">

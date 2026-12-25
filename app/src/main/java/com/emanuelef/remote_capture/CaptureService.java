@@ -842,6 +842,11 @@ public class CaptureService extends VpnService implements Runnable {
                             }
 
                             @Override
+                            public void onWaitingForHome() {
+                                noteYkaWaitingForHome(generation);
+                            }
+
+                            @Override
                             public void onSuccess(YkaAutoCaptureProcessor.Result result) {
                                 completeYkaAutoCapture(result, generation);
                             }
@@ -1474,6 +1479,12 @@ public class CaptureService extends VpnService implements Runnable {
 
         if(captureService == null)
             return;
+
+        if(captureService.finishYkaHomeWait()) {
+            // The saved result ends the service through the usual completion.
+            Log.i(TAG, "Saving the captured wardrobe without the furniture");
+            return;
+        }
 
         synchronized(captureService) {
             captureService.mStopping = true;
@@ -2330,6 +2341,28 @@ public class CaptureService extends VpnService implements Runnable {
         });
     }
 
+    private void noteYkaWaitingForHome(long generation) {
+        String diagnosticSessionId = currentYkaDiagnosticSessionId();
+        mHandler.post(() -> {
+            if(generation != mYkaAutoCaptureGeneration || mYkaCaptureCompleted)
+                return;
+            mHandler.removeCallbacks(mYkaWardrobeHint);
+            YkaDiagnosticManager.putForSession(this, diagnosticSessionId,
+                    "analysis", "waiting_for_home", true);
+            Utils.showToastLong(this, R.string.yka_auto_capture_home_message);
+            showYkaNotification(R.string.yka_auto_capture_home_title,
+                    R.string.yka_auto_capture_home_message, NotificationCompat.CATEGORY_STATUS);
+        });
+    }
+
+    /** Whether a finished result was only waiting for the furniture and is now being saved. */
+    private boolean finishYkaHomeWait() {
+        YkaAutoCaptureController controller = mYkaAutoCapture;
+        // Without the VPN the service ends at once, which would cancel the export.
+        return !mRevoked && !mYkaCaptureCompleted && controller != null
+                && controller.finishWithoutHome();
+    }
+
     private static final int PCAP_DUMP_STOP_NORMAL = 0;
     private static final int PCAP_DUMP_STOP_MAX_SIZE = 1;
     private static final int PCAP_DUMP_STOP_ERROR = 2;
@@ -2945,19 +2978,24 @@ public class CaptureService extends VpnService implements Runnable {
     }
 
     private void showYkaCaptureFailureNotification(int failureMessage) {
+        showYkaNotification(R.string.yka_auto_capture_failure_title, failureMessage,
+                NotificationCompat.CATEGORY_ERROR);
+    }
+
+    private void showYkaNotification(int title, int message, String category) {
         PendingIntent openApp = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class),
                 Utils.getIntentFlags(PendingIntent.FLAG_UPDATE_CURRENT));
         Notification notification = new NotificationCompat.Builder(this, NOTIFY_CHAN_OTHER)
                 .setSmallIcon(R.drawable.ic_logo)
                 .setColor(ContextCompat.getColor(this, R.color.colorPrimary))
-                .setContentTitle(getString(R.string.yka_auto_capture_failure_title))
-                .setContentText(getString(failureMessage))
+                .setContentTitle(getString(title))
+                .setContentText(getString(message))
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(
-                        getString(failureMessage)))
+                        getString(message)))
                 .setContentIntent(openApp)
                 .setAutoCancel(true)
-                .setCategory(NotificationCompat.CATEGORY_ERROR)
+                .setCategory(category)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .build();
         Utils.postNotification(this, NOTIFY_ID_YKA_CAPTURE_COMPLETE, notification);

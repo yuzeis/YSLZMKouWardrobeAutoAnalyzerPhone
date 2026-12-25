@@ -12,6 +12,7 @@ import androidx.preference.PreferenceManager;
 import com.emanuelef.remote_capture.CaptureService;
 import com.emanuelef.remote_capture.Log;
 import com.emanuelef.remote_capture.model.Prefs;
+import com.emanuelef.remote_capture.yka.business.YkaAccountFacts;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.pcap.PcapNgException;
@@ -50,6 +51,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     /** Maximum wait for retained chunks with no TCP payload or connection change. */
     static final long ANALYSIS_IDLE_WAIT_MS = 2_000;
     private static final long COMPLETE_STABILITY_PERIOD_MS = 1200;
+    /** While waiting for the home, the whole window is read again at most this often. */
+    private static final long HOME_ANALYSIS_WAIT_MS = 1_500;
     private static final int CAPACITY_RETRY_LIMIT = 8;
     static final int ANALYSIS_TIMEOUT_RETRY_LIMIT = 1;
     private static final long CAPACITY_RETRY_BASE_MS = 75;
@@ -70,6 +73,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
          * connection opened from now on can still produce a result.
          */
         default void onDecodableRangeExceeded() { }
+        /** The result is ready, but the furniture was asked for and has not arrived. */
+        default void onWaitingForHome() { }
         void onSuccess(YkaAutoCaptureProcessor.Result result);
         void onFailure(String reason);
     }
@@ -118,6 +123,9 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     /** Session offset just past the chunk that last opened a service connection. */
     private long mLastServiceOpenOffset;
     private boolean mRangeExceededReported;
+    /** The user wants the furniture, which the game sends only in the own home. */
+    private boolean mWaitForHome;
+    private boolean mWaitingForHomeReported;
     /** A packet on a service port has reached the analysis spool in this session. */
     private boolean mTargetDataAppended;
     // Touched only by the single coordinator thread that runs analysis passes.
@@ -140,6 +148,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                                     boolean seaTarget) throws IOException {
         mSeaTarget = seaTarget;
         mCompatibilityMode = Prefs.isYkaCompatibilityMode(
+                PreferenceManager.getDefaultSharedPreferences(context));
+        mWaitForHome = Prefs.isYkaCaptureFurniture(
                 PreferenceManager.getDefaultSharedPreferences(context));
         if(configPair == null)
             throw new IOException("verified YKA configuration/dictionary pair is unavailable");
@@ -492,13 +502,22 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                         expectedCaptureGeneration);
                 return;
             }
-            mCompleted = true;
-            listener = mListener;
-            result = mCandidateResult;
-            diagnostics = terminalDiagnosticsLocked(retainedAfterNewerData
-                    ? "retained_after_newer_input" : "stable_candidate");
+            if(waitsForHomeLocked()) {
+                // Nothing is scheduled: the next packet of the game starts an analysis.
+                listener = firstHomeWaitLocked();
+                diagnostics = null;
+            } else {
+                mCompleted = true;
+                listener = mListener;
+                result = mCandidateResult;
+                diagnostics = terminalDiagnosticsLocked(retainedAfterNewerData
+                        ? "retained_after_newer_input" : "stable_candidate");
+            }
         }
-        deliverSuccess(listener, result, stableMillis, diagnostics);
+        if(diagnostics == null)
+            deliverWaitingForHome(listener);
+        else
+            deliverSuccess(listener, result, stableMillis, diagnostics);
     }
 
     private void analyzeSnapshot(byte[] snapshot, int snapshotLength, long startedNanos,
@@ -601,6 +620,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         reportAnalysisOutcome(outcome);
         Listener listener = null;
         Listener rangeListener = null;
+        Listener homeListener = null;
         YkaAutoCaptureProcessor.Result completedResult = null;
         Map<String, Object> diagnostics = null;
         long stableMillis = 0;
@@ -685,7 +705,12 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                         mCandidateResult = selected;
                         stableMillis = elapsedMillis(mCandidateSinceNanos);
                         long remaining = COMPLETE_STABILITY_PERIOD_MS - stableMillis;
-                        if(shouldFreezeForFinalAnalysis(stableMillis,
+                        if(waitsForHomeLocked() && candidateReady(stableMillis,
+                                mCandidateConfirmations)) {
+                            homeListener = firstHomeWaitLocked();
+                            if(hasNewCaptureData)
+                                scheduleAnalysisLocked(HOME_ANALYSIS_WAIT_MS);
+                        } else if(shouldFreezeForFinalAnalysis(stableMillis,
                                 mCandidateConfirmations, hasNewCaptureData)) {
                             mFinalizingCandidate = true;
                             scheduleAnalysisLocked(0);
@@ -733,6 +758,7 @@ public final class YkaAutoCaptureController implements AutoCloseable {
         }
         if(rangeListener != null)
             deliverRangeExceeded(rangeListener);
+        deliverWaitingForHome(homeListener);
         if(listener != null)
             deliverSuccess(listener, completedResult, stableMillis, diagnostics);
     }
@@ -749,14 +775,16 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private void scheduleRetainedCandidateLocked(boolean hasNewCaptureData) {
         if(mCandidateResult == null)
             return;
-        if(shouldFreezeForFinalAnalysis(elapsedMillis(mCandidateSinceNanos),
+        boolean waitsForHome = waitsForHomeLocked();
+        if(!waitsForHome && shouldFreezeForFinalAnalysis(elapsedMillis(mCandidateSinceNanos),
                 mCandidateConfirmations, hasNewCaptureData)) {
             mFinalizingCandidate = true;
             scheduleAnalysisLocked(0);
             return;
         }
         if(hasNewCaptureData) {
-            scheduleAnalysisLocked(ANALYSIS_COALESCE_MS);
+            scheduleAnalysisLocked(waitsForHome
+                    ? HOME_ANALYSIS_WAIT_MS : ANALYSIS_COALESCE_MS);
             return;
         }
         scheduleRetainedCompletionCheckLocked();
@@ -774,6 +802,57 @@ public final class YkaAutoCaptureController implements AutoCloseable {
                 - elapsedMillis(mCandidateSinceNanos);
         scheduleCompletionCheckLocked(Math.max(COMPLETE_STABILITY_PERIOD_MS, remaining),
                 mCandidateFingerprint, mCandidateCaptureGeneration);
+    }
+
+    /** Whether a finished candidate is held back until the furniture arrives. */
+    private boolean waitsForHomeLocked() {
+        return waitsForHome(mWaitForHome, mSessionLimitReached, mCandidateResult != null,
+                mCandidateResult != null
+                        && YkaAccountFacts.hasFurniture(mCandidateResult.report));
+    }
+
+    static boolean waitsForHome(boolean wanted, boolean sessionLimitReached,
+                                boolean candidatePresent, boolean furniturePresent) {
+        return wanted && !sessionLimitReached && candidatePresent && !furniturePresent;
+    }
+
+    private Listener firstHomeWaitLocked() {
+        if(mWaitingForHomeReported)
+            return null;
+        mWaitingForHomeReported = true;
+        return mListener;
+    }
+
+    /**
+     * Ends the wait for the home and delivers the result without the furniture.
+     *
+     * @return false when no finished result was waiting, so that nothing will be delivered
+     */
+    public boolean finishWithoutHome() {
+        synchronized(mLock) {
+            if(mClosed || mCompleted || !mWaitingForHomeReported || mCandidateResult == null)
+                return false;
+            mCompleted = true;
+            if(mPendingTask != null)
+                mPendingTask.cancel(false);
+            Listener listener = mListener;
+            YkaAutoCaptureProcessor.Result result = mCandidateResult;
+            long stableMillis = elapsedMillis(mCandidateSinceNanos);
+            Map<String, Object> diagnostics = terminalDiagnosticsLocked("home_wait_ended");
+            mCoordinator.execute(() -> deliverSuccess(listener, result, stableMillis,
+                    diagnostics));
+            return true;
+        }
+    }
+
+    private void deliverWaitingForHome(Listener listener) {
+        synchronized(mCallbackLock) {
+            synchronized(mLock) {
+                if(mClosed || mCompleted || listener == null)
+                    return;
+            }
+            listener.onWaitingForHome();
+        }
     }
 
     private void finishIfLimitReachedWithoutData() {
@@ -810,8 +889,10 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     private boolean handleAnalysisError(Error error) {
         synchronized(mLock) {
             mAnalysisRunning = false;
-            clearCandidateLocked();
             boolean stopped = shouldStopForAnalysisError(error);
+            if(stopped && finishWithoutHome())
+                return true;
+            clearCandidateLocked();
             if(stopped)
                 stopLocked("automatic analysis stopped after "
                         + error.getClass().getSimpleName());
@@ -825,6 +906,10 @@ public final class YkaAutoCaptureController implements AutoCloseable {
 
     private void stopLocked(String reason, String terminalPath) {
         if(mClosed || mCompleted)
+            return;
+        // A result that was only waiting for the furniture outlives the end of the capture.
+        // Two accounts in one capture are the exception: it is not clear whose it is.
+        if(!"identity_conflict".equals(terminalPath) && finishWithoutHome())
             return;
         Map<String, Object> diagnostics = terminalDiagnosticsLocked(terminalPath);
         mCompleted = true;
@@ -1003,6 +1088,8 @@ public final class YkaAutoCaptureController implements AutoCloseable {
     }
 
     private long analysisDelayLocked() {
+        if(mWaitingForHomeReported)
+            return HOME_ANALYSIS_WAIT_MS;
         return mSpool.currentWindowBytes() >= mNextAnalysisBytes
                 ? ANALYSIS_COALESCE_MS : ANALYSIS_MAX_WAIT_MS;
     }

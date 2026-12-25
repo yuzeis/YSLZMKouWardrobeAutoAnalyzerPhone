@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.net.Uri;
 import android.os.Looper;
 import android.view.View;
+import android.widget.CheckBox;
 import android.widget.TextView;
 
 import androidx.core.content.FileProvider;
@@ -209,6 +210,57 @@ public class YkaDataExportActivityTest {
         page.pause().stop().destroy();
     }
 
+    @Test public void itemsAreCountedAndRechargeRecordsAreOnlyIncludedOnRequest()
+            throws Exception {
+        JsonObject report = report(true, 3);
+        report.add("items", JsonParser.parseString("{"
+                + "\"photo_locks\":{\"complete\":true,\"entries\":[[3948,1,0],[3949,1,0]]},"
+                + "\"avatars\":{\"complete\":true,\"entries\":[[1,0]]},"
+                + "\"avatar_frames\":{\"complete\":true,\"entries\":[]},"
+                + "\"chat_bubbles\":{\"complete\":false,\"entries\":[]},"
+                + "\"furniture\":{\"complete\":false,\"entries\":[]}}"));
+        report.add("recharge", JsonParser.parseString("{\"limits\":{\"complete\":true,"
+                + "\"entries\":[[102963,0,1]]}}"));
+        ActivityController<YkaDataExportActivity> page = open(report, List.of());
+        YkaDataExportActivity activity = page.get();
+        CheckBox box = activity.findViewById(R.id.yka_data_export_recharge);
+        Assert.assertEquals("only raw data has the records", View.GONE, box.getVisibility());
+        activity.findViewById(R.id.yka_data_export_kind_raw).performClick();
+        Assert.assertEquals(View.VISIBLE, box.getVisibility());
+        Assert.assertFalse(box.isChecked());
+        String status = status(activity);
+        Assert.assertTrue(status, status.contains(
+                "物品：动作 2 · 相框 0 · 场景 0 · 萌拍 0 · 特效 0 · 头像 1 · 头像框 0\n"));
+        Assert.assertTrue(status, status.contains("没有抓全：气泡"));
+        Assert.assertTrue(status, status.contains("家具没有抓到"));
+        Assert.assertTrue(text(activity, R.id.yka_data_export_output).contains("可爱攻势"));
+        Assert.assertFalse(text(activity, R.id.yka_data_export_output).contains("recharge"));
+
+        box.performClick();
+        Assert.assertTrue(status(activity), status(activity).contains("购买过的礼包 1 种"));
+        JsonObject raw = JsonParser.parseString(text(activity, R.id.yka_data_export_output))
+                .getAsJsonObject();
+        Assert.assertEquals(102963, raw.getAsJsonObject("recharge").getAsJsonObject("packages")
+                .getAsJsonArray("bought").get(0).getAsJsonObject().get("limit_id").getAsInt());
+        activity.findViewById(R.id.yka_data_export_copy).performClick();
+        activity.findViewById(R.id.yka_data_export_kind_miaomiao).performClick();
+        Assert.assertFalse(text(activity, R.id.yka_data_export_output).contains("recharge"));
+        page.pause().stop().destroy();
+
+        // Off again the next time, and a result of Ver1.9-beta3 says what it lacks.
+        page = open(report, List.of());
+        page.get().findViewById(R.id.yka_data_export_kind_raw).performClick();
+        Assert.assertFalse(((CheckBox)page.get().findViewById(
+                R.id.yka_data_export_recharge)).isChecked());
+        page.pause().stop().destroy();
+        page = open(report(true, 3), List.of());
+        page.get().findViewById(R.id.yka_data_export_kind_raw).performClick();
+        Assert.assertTrue(status(page.get()).contains("这份结果是旧版本保存的"));
+        Assert.assertEquals(View.GONE,
+                page.get().findViewById(R.id.yka_data_export_recharge).getVisibility());
+        page.pause().stop().destroy();
+    }
+
     @Test public void longRawDataIsShownInPartAndSharedInFull() throws Exception {
         ActivityController<YkaDataExportActivity> page = open(report(true, 4000), List.of());
         YkaDataExportActivity activity = page.get();
@@ -276,6 +328,8 @@ public class YkaDataExportActivityTest {
             String message = ((TextView)ShadowDialog.getLatestDialog()
                     .findViewById(android.R.id.message)).getText().toString();
             Assert.assertTrue(message, message.contains("正在使用的目录没有改变"));
+            Assert.assertTrue(message, message.contains(name.startsWith("not")
+                    ? "\"banners\" is missing" : "an entry of the catalog has an unexpected type"));
             ShadowDialog.getLatestDialog().dismiss();
             Assert.assertTrue(status(activity), status(activity).contains("1 期 · 2 套"));
         }

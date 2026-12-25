@@ -17,6 +17,8 @@
     <string name="yka_target_shared_uid_failure">The selected app shares an Android UID with another app. Capture will continue, but traffic from every package on that UID may be included.</string>
     <string name="yka_compatibility_mode">YKA compatibility mode</string>
     <string name="yka_compatibility_mode_summary">Fill missing values with 0, use the last successfully parsed value on conflicts; results may be incomplete.</string>
+    <string name="yka_capture_furniture">Also capture furniture (experimental)</string>
+    <string name="yka_capture_furniture_summary">After the wardrobe, capture goes on until you enter your own home in the game, and ends by itself once the furniture has arrived. Tap Stop if you do not want to wait; what was captured is saved.</string>
     <string name="yka_export_title">Import code</string>
     <string name="yka_export_source_label">Import data source</string>
     <string name="yka_export_no_source">No JSON selected</string>
@@ -56,6 +58,22 @@
     <string name="yka_data_export_report_failed">Could not read the capture report: %1$s</string>
     <string name="yka_data_export_raw_ready">Raw data (JSON): %1$d bytes\nFashions %2$d · DIY %3$d · Draw pools %4$d · Photos %5$d/%6$d · Scene locks %7$d</string>
     <string name="yka_data_export_raw_failed">Raw data generation failed: %1$s</string>
+    <string-array name="yka_data_export_item_types">
+        <item>Poses</item>
+        <item>Photo frames</item>
+        <item>Scenes</item>
+        <item>Cute shots</item>
+        <item>Effects</item>
+        <item>Avatars</item>
+        <item>Avatar frames</item>
+        <item>Chat bubbles</item>
+        <item>Furniture</item>
+    </string-array>
+    <string name="yka_data_export_items_ready">Items: %1$s</string>
+    <string name="yka_data_export_items_missing">This result was saved by an older version and has no poses, avatar frames, furniture or other items. Capture again if you need them.</string>
+    <string name="yka_data_export_no_furniture">No furniture was captured. The game sends it only after you enter your own home. Turn on “Also capture furniture” in the settings, then capture again.</string>
+    <string name="yka_data_export_recharge">Include recharge records</string>
+    <string name="yka_data_export_recharge_included">Recharge records are included, with %1$d kinds of bought packages. Before you pass this on, make sure that you want to share it.</string>
     <string name="yka_data_export_miaomiao_ready">Miaomiao data: %1$d bytes\n%2$d banners · %3$d sets · %4$d parts · %5$d complete\nDye %6$d · Qianhuan %7$d · Special pose %8$d · Backgrounds %9$d · Gallery %10$d · Deco %11$d\nRecharge records and items other than clothes are not captured and stay empty in the backup.</string>
     <string name="yka_data_export_miaomiao_failed">Miaomiao data generation failed: %1$s</string>
     <string name="yka_data_export_import_catalog">Import Miaomiao catalog</string>
@@ -153,6 +171,8 @@
     <string name="yka_auto_capture_input_lost_message">Some captured data could not be analyzed, so no import code was exported. Check available storage and start capture again. If it happens again, check the diagnostics.</string>
     <string name="yka_auto_capture_cancelled_message">Capture stopped before the result was saved, so this result was not kept. Start capture again.</string>
     <string name="yka_auto_capture_wardrobe_hint_message">Connected to the game server, but no wardrobe data has arrived yet. Open the wardrobe in the game; capture keeps running.</string>
+    <string name="yka_auto_capture_home_title">The wardrobe has been captured</string>
+    <string name="yka_auto_capture_home_message">Enter your own home in the game. Capture ends by itself once the furniture has arrived. If you do not need it, tap Stop in YKAPhone and the result is saved.</string>
     <string name="yka_auto_capture_range_exceeded_message">This game connection has produced more data than can be analyzed and no wardrobe data was found. Stop, start capture again, and open the wardrobe soon after logging in.</string>
     <string name="yka_auto_capture_identity_missing_message">The login identity frame was not captured, but it is not required to export wardrobe data. Keep capture running and re-enter the wardrobe; restart capture only if wardrobe data is still missing.</string>
     <string name="yka_auto_capture_identity_conflict_message">Multiple account identities were captured, so export stopped to prevent using the wrong account. Fully close the game, confirm that only one account is active, and try again.</string>

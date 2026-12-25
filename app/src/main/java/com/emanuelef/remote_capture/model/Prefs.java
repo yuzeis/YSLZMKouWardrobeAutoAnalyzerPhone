@@ -127,6 +127,7 @@ public class Prefs {
     public static final String PREF_FILENAME_PREFIX = "filename_prefix";
     public static final String PREF_YKA_SOUND_ENABLED = "yka_sound_enabled";
     public static final String PREF_YKA_COMPATIBILITY_MODE = "yka_compatibility_mode";
+    public static final String PREF_YKA_CAPTURE_FURNITURE = "yka_capture_furniture";
 
     public enum DumpMode {
         NONE,
@@ -343,6 +344,8 @@ public class Prefs {
     public static boolean isIgnoredMitmVersion(SharedPreferences p, String v) { return p.getString(PREF_IGNORED_MITM_VERSION, "").equals(v); }
     public static String getApiKey(SharedPreferences p)         { return(p.getString(PREF_API_KEY, "")); }
     public static String getFilenamePrefix(SharedPreferences p)     { return(p.getString(PREF_FILENAME_PREFIX, "PCAPdroid_")); }
+    /** Keep an automatic capture running after the wardrobe until the own home was entered. */
+    public static boolean isYkaCaptureFurniture(SharedPreferences p) { return p.getBoolean(PREF_YKA_CAPTURE_FURNITURE, false); }
     public static boolean isYkaSoundEnabled(SharedPreferences p) { return p.getBoolean(PREF_YKA_SOUND_ENABLED, true); }
     public static boolean isYkaCompatibilityMode(SharedPreferences p) {
         return p.getBoolean(PREF_YKA_COMPATIBILITY_MODE, true);
