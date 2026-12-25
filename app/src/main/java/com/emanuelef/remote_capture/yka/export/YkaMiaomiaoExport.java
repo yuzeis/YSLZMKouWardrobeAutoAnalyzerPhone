@@ -171,6 +171,14 @@ public final class YkaMiaomiaoExport {
                         ticked.add(name);
                 }
             }
+            // A few web sets contain a part the legacy piece labels missed (pp31 / 蜜谋心动).
+            // Fill those missing names from the game ID table so completion follows the web part list.
+            for(String part : webParts) {
+                if(ticked.contains(part) || names.contains(part))
+                    continue;
+                if(nameOwned(part, nameToIds, recs))
+                    ticked.add(part);
+            }
             boolean full = !webParts.isEmpty() && ticked.size() == webParts.size();
             int status = poolStatus(pool, owned, recs, full);
 
@@ -214,6 +222,64 @@ public final class YkaMiaomiaoExport {
             }
         }
 
+        // The 4-star companion sets have no separate lottery pool in the pool catalog,
+        // but the web page keeps them under their parent banner. Their ownership is
+        // still fully determined by fashion IDs in the raw document.
+        JsonObject extraSets = object(web, "extraSets");
+        for(Map.Entry<String, JsonElement> entry : extraSets.entrySet()) {
+            if(!entry.getValue().isJsonObject())
+                continue;
+            JsonObject meta = entry.getValue().getAsJsonObject();
+            String sid = entry.getKey();
+            String gid = string(meta, "gid");
+            if(gid == null || longValue(meta.get("star"), 0) > 4)
+                continue;
+            JsonObject banner = objectOrNull(webBanners, gid);
+            JsonObject sets = banner == null ? null : objectOrNull(banner, "sets");
+            JsonArray partsArray = sets == null ? null : arrayOrNull(sets, sid);
+            if(partsArray == null)
+                continue;
+            List<String> parts = stringList(partsArray);
+            if(parts.isEmpty())
+                continue;
+            List<String> ticked = new ArrayList<>();
+            List<String> dye = new ArrayList<>();
+            List<String> qh = new ArrayList<>();
+            for(String part : parts) {
+                JsonArray ids = arrayOrNull(nameToIds, part);
+                if(ids == null)
+                    continue;
+                List<Long> matched = new ArrayList<>();
+                for(JsonElement idElement : ids) {
+                    long fid = longValue(idElement, Long.MIN_VALUE);
+                    if(fid != Long.MIN_VALUE && recs.containsKey(fid))
+                        matched.add(fid);
+                }
+                if(matched.isEmpty())
+                    continue;
+                ticked.add(part);
+                if(anyEvolution(matched, recs, 1) && !dye.contains(part))
+                    dye.add(part);
+                if(anyEvolution(matched, recs, 2) && !qh.contains(part))
+                    qh.add(part);
+            }
+            if(ticked.isEmpty())
+                continue;
+            for(String name : qh)
+                if(!dye.contains(name)) dye.add(name);
+            boolean full = ticked.size() == parts.size();
+            JsonObject record = recordFor(records, gid);
+            JsonObject recordSets = record.getAsJsonObject("sets");
+            if(recordSets.has(sid))
+                continue;
+            recordSets.add(sid, setObject(full, false, ticked, dye, qh));
+            statSets++;
+            statParts += ticked.size();
+            statDone += full ? 1 : 0;
+            statDye += dye.isEmpty() ? 0 : 1;
+            statQh += qh.isEmpty() ? 0 : 1;
+        }
+
         List<String> bg = new ArrayList<>();
         for(JsonElement element : array(catalog, "pools")) {
             if(!element.isJsonObject())
@@ -235,6 +301,13 @@ public final class YkaMiaomiaoExport {
             String webId = key == null ? null : string(object(web, "bg"), key);
             if(webId != null && !bg.contains(webId))
                 bg.add(webId);
+        }
+        JsonObject extraBg = object(web, "extraBg");
+        for(Map.Entry<String, JsonElement> entry : extraBg.entrySet()) {
+            long lockId = longValue(entry.getValue(), Long.MIN_VALUE);
+            if(lockId != Long.MIN_VALUE && shotIds.contains(lockId)
+                    && !bg.contains(entry.getKey()))
+                bg.add(entry.getKey());
         }
 
         List<String> frHit = new ArrayList<>();

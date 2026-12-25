@@ -106,6 +106,62 @@ public class YkaMiaomiaoExportTest {
         Assert.assertEquals(2, result.galFx);
     }
 
+    @Test public void fillsWebPartMissingFromLegacyPieceLabels() {
+        String pool = "{\"pools\":[{\"key\":\"pp\",\"lottery_pool_id\":31,"
+                + "\"mapping_confidence\":\"verified\",\"main_fashion_ids\":[101],"
+                + "\"main_requirement\":\"any\",\"piece_mapping_confidence\":\"verified_complete\","
+                + "\"piece_count\":1,\"piece_marks\":[{\"slot_index\":0,\"fashion_ids\":[101]}]}]}";
+        String web = "{\"pools\":{\"pp\":{\"gid\":\"g1\",\"sid\":\"s1\","
+                + "\"names\":[\"A\"],\"mainSlots\":[0]}},"
+                + "\"banners\":{\"g1\":{\"sets\":{\"s1\":[\"A\",\"B\"]},\"mainDeco\":[]}},"
+                + "\"fashionIdsByName\":{\"A\":[101],\"B\":[102]},"
+                + "\"account\":{\"id\":\"yka_phone\",\"name\":\"YKAPhone 抓包\"}}";
+        JsonObject raw = JsonParser.parseString("{\"wardrobe\":{\"fashions\":["
+                + "{\"fashion_id\":101,\"owned\":true},"
+                + "{\"fashion_id\":102,\"owned\":true}]}}").getAsJsonObject();
+        YkaMiaomiaoExport.Result result = YkaMiaomiaoExport.convert(raw, pool, web, 0);
+        Assert.assertEquals(1, result.done);
+        Assert.assertEquals(2, result.parts);
+        JsonObject set = JsonParser.parseString(result.json).getAsJsonObject()
+                .getAsJsonArray("accts").get(0).getAsJsonObject()
+                .getAsJsonObject("records").getAsJsonObject("g1")
+                .getAsJsonObject("sets").getAsJsonObject("s1");
+        Assert.assertTrue(set.get("done").getAsBoolean());
+        Assert.assertEquals("[\"A\",\"B\"]", set.get("parts").toString());
+    }
+
+    @Test public void exportsUnmappedFourStarSetAndExtraBackground() {
+        String pool = "{\"pools\":[{\"key\":\"bgk\",\"shot_src_ids\":[900]}]}";
+        String web = "{\"pools\":{},\"banners\":{\"g1\":{\"sets\":{"
+                + "\"s2\":[\"C\",\"D\"]},\"mainDeco\":[]}},"
+                + "\"extraSets\":{\"s2\":{\"gid\":\"g1\",\"star\":4}},"
+                + "\"fashionIdsByName\":{\"C\":[103],\"D\":[104]},"
+                + "\"extraBg\":{\"bg2\":901},"
+                + "\"bg\":{\"bgk\":\"bg1\"},"
+                + "\"account\":{\"id\":\"yka_phone\",\"name\":\"YKAPhone 抓包\"}}";
+        JsonObject raw = JsonParser.parseString("{\"wardrobe\":{\"fashions\":["
+                + "{\"fashion_id\":103,\"owned\":true,\"evolution\":1},"
+                + "{\"fashion_id\":104,\"owned\":true,\"evolution\":2}]},"
+                + "\"shot_src\":{\"owned_lock_ids\":[900,901]}}").getAsJsonObject();
+        YkaMiaomiaoExport.Result result = YkaMiaomiaoExport.convert(raw, pool, web, 0);
+        Assert.assertEquals(1, result.sets);
+        Assert.assertEquals(2, result.parts);
+        Assert.assertEquals(1, result.done);
+        Assert.assertEquals(0, result.tz);
+        Assert.assertEquals(1, result.dye);
+        Assert.assertEquals(1, result.qh);
+        Assert.assertEquals(2, result.bg);
+        JsonObject account = JsonParser.parseString(result.json).getAsJsonObject()
+                .getAsJsonArray("accts").get(0).getAsJsonObject();
+        Assert.assertEquals("[\"bg1\",\"bg2\"]", account.get("bg").toString());
+        JsonObject set = account.getAsJsonObject("records").getAsJsonObject("g1")
+                .getAsJsonObject("sets").getAsJsonObject("s2");
+        Assert.assertTrue(set.get("done").getAsBoolean());
+        Assert.assertEquals("[\"C\",\"D\"]", set.get("parts").toString());
+        Assert.assertEquals("[\"C\",\"D\"]", set.get("dye").toString());
+        Assert.assertEquals("[\"D\"]", set.get("qh").toString());
+    }
+
     @Test public void rejectsMissingInputs() {
         Assert.assertThrows(IllegalArgumentException.class,
                 () -> YkaMiaomiaoExport.convert(null, POOL_CATALOG, WEB_CATALOG, 0));
