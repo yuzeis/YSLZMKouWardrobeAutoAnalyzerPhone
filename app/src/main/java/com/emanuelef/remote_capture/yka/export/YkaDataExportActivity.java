@@ -321,8 +321,6 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         mLoaded = true;
         boolean rawOk = !loaded.raw.isEmpty();
         boolean lizhiOk = !loaded.canonical.isEmpty();
-        findViewById(R.id.yka_data_export_kind_miaomiao).setVisibility(
-                hasReport ? View.VISIBLE : View.GONE);
         setKindButtonState(rawOk, lizhiOk, hasReport);
         if(!isKindAvailable(mSelectedKind)) {
             if(lizhiOk) mSelectedKind = KIND_LIZHI;

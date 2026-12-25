@@ -11,6 +11,7 @@ import androidx.core.content.FileProvider;
 import androidx.test.core.app.ApplicationProvider;
 
 import com.emanuelef.remote_capture.R;
+import com.emanuelef.remote_capture.yka.capture.YkaAutoCaptureStore;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -245,6 +246,51 @@ public class YkaDataExportActivityTest {
         } finally {
             Assert.assertTrue(directory.delete());
         }
+    }
+
+    /** The files serve the check on a device too; the result was saved from made-up rows. */
+    @Test public void savedResultAndCatalogFilesGiveTheFiguresOfTheDeviceCheck()
+            throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        Files.write(new File(context.getFilesDir(), "yka-auto-result.json").toPath(),
+                resource("saved-result-ver1.9/yka-auto-result.json"));
+        YkaAutoCaptureStore.VerifiedArtifacts result =
+                YkaAutoCaptureStore.readVerifiedArtifacts(context);
+        JsonObject report = YkaAutoCaptureStore.readReportFor(context, result.canonicalJson);
+        ActivityController<YkaDataExportActivity> page = open(report, result.warnings);
+        YkaDataExportActivity activity = page.get();
+        activity.findViewById(R.id.yka_data_export_kind_miaomiao).performClick();
+        Assert.assertTrue(status(activity), status(activity).contains(
+                "2 期 · 3 套 · 22 部件 · 2 齐套\n"
+                        + "扩色 0 · 千幻 0 · 特姿 0 · 背景 3 · 图鉴 0 · 分解物 1"));
+
+        pick(activity, text(resource("miaomiao-catalog/one-banner.json")));
+        await(activity, () -> status(activity).contains("正在使用导入的目录（2026-01-02）"));
+        Assert.assertTrue(status(activity), status(activity).contains(
+                "1 期 · 2 套 · 17 部件 · 2 齐套\n"
+                        + "扩色 0 · 千幻 0 · 特姿 0 · 背景 1 · 图鉴 0 · 分解物 1"));
+        for(String name : List.of("not-a-catalog.json", "fails-in-conversion.json")) {
+            pick(activity, text(resource("miaomiao-catalog/" + name)));
+            await(activity, () -> ShadowDialog.getLatestDialog() != null
+                    && ShadowDialog.getLatestDialog().isShowing());
+            String message = ((TextView)ShadowDialog.getLatestDialog()
+                    .findViewById(android.R.id.message)).getText().toString();
+            Assert.assertTrue(message, message.contains("正在使用的目录没有改变"));
+            ShadowDialog.getLatestDialog().dismiss();
+            Assert.assertTrue(status(activity), status(activity).contains("1 期 · 2 套"));
+        }
+        page.pause().stop().destroy();
+    }
+
+    private static byte[] resource(String name) throws Exception {
+        try(java.io.InputStream input = YkaDataExportActivityTest.class
+                .getResourceAsStream("/yka/" + name)) {
+            return input.readAllBytes();
+        }
+    }
+
+    private static String text(byte[] utf8) {
+        return new String(utf8, StandardCharsets.UTF_8);
     }
 
     private static String customCatalog(String extra, String gallery) {
