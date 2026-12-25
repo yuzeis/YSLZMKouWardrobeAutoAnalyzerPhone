@@ -62,6 +62,12 @@
     <string name="yka_data_export_replace_catalog">Replace Miaomiao catalog</string>
     <string name="yka_data_export_miaomiao_catalog_needed">No Miaomiao catalog has been imported yet. Tap “Import Miaomiao catalog” above and choose a JSON catalog file.</string>
     <string name="yka_data_export_catalog_failed">Miaomiao catalog import failed</string>
+    <string name="yka_data_export_catalog_failed_message">This file cannot be used as a Miaomiao catalog. The catalog in use has not changed.\nReason: %1$s</string>
+    <string name="yka_data_export_catalog_reset">Use bundled catalog</string>
+    <string name="yka_data_export_catalog_imported">Using the imported catalog (%1$s).</string>
+    <string name="yka_data_export_catalog_bundled">Using the bundled catalog (%1$s).</string>
+    <string name="yka_data_export_catalog_no_date">no date</string>
+    <string name="yka_data_export_catalog_newer">The catalog bundled with the app is newer (%1$s). Tap “Use bundled catalog” to switch back.</string>
     <string name="yka_data_export_lizhi_json_only">Lizhi import code: JSON %1$d bytes (C2 Base64 unavailable)</string>
     <string name="yka_data_export_copied">Current content copied</string>
     <string name="yka_data_export_choose_first">There is no export content to copy</string>

@@ -62,6 +62,12 @@
     <string name="yka_data_export_replace_catalog">更换喵喵目录</string>
     <string name="yka_data_export_miaomiao_catalog_needed">还没有导入喵喵目录。点上方「导入喵喵目录」选择 JSON 目录文件。</string>
     <string name="yka_data_export_catalog_failed">喵喵目录导入失败</string>
+    <string name="yka_data_export_catalog_failed_message">这个文件不能用作喵喵目录，正在使用的目录没有改变。\n原因：%1$s</string>
+    <string name="yka_data_export_catalog_reset">恢复内置目录</string>
+    <string name="yka_data_export_catalog_imported">正在使用导入的目录（%1$s）。</string>
+    <string name="yka_data_export_catalog_bundled">正在使用内置目录（%1$s）。</string>
+    <string name="yka_data_export_catalog_no_date">没有写日期</string>
+    <string name="yka_data_export_catalog_newer">应用内置的目录更新（%1$s），可以点「恢复内置目录」换回来。</string>
     <string name="yka_data_export_lizhi_json_only">荔枝导入码：JSON %1$d 字节（C2 Base64 暂不可用）</string>
     <string name="yka_data_export_copied">已复制当前内容</string>
     <string name="yka_data_export_choose_first">当前没有可复制的导出内容</string>

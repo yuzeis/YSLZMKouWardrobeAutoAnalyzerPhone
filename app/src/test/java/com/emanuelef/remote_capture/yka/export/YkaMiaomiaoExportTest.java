@@ -197,18 +197,14 @@ public class YkaMiaomiaoExportTest {
 
     @Test public void validatesAUserSuppliedCatalog() {
         YkaMiaomiaoExport.validateCatalog(WEB_CATALOG);
-        Assert.assertThrows(IllegalArgumentException.class,
-                () -> YkaMiaomiaoExport.validateCatalog(""));
-        Assert.assertThrows(IllegalArgumentException.class,
-                () -> YkaMiaomiaoExport.validateCatalog("{"));
-        Assert.assertThrows(IllegalArgumentException.class,
-                () -> YkaMiaomiaoExport.validateCatalog("[]"));
-        Assert.assertThrows(IllegalArgumentException.class,
-                () -> YkaMiaomiaoExport.validateCatalog("{\"pools\":{},\"banners\":{},"
-                        + "\"fashionIdsByName\":{}}"));
-        Assert.assertThrows(IllegalArgumentException.class,
-                () -> YkaMiaomiaoExport.validateCatalog("{\"pools\":{},\"banners\":{},"
-                        + "\"fashionIdsByName\":{},\"account\":{\"id\":\"1\"}}"));
+        YkaMiaomiaoExport.validateCatalog("\uFEFF" + WEB_CATALOG);
+        String fields = "\"pools\":{},\"fashionIdsByName\":{}";
+        for(String bad : new String[]{"", "{", "[]", "{" + fields + "}",
+                "{" + fields + ",\"banners\":{\"g1\":{}}}",
+                "{" + fields + ",\"banners\":{\"g1\":{}},\"account\":{\"id\":\"1\"}}",
+                "{" + fields + ",\"banners\":{},\"account\":{\"id\":\"1\",\"name\":\"a\"}}"})
+            Assert.assertThrows(bad, IllegalArgumentException.class,
+                    () -> YkaMiaomiaoExport.validateCatalog(bad));
     }
 
     private static JsonObject rawFixture() {

@@ -32,9 +32,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -81,10 +78,6 @@ public final class YkaDataExportActivity extends AppCompatActivity {
     private static final int MAX_QR_UTF8_BYTES = 2800;
     // Raw data can reach hundreds of kilobytes on one line, too much for a text view to lay out.
     static final int MAX_PREVIEW_CHARS = 20_000;
-    private static final String WEB_CATALOG_ASSET = "yka/YKAWebExportCatalog.json";
-    private static final int MAX_WEB_CATALOG_BYTES = 4 * 1024 * 1024;
-    private static final String WEB_CATALOG_DIR = "yka";
-    private static final String WEB_CATALOG_FILE = "miaomiao_catalog.json";
     private static final Gson GSON = new GsonBuilder()
             .serializeNulls().disableHtmlEscaping().create();
 
@@ -97,6 +90,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
     private MaterialButtonToggleGroup mKindGroup;
     private MaterialButtonToggleGroup mFormatGroup;
     private MaterialButton mCatalogButton;
+    private MaterialButton mCatalogResetButton;
     private TextView mSource;
     private TextView mStatus;
     private TextView mOutput;
@@ -171,6 +165,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         mKindGroup = findViewById(R.id.yka_data_export_kind);
         mFormatGroup = findViewById(R.id.yka_data_export_format);
         mCatalogButton = findViewById(R.id.yka_data_export_catalog);
+        mCatalogResetButton = findViewById(R.id.yka_data_export_catalog_reset);
         if(savedInstanceState != null) {
             mSelectedKind = savedInstanceState.getString(STATE_KIND, KIND_LIZHI);
             mSelectedSub = savedInstanceState.getString(STATE_SUB, SUB_JSON);
@@ -208,6 +203,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
                 startActivity(new Intent(this, YkaExportActivity.class)));
         mCatalogButton.setOnClickListener(view -> mPickWebCatalog.launch(
                 new String[]{"*/*"}));
+        mCatalogResetButton.setOnClickListener(view -> restoreBundledCatalog());
 
         setKindButtonState(false, false, false);
         setActionsEnabled(false);
@@ -287,21 +283,18 @@ public final class YkaDataExportActivity extends AppCompatActivity {
                     loaded.rawShots = shot == null ? 0 : shot.size();
                     loaded.incomplete = YkaRawExport.incompleteSections(raw);
                     try {
-                        String webCatalog = readWebCatalog();
-                        if(webCatalog == null) {
+                        YkaMiaomiaoCatalog catalog = YkaMiaomiaoCatalog.load(this);
+                        if(catalog == null) {
                             loaded.miaomiaoNeedsCatalog = true;
                         } else {
-                            // Only game IDs are looked up here, so the current pool catalog serves
-                            // a result whose own configuration is no longer kept.
-                            YkaConfigDictionaryPairStore.Snapshot pools = pair != null ? pair
-                                    : YkaConfigDictionaryPairStore.open(this).snapshot();
-                            String poolCatalog = pools == null ? null
-                                    : pools.config().poolCatalogJson();
-                            if(poolCatalog == null || poolCatalog.isBlank())
-                                throw new IOException("matching pool catalog is unavailable");
-                            YkaMiaomiaoExport.validateCatalog(webCatalog);
-                            YkaMiaomiaoExport.Result result = YkaMiaomiaoExport.convert(
-                                    raw, poolCatalog, webCatalog, System.currentTimeMillis());
+                            loaded.catalogImported = catalog.imported;
+                            loaded.catalogDate = catalog.date;
+                            if(catalog.imported) {
+                                YkaMiaomiaoCatalog bundled = YkaMiaomiaoCatalog.bundled(this);
+                                loaded.bundledCatalogDate = bundled == null ? null : bundled.date;
+                            }
+                            YkaMiaomiaoExport.Result result = convertMiaomiao(
+                                    raw, pair, catalog.json);
                             loaded.miaomiao = result.json;
                             loaded.miaomiaoStats = result;
                             loaded.miaomiaoBytes =
@@ -328,20 +321,13 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         mLoaded = true;
         boolean rawOk = !loaded.raw.isEmpty();
         boolean lizhiOk = !loaded.canonical.isEmpty();
-        boolean miaomiaoOk = !loaded.miaomiao.isEmpty();
-        boolean hasCatalog = webCatalogFile().isFile();
         findViewById(R.id.yka_data_export_kind_miaomiao).setVisibility(
                 hasReport ? View.VISIBLE : View.GONE);
-        mCatalogButton.setVisibility(hasReport ? View.VISIBLE : View.GONE);
-        mCatalogButton.setEnabled(true);
-        mCatalogButton.setText(hasCatalog
-                ? R.string.yka_data_export_replace_catalog
-                : R.string.yka_data_export_import_catalog);
-        setKindButtonState(rawOk, lizhiOk, miaomiaoOk || hasReport);
+        setKindButtonState(rawOk, lizhiOk, hasReport);
         if(!isKindAvailable(mSelectedKind)) {
             if(lizhiOk) mSelectedKind = KIND_LIZHI;
             else if(rawOk) mSelectedKind = KIND_RAW;
-            else if(miaomiaoOk) mSelectedKind = KIND_MIAOMIAO;
+            else if(hasReport) mSelectedKind = KIND_MIAOMIAO;
         }
         if(!hasReport) {
             mSelectedKind = KIND_LIZHI;
@@ -362,6 +348,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         boolean isLizhi = KIND_LIZHI.equals(mSelectedKind);
         mFormatGroup.setVisibility(isLizhi
                 ? android.view.View.VISIBLE : android.view.View.GONE);
+        showCatalogButtons();
         String text = selectedOutput();
         mOutput.setText(preview(text));
         mStatus.setText(statusForSelected());
@@ -427,11 +414,12 @@ public final class YkaDataExportActivity extends AppCompatActivity {
                     mData.rawError == null ? "unavailable" : mData.rawError);
         }
         if(KIND_MIAOMIAO.equals(mSelectedKind)) {
+            String catalog = catalogStatus();
             if(mData.miaomiaoStats != null && !mData.miaomiao.isEmpty()) {
                 YkaMiaomiaoExport.Result r = mData.miaomiaoStats;
                 return getString(R.string.yka_data_export_miaomiao_ready, mData.miaomiaoBytes,
                         r.banners, r.sets, r.parts, r.done, r.dye, r.qh, r.tz, r.bg,
-                        r.gal, r.deco) + reportErrorSuffix();
+                        r.gal, r.deco) + catalog + reportErrorSuffix();
             }
             if(mData.miaomiaoNeedsCatalog && mData.miaomiaoError == null) {
                 return getString(R.string.yka_data_export_miaomiao_catalog_needed)
@@ -439,7 +427,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
             }
             return getString(R.string.yka_data_export_miaomiao_failed,
                     mData.miaomiaoError == null ? "unavailable" : mData.miaomiaoError)
-                    + reportErrorSuffix();
+                    + catalog + reportErrorSuffix();
         }
         String text;
         if(mData.canonical.isEmpty()) {
@@ -659,7 +647,8 @@ public final class YkaDataExportActivity extends AppCompatActivity {
 
     private boolean isKindAvailable(String kind) {
         if(KIND_RAW.equals(kind)) return !mData.raw.isEmpty();
-        if(KIND_MIAOMIAO.equals(kind)) return !mData.miaomiao.isEmpty();
+        // Without output the tab still says why, and offers to change the catalog.
+        if(KIND_MIAOMIAO.equals(kind)) return mData.hasReportHint;
         return !mData.canonical.isEmpty();
     }
 
@@ -719,44 +708,70 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         }
     }
 
-    private File webCatalogFile() {
-        return new File(new File(getFilesDir(), WEB_CATALOG_DIR), WEB_CATALOG_FILE);
+    private YkaMiaomiaoExport.Result convertMiaomiao(JsonObject raw,
+            @Nullable YkaConfigDictionaryPairStore.Snapshot pair, String catalog)
+            throws IOException {
+        // Only game IDs are looked up here, so the current pool catalog serves
+        // a result whose own configuration is no longer kept.
+        YkaConfigDictionaryPairStore.Snapshot pools = pair != null ? pair
+                : YkaConfigDictionaryPairStore.open(this).snapshot();
+        String poolCatalog = pools == null ? null : pools.config().poolCatalogJson();
+        if(poolCatalog == null || poolCatalog.isBlank())
+            throw new IOException("matching pool catalog is unavailable");
+        YkaMiaomiaoExport.validateCatalog(catalog);
+        return YkaMiaomiaoExport.convert(raw, poolCatalog, catalog, System.currentTimeMillis());
     }
 
-    @Nullable
-    private String readWebCatalog() throws IOException {
-        File file = webCatalogFile();
-        if(file.isFile()) {
-            try(InputStream stream = new FileInputStream(file)) {
-                return decodeUtf8(readBounded(stream, MAX_WEB_CATALOG_BYTES));
-            }
-        }
-        return hasAsset(WEB_CATALOG_ASSET) ? readAsset(WEB_CATALOG_ASSET) : null;
+    private void showCatalogButtons() {
+        boolean miaomiao = KIND_MIAOMIAO.equals(mSelectedKind);
+        boolean imported = YkaMiaomiaoCatalog.isImported(this);
+        mCatalogButton.setVisibility(miaomiao ? View.VISIBLE : View.GONE);
+        mCatalogButton.setEnabled(true);
+        mCatalogButton.setText(imported ? R.string.yka_data_export_replace_catalog
+                : R.string.yka_data_export_import_catalog);
+        mCatalogResetButton.setVisibility(miaomiao && imported ? View.VISIBLE : View.GONE);
+        mCatalogResetButton.setEnabled(true);
+    }
+
+    /** Says which catalog is in use, because an imported one also hides a newer bundled one. */
+    private String catalogStatus() {
+        if(mData.miaomiaoNeedsCatalog)
+            return "";
+        String date = mData.catalogDate.isEmpty()
+                ? getString(R.string.yka_data_export_catalog_no_date) : mData.catalogDate;
+        String text = "\n" + getString(mData.catalogImported
+                ? R.string.yka_data_export_catalog_imported
+                : R.string.yka_data_export_catalog_bundled, date);
+        if(mData.catalogImported && !mData.catalogDate.isEmpty()
+                && mData.bundledCatalogDate != null
+                && mData.bundledCatalogDate.compareTo(mData.catalogDate) > 0)
+            text += "\n" + getString(R.string.yka_data_export_catalog_newer,
+                    mData.bundledCatalogDate);
+        return text;
     }
 
     private void onCatalogPicked(@Nullable Uri uri) {
         if(uri == null)
             return;
-        mCatalogButton.setEnabled(false);
-        mStatus.setText(R.string.yka_data_export_processing);
+        beginCatalogChange();
+        // Empty when the page was recreated behind the file picker and is still loading.
+        final String raw = mData.raw;
         mWorker.execute(() -> {
             try {
-                String catalog = readText(uri, MAX_WEB_CATALOG_BYTES);
-                YkaMiaomiaoExport.validateCatalog(catalog);
-                storeWebCatalog(catalog);
-                postToUi(() -> {
-                    if(isFinishing() || isDestroyed()) return;
-                    mSelectedKind = KIND_MIAOMIAO;
-                    loadInBackground();
-                });
+                String catalog = readText(uri, YkaMiaomiaoCatalog.MAX_BYTES);
+                // A file that cannot be converted with must not replace one that can.
+                convertMiaomiao(raw.isEmpty() ? new JsonObject()
+                        : JsonParser.parseString(raw).getAsJsonObject(),
+                        catalogPair(getIntent()), catalog);
+                YkaMiaomiaoCatalog.store(this, catalog);
+                postToUi(this::reloadMiaomiao);
             } catch(Exception error) {
                 postToUi(() -> {
-                    if(isFinishing() || isDestroyed()) return;
-                    mCatalogButton.setEnabled(true);
-                    mStatus.setText(statusForSelected());
+                    showSelected();
                     new AlertDialog.Builder(this)
                             .setTitle(R.string.yka_data_export_catalog_failed)
-                            .setMessage(safeMessage(error))
+                            .setMessage(getString(R.string.yka_data_export_catalog_failed_message,
+                                    safeMessage(error)))
                             .setPositiveButton(R.string.ok, null)
                             .show();
                 });
@@ -764,39 +779,24 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         });
     }
 
-    private void storeWebCatalog(String catalog) throws IOException {
-        File file = webCatalogFile();
-        File dir = file.getParentFile();
-        if(dir == null || (!dir.isDirectory() && !dir.mkdirs()))
-            throw new IOException("无法创建喵喵目录文件夹");
-        File tmp = new File(dir, file.getName() + ".tmp");
-        byte[] data = catalog.getBytes(StandardCharsets.UTF_8);
-        try(FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(data);
-        }
-        if(file.exists() && !file.delete())
-            throw new IOException("无法替换旧的喵喵目录");
-        if(!tmp.renameTo(file)) {
-            try(FileOutputStream out = new FileOutputStream(file)) {
-                out.write(data);
-            }
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-        }
+    private void restoreBundledCatalog() {
+        beginCatalogChange();
+        mWorker.execute(() -> {
+            YkaMiaomiaoCatalog.forget(this);
+            postToUi(this::reloadMiaomiao);
+        });
     }
 
-    private boolean hasAsset(String path) {
-        try(InputStream ignored = getAssets().open(path)) {
-            return true;
-        } catch(IOException missing) {
-            return false;
-        }
+    private void beginCatalogChange() {
+        mCatalogButton.setEnabled(false);
+        mCatalogResetButton.setEnabled(false);
+        setActionsEnabled(false);
+        mStatus.setText(R.string.yka_data_export_processing);
     }
 
-    private String readAsset(String path) throws IOException {
-        try(InputStream stream = getAssets().open(path)) {
-            return decodeUtf8(readBounded(stream, MAX_WEB_CATALOG_BYTES));
-        }
+    private void reloadMiaomiao() {
+        mSelectedKind = KIND_MIAOMIAO;
+        loadInBackground();
     }
 
     private static byte[] readBounded(InputStream input, int limit) throws IOException {
@@ -843,6 +843,10 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         int miaomiaoBytes;
         YkaMiaomiaoExport.Result miaomiaoStats;
         boolean miaomiaoNeedsCatalog;
+        boolean catalogImported;
+        String catalogDate = "";
+        /** Null without a bundled catalog. */
+        String bundledCatalogDate;
         String reportError;
         boolean hasReportHint;
     }

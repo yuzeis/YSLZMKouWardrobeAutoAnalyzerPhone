@@ -17,17 +17,17 @@ The export screen (opened from a successful auto capture result or from
   pool catalog. The set names and numbers of the bundled catalog come from that
   page and are included with the consent of its author. Recharge records and
   items other than clothes are not captured, so they stay empty in the backup.
-  A runtime catalog can override the bundled one: the export page shows a
-  **Import Miaomiao catalog** button below the tabs, next to Lizhi and
-  Miaomiao. Choosing a JSON file validates it, copies it to the app-private
-  path `files/yka/miaomiao_catalog.json`, and regenerates the Miaomiao output;
-  the button then becomes **Replace Miaomiao catalog**. This also lets other
-  tools use the format by generating a compatible catalog, without rebuilding
-  the APK. Imported catalogs are limited to 4 MiB and must contain object
-  values for `pools`, `banners` and `fashionIdsByName`, plus non-empty
-  `account.id` and `account.name`. Clearing app data removes the imported
-  catalog and falls back to the bundled one. If neither catalog exists, the
-  Miaomiao tab stays visible so that a catalog can be imported.
+  **Import Miaomiao catalog** on that tab picks another catalog of the same
+  format, from any tool, without rebuilding the APK. The file may have at most
+  4 MiB and must contain the objects `pools`, `banners` (not empty) and
+  `fashionIdsByName`, plus `account.id` and `account.name`; `generated_at`
+  (`YYYY-MM-DD`) is optional and shown on the page. The app converts the current
+  result with it first and only then stores it as
+  `files/yka/miaomiao_catalog.json`, so a file that does not work leaves the
+  catalog in use alone. An imported catalog stays in use after an app update;
+  the page says so when the bundled one is newer, and **Use bundled catalog**
+  switches back. The numbered pools come from the verified pool catalog, so a
+  pool that is missing there does not appear with another web catalog either.
 
 The page shows at most the first 20,000 characters; copying, saving and sharing
 always use the full text. When a snapshot is incomplete, the status names the
