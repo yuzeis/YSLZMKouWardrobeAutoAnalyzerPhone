@@ -73,8 +73,10 @@
     <string name="yka_data_export_items_missing">This result was saved by an older version and has no poses, avatar frames, furniture or other items. Capture again if you need them.</string>
     <string name="yka_data_export_no_furniture">No furniture was captured. The game sends it only after you enter your own home. Turn on “Also capture furniture” in the settings, then capture again.</string>
     <string name="yka_data_export_recharge">Include recharge records</string>
+    <string name="yka_data_export_miaomiao_recharge">Miaomiao backup also includes recharge records</string>
     <string name="yka_data_export_recharge_included">Recharge records are included, with %1$d kinds of bought packages. Before you pass this on, make sure that you want to share it.</string>
-    <string name="yka_data_export_miaomiao_ready">Miaomiao data: %1$d bytes\n%2$d banners · %3$d sets · %4$d parts · %5$d complete\nDye %6$d · Qianhuan %7$d · Special pose %8$d · Backgrounds %9$d · Gallery %10$d · Deco %11$d\nRecharge records and items other than clothes are not captured and stay empty in the backup.</string>
+    <string name="yka_data_export_miaomiao_recharge_included">Recharge records are included: %1$d web recharge entries were recognised. Older entries that the game did not send stay empty. Before you pass this on, make sure that you want to share it.</string>
+    <string name="yka_data_export_miaomiao_ready">Miaomiao data: %1$d bytes\n%2$d banners · %3$d sets · %4$d parts · %5$d complete\nDye %6$d · Qianhuan %7$d · Special pose %8$d · Backgrounds %9$d · Gallery %10$d · Deco %11$d</string>
     <string name="yka_data_export_miaomiao_failed">Miaomiao data generation failed: %1$s</string>
     <string name="yka_data_export_import_catalog">Import Miaomiao catalog</string>
     <string name="yka_data_export_replace_catalog">Replace Miaomiao catalog</string>

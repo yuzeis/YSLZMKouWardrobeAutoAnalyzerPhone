@@ -38,6 +38,10 @@ public final class YkaMiaomiaoExport {
             .serializeNulls().disableHtmlEscaping().create();
     private static final Set<String> VERIFIED = new HashSet<>(java.util.Arrays.asList(
             "verified", "high", "manual_confirmed"));
+    /** Same order as the raw document's items section. */
+    private static final String[] ITEM_TYPES = {
+            "poses", "photo_frames", "scenes", "cute_shots", "effects",
+            "avatars", "avatar_frames", "chat_bubbles", "furniture" };
 
     private YkaMiaomiaoExport() { }
 
@@ -86,6 +90,27 @@ public final class YkaMiaomiaoExport {
         if(requireCatalogObject(web, "banners").size() == 0)
             throw new IllegalArgumentException("\"banners\" is empty");
         requireCatalogObject(web, "fashionIdsByName");
+        // Added after the first catalog format: older catalogs simply do not have them.
+        if(web.has("decoIds")) {
+            JsonObject decoIds = requireCatalogObject(web, "decoIds");
+            for(Map.Entry<String, JsonElement> entry : decoIds.entrySet()) {
+                if(!entry.getValue().isJsonPrimitive()
+                        || !entry.getValue().getAsJsonPrimitive().isNumber())
+                    throw new IllegalArgumentException(
+                            "\"decoIds." + entry.getKey() + "\" is not a number");
+            }
+        }
+        if(web.has("rcIds")) {
+            JsonObject rcIds = requireCatalogObject(web, "rcIds");
+            for(Map.Entry<String, JsonElement> entry : rcIds.entrySet()) {
+                JsonElement value = entry.getValue();
+                if(value == null || !value.isJsonObject()
+                        || string(value.getAsJsonObject(), "kind") == null
+                        || !hasNumber(value.getAsJsonObject(), "id"))
+                    throw new IllegalArgumentException(
+                            "\"rcIds." + entry.getKey() + "\" has no kind and numeric id");
+            }
+        }
         JsonObject account = requireCatalogObject(web, "account");
         String id = string(account, "id");
         if(id == null || id.isBlank())
@@ -139,6 +164,7 @@ public final class YkaMiaomiaoExport {
         Set<Long> shotIds = new HashSet<>();
         for(JsonElement element : array(object(raw, "shot_src"), "owned_lock_ids"))
             shotIds.add(longValue(element, Long.MIN_VALUE));
+        Set<String> ownedItems = ownedItems(raw);
 
         JsonObject catalog = JsonParser.parseString(poolCatalogJson).getAsJsonObject();
         JsonObject web = JsonParser.parseString(webCatalogJson).getAsJsonObject();
@@ -376,22 +402,26 @@ public final class YkaMiaomiaoExport {
                 ok = false;
                 break;
             }
-            if(ok)
-                frHit.add(string(suit, "id"));
+            if(ok) {
+                String frId = string(suit, "id");
+                if(frId != null) frHit.add(frId);
+            }
         }
         List<String> fxHit = new ArrayList<>();
         for(JsonElement element : array(web, "fx")) {
             if(!element.isJsonObject())
                 continue;
             JsonObject item = element.getAsJsonObject();
-            if(nameOwned(string(item, "name"), nameToIds, recs))
-                fxHit.add(string(item, "id"));
+            String fxId = string(item, "id");
+            if(fxId != null && nameOwned(string(item, "name"), nameToIds, recs))
+                fxHit.add(fxId);
         }
         TreeSet<String> galSet = new TreeSet<>();
-        for(String id : frHit) if(id != null) galSet.add(id);
-        for(String id : fxHit) if(id != null) galSet.add(id);
+        for(String id : frHit) galSet.add(id);
+        for(String id : fxHit) galSet.add(id);
 
         int decoCount = 0, decoDyeCount = 0, decoQhCount = 0;
+        JsonObject decoIds = object(web, "decoIds");
         for(Map.Entry<String, JsonElement> bannerEntry : webBanners.entrySet()) {
             if(!bannerEntry.getValue().isJsonObject())
                 continue;
@@ -406,8 +436,24 @@ public final class YkaMiaomiaoExport {
                 if(name == null || id == null)
                     continue;
                 JsonArray ids = arrayOrNull(nameToIds, name);
-                if(ids == null)
+                if(ids == null) {
+                    // Non-clothing deco (poses, frames, scenes, bubbles, furniture...).
+                    // The web name carries the item type; the catalog maps its web id
+                    // to the game item id. Raw items only list what is owned, so a
+                    // missing entry proves nothing when the section is incomplete.
+                    long itemId = longValue(decoIds.get(id), Long.MIN_VALUE);
+                    String itemType = decoItemType(name);
+                    if(itemId == Long.MIN_VALUE || itemType == null
+                            || !ownedItems.contains(itemType + ":" + itemId))
+                        continue;
+                    JsonObject record = recordFor(records, gid);
+                    JsonArray decoArray = record.getAsJsonArray("deco");
+                    if(!containsString(decoArray, id)) {
+                        decoArray.add(id);
+                        decoCount++;
+                    }
                     continue;
+                }
                 List<Long> matched = new ArrayList<>();
                 for(JsonElement idElement : ids) {
                     long fid = longValue(idElement, Long.MIN_VALUE);
@@ -453,9 +499,10 @@ public final class YkaMiaomiaoExport {
         JsonArray bgArray = new JsonArray();
         for(String id : bg) bgArray.add(id);
         account.add("bg", bgArray);
-        account.add("rc", new JsonArray());
-        account.add("fc", new JsonArray());
-        account.add("fx", new JsonArray());
+        List<String> rcHit = rechargeHits(raw, web);
+        account.add("rc", strings(rcHit));
+        account.add("fc", strings(frHit));
+        account.add("fx", strings(fxHit));
         JsonArray galArray = new JsonArray();
         for(String id : galSet) galArray.add(id);
         account.add("gal", galArray);
@@ -469,11 +516,113 @@ public final class YkaMiaomiaoExport {
         backup.add("accts", accounts);
         backup.addProperty("cur", string(object(web, "account"), "id"));
         backup.add("alias", new JsonObject());
-        int rechargeCount = 0;
         return new Result(GSON.toJson(backup), records.size(), pullsBanners, statSets,
                 statParts, statDone, statDye, statQh, statTz, bg.size(), galSet.size(),
                 frHit.size(), fxHit.size(), decoCount, decoDyeCount, decoQhCount,
-                rechargeCount);
+                rcHit.size());
+    }
+
+    /**
+     * Web recharge entries that the raw recharge section positively confirms. The game
+     * only sends current periods and open passes, and does not send the 6-yuan dresses at
+     * all; anything not confirmed stays out instead of being guessed from the wardrobe.
+     */
+    private static List<String> rechargeHits(JsonObject raw, JsonObject web) {
+        List<String> hits = new ArrayList<>();
+        JsonObject rcIds = objectOrNull(web, "rcIds");
+        JsonObject recharge = objectOrNull(raw, "recharge");
+        if(rcIds == null || recharge == null)
+            return hits;
+        Set<Long> packages = new HashSet<>();
+        for(JsonElement element : array(object(recharge, "packages"), "bought")) {
+            if(!element.isJsonObject())
+                continue;
+            long id = longValue(element.getAsJsonObject().get("limit_id"), Long.MIN_VALUE);
+            if(id != Long.MIN_VALUE) packages.add(id);
+        }
+        Set<Long> timedTiers = new HashSet<>();
+        JsonObject timed = objectOrNull(recharge, "timed");
+        if(timed != null) {
+            for(JsonElement element : array(timed, "tiers")) {
+                if(!element.isJsonObject())
+                    continue;
+                JsonObject tier = element.getAsJsonObject();
+                long id = longValue(tier.get("id"), Long.MIN_VALUE);
+                if(id != Long.MIN_VALUE && bool(tier, "reached"))
+                    timedTiers.add(id);
+            }
+        }
+        Set<Long> festivals = new HashSet<>();
+        for(JsonElement element : array(object(recharge, "festival"), "reached")) {
+            if(!element.isJsonObject())
+                continue;
+            long id = longValue(element.getAsJsonObject().get("achievement_id"),
+                    Long.MIN_VALUE);
+            if(id != Long.MIN_VALUE) festivals.add(id);
+        }
+        Set<Long> passes = new HashSet<>();
+        for(JsonElement element : array(recharge, "passes")) {
+            if(!element.isJsonObject())
+                continue;
+            JsonObject pass = element.getAsJsonObject();
+            long id = longValue(pass.get("reward_type"), Long.MIN_VALUE);
+            if(id != Long.MIN_VALUE && bool(pass, "paid")) passes.add(id);
+        }
+        for(Map.Entry<String, JsonElement> entry : rcIds.entrySet()) {
+            if(!entry.getValue().isJsonObject())
+                continue;
+            JsonObject mapping = entry.getValue().getAsJsonObject();
+            String kind = string(mapping, "kind");
+            long id = longValue(mapping.get("id"), Long.MIN_VALUE);
+            if(kind == null || id == Long.MIN_VALUE)
+                continue;
+            boolean owned;
+            if("package".equals(kind)) owned = packages.contains(id);
+            else if("timed_tier".equals(kind)) owned = timedTiers.contains(id);
+            else if("festival".equals(kind)) owned = festivals.contains(id);
+            else if("pass".equals(kind)) owned = passes.contains(id);
+            else owned = false;
+            if(owned) hits.add(entry.getKey());
+        }
+        return hits;
+    }
+
+    private static Set<String> ownedItems(JsonObject raw) {
+        Set<String> out = new HashSet<>();
+        JsonObject items = objectOrNull(raw, "items");
+        if(items == null)
+            return out;
+        for(String type : ITEM_TYPES) {
+            JsonObject section = objectOrNull(items, type);
+            if(section == null)
+                continue;
+            for(JsonElement element : array(section, "owned")) {
+                if(!element.isJsonObject())
+                    continue;
+                long id = longValue(element.getAsJsonObject().get("id"), Long.MIN_VALUE);
+                if(id != Long.MIN_VALUE) out.add(type + ":" + id);
+            }
+        }
+        return out;
+    }
+
+    /** The web puts its deco type before the middle dot, in its own display names. */
+    private static String decoItemType(String name) {
+        int dot = name.indexOf('·');
+        if(dot <= 0)
+            return null;
+        switch(name.substring(0, dot)) {
+            case "动作": return "poses";
+            case "相框": return "photo_frames";
+            case "场景": return "scenes";
+            case "萌拍": return "cute_shots";
+            case "特效": return "effects";
+            case "头像": return "avatars";
+            case "头像框": return "avatar_frames";
+            case "气泡": return "chat_bubbles";
+            case "家具": return "furniture";
+            default: return null;
+        }
     }
 
     private static JsonObject setObject(boolean done, boolean tz, List<String> parts,

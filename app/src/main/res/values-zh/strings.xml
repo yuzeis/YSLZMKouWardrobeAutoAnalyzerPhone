@@ -73,8 +73,10 @@
     <string name="yka_data_export_items_missing">这份结果是旧版本保存的，没有动作、头像框、家具等物品。需要时请重新抓包。</string>
     <string name="yka_data_export_no_furniture">家具没有抓到。游戏在进入自己的家园后才会发送家具，请先在设置里打开「同时抓取家具」，再重新抓包。</string>
     <string name="yka_data_export_recharge">包含充值记录</string>
+    <string name="yka_data_export_miaomiao_recharge">喵喵备份也包含充值记录</string>
     <string name="yka_data_export_recharge_included">已包含充值记录，其中有购买过的礼包 %1$d 种。发给别人前，请确认你愿意公开这些内容。</string>
-    <string name="yka_data_export_miaomiao_ready">喵喵数据：%1$d 字节\n%2$d 期 · %3$d 套 · %4$d 部件 · %5$d 齐套\n扩色 %6$d · 千幻 %7$d · 特姿 %8$d · 背景 %9$d · 图鉴 %10$d · 分解物 %11$d\n充值记录和非服装分解物没有抓取，备份里是空的。</string>
+    <string name="yka_data_export_miaomiao_recharge_included">已包含充值记录：识别出 %1$d 条网页充值档位。游戏没有发送的旧档位会留空；发给别人前，请确认你愿意公开这些内容。</string>
+    <string name="yka_data_export_miaomiao_ready">喵喵数据：%1$d 字节\n%2$d 期 · %3$d 套 · %4$d 部件 · %5$d 齐套\n扩色 %6$d · 千幻 %7$d · 特姿 %8$d · 背景 %9$d · 图鉴 %10$d · 分解物 %11$d</string>
     <string name="yka_data_export_miaomiao_failed">喵喵数据生成失败：%1$s</string>
     <string name="yka_data_export_import_catalog">导入喵喵目录</string>
     <string name="yka_data_export_replace_catalog">更换喵喵目录</string>

@@ -72,8 +72,8 @@ public class YkaMiaomiaoExportTest {
         JsonObject account = accounts.get(0).getAsJsonObject();
         Assert.assertEquals("yka_phone", account.get("id").getAsString());
         Assert.assertEquals(0, account.get("rc").getAsJsonArray().size());
-        Assert.assertEquals(0, account.get("fc").getAsJsonArray().size());
-        Assert.assertEquals(0, account.get("fx").getAsJsonArray().size());
+        Assert.assertEquals("[\"fr2\"]", account.get("fc").toString());
+        Assert.assertEquals("[\"fx1\",\"fx2\"]", account.get("fx").toString());
         Assert.assertEquals("[\"bg1\"]", account.get("bg").toString());
         Assert.assertEquals("[\"fr2\",\"fx1\",\"fx2\"]", account.get("gal").toString());
 
@@ -186,6 +186,68 @@ public class YkaMiaomiaoExportTest {
         Assert.assertEquals("[\"D\"]", set.get("qh").toString());
     }
 
+    @Test public void fillsRechargeAndNonClothingDecoOnlyFromConfirmedFacts() {
+        String web = "{"
+                + "\"pools\":{},\"fashionIdsByName\":{},"
+                + "\"banners\":{\"g1\":{\"sets\":{},\"mainDeco\":["
+                + "{\"id\":\"g1d0\",\"n\":\"动作·可爱攻势\"},"
+                + "{\"id\":\"g1d1\",\"n\":\"头像框·兰玉\"},"
+                + "{\"id\":\"g1d2\",\"n\":\"家具·小桌\"},"
+                + "{\"id\":\"g1d3\",\"n\":\"动作·没有的\"},"
+                + "{\"id\":\"g1d4\",\"n\":\"气泡·没抓全\"}]}},"
+                + "\"decoIds\":{\"g1d0\":3948,\"g1d1\":3,\"g1d2\":1787,"
+                + "\"g1d3\":9999,\"g1d4\":4000},"
+                + "\"rcIds\":{"
+                + "\"rc001\":{\"kind\":\"timed_tier\",\"id\":91679},"
+                + "\"rc002\":{\"kind\":\"timed_tier\",\"id\":91680},"
+                + "\"rc013\":{\"kind\":\"festival\",\"id\":2481},"
+                + "\"rc031\":{\"kind\":\"package\",\"id\":83504},"
+                + "\"rc032\":{\"kind\":\"package\",\"id\":999},"
+                + "\"rc083\":{\"kind\":\"pass\",\"id\":443},"
+                + "\"rc087\":{\"kind\":\"pass\",\"id\":608},"
+                + "\"rc109\":{\"kind\":\"pass\",\"id\":612},"
+                + "\"rc027\":{\"kind\":\"timed_tier\",\"id\":9999}},"
+                + "\"account\":{\"id\":\"yka_phone\",\"name\":\"YKAPhone 抓包\"}}";
+        YkaMiaomiaoExport.validateCatalog(web);
+        JsonObject raw = JsonParser.parseString("{"
+                + "\"wardrobe\":{\"fashions\":[]},"
+                + "\"items\":{"
+                + "\"poses\":{\"complete\":true,\"owned\":[{\"id\":3948,\"name\":\"可爱攻势\"}]},"
+                + "\"avatar_frames\":{\"complete\":true,\"owned\":[{\"id\":3}]},"
+                + "\"furniture\":{\"complete\":false,\"owned\":[{\"id\":1787,\"count\":1,\"placed\":0}]},"
+                + "\"chat_bubbles\":{\"complete\":false,\"owned\":[]}},"
+                + "\"recharge\":{"
+                + "\"packages\":{\"complete\":true,\"bought\":[{\"limit_id\":83504,\"count\":1}]},"
+                + "\"timed\":{\"activity_id\":91676,\"points\":100,\"tiers\":["
+                + "{\"tier\":1,\"id\":91679,\"points_needed\":1,\"reached\":true},"
+                + "{\"tier\":2,\"id\":91680,\"points_needed\":120,\"reached\":false}]},"
+                + "\"festival\":{\"complete\":false,\"reached\":[{\"achievement_id\":2481}]},"
+                + "\"passes\":[{\"reward_type\":443,\"paid\":true},"
+                + "{\"reward_type\":608,\"paid\":null},{\"reward_type\":612,\"paid\":false}]}"
+                + "}").getAsJsonObject();
+        YkaMiaomiaoExport.Result result = YkaMiaomiaoExport.convert(raw, "{\"pools\":[]}", web, 0);
+        Assert.assertEquals(3, result.deco);
+        Assert.assertEquals(0, result.decoDye);
+        Assert.assertEquals(0, result.decoQh);
+        Assert.assertEquals(4, result.recharge);
+        JsonObject account = JsonParser.parseString(result.json).getAsJsonObject()
+                .getAsJsonArray("accts").get(0).getAsJsonObject();
+        Assert.assertEquals("[\"rc001\",\"rc013\",\"rc031\",\"rc083\"]",
+                account.get("rc").toString());
+        JsonArray deco = account.getAsJsonObject("records").getAsJsonObject("g1")
+                .getAsJsonArray("deco");
+        Assert.assertEquals("[\"g1d0\",\"g1d1\",\"g1d2\"]", deco.toString());
+
+        // Without the consent-gated recharge section the backup stays empty there.
+        raw.remove("recharge");
+        YkaMiaomiaoExport.Result without = YkaMiaomiaoExport.convert(raw, "{\"pools\":[]}", web, 0);
+        Assert.assertEquals(0, without.recharge);
+        Assert.assertEquals("[]", JsonParser.parseString(without.json).getAsJsonObject()
+                .getAsJsonArray("accts").get(0).getAsJsonObject().get("rc").toString());
+        // Non-clothing deco only needs raw items, not recharge.
+        Assert.assertEquals(3, without.deco);
+    }
+
     @Test public void rejectsMissingInputs() {
         Assert.assertThrows(IllegalArgumentException.class,
                 () -> YkaMiaomiaoExport.convert(null, POOL_CATALOG, WEB_CATALOG, 0));
@@ -202,9 +264,17 @@ public class YkaMiaomiaoExportTest {
         for(String bad : new String[]{"", "{", "[]", "{" + fields + "}",
                 "{" + fields + ",\"banners\":{\"g1\":{}}}",
                 "{" + fields + ",\"banners\":{\"g1\":{}},\"account\":{\"id\":\"1\"}}",
-                "{" + fields + ",\"banners\":{},\"account\":{\"id\":\"1\",\"name\":\"a\"}}"})
+                "{" + fields + ",\"banners\":{},\"account\":{\"id\":\"1\",\"name\":\"a\"}}",
+                "{" + fields + ",\"banners\":{\"g1\":{}},\"account\":{\"id\":\"1\",\"name\":\"a\"},"
+                        + "\"decoIds\":{\"g1d0\":\"3948\"}}",
+                "{" + fields + ",\"banners\":{\"g1\":{}},\"account\":{\"id\":\"1\",\"name\":\"a\"},"
+                        + "\"rcIds\":{\"rc1\":{\"kind\":\"package\"}}}"})
             Assert.assertThrows(bad, IllegalArgumentException.class,
                     () -> YkaMiaomiaoExport.validateCatalog(bad));
+        YkaMiaomiaoExport.validateCatalog("{" + fields
+                + ",\"banners\":{\"g1\":{}},\"account\":{\"id\":\"1\",\"name\":\"a\"},"
+                + "\"decoIds\":{\"g1d0\":3948},"
+                + "\"rcIds\":{\"rc1\":{\"kind\":\"package\",\"id\":83504}}}");
     }
 
     private static JsonObject rawFixture() {

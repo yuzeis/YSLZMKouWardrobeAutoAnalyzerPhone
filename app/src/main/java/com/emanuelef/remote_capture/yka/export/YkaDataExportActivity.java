@@ -92,6 +92,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
     private MaterialButtonToggleGroup mKindGroup;
     private MaterialButtonToggleGroup mFormatGroup;
     private MaterialCheckBox mRechargeBox;
+    private MaterialCheckBox mMiaomiaoRechargeBox;
     private MaterialButton mCatalogButton;
     private MaterialButton mCatalogResetButton;
     private TextView mSource;
@@ -168,6 +169,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         mKindGroup = findViewById(R.id.yka_data_export_kind);
         mFormatGroup = findViewById(R.id.yka_data_export_format);
         mRechargeBox = findViewById(R.id.yka_data_export_recharge);
+        mMiaomiaoRechargeBox = findViewById(R.id.yka_data_export_miaomiao_recharge);
         mCatalogButton = findViewById(R.id.yka_data_export_catalog);
         mCatalogResetButton = findViewById(R.id.yka_data_export_catalog_reset);
         if(savedInstanceState != null) {
@@ -195,6 +197,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         });
         // Off again whenever the page opens: sharing one's purchases is a choice of the moment.
         mRechargeBox.setOnCheckedChangeListener((box, checked) -> showSelected());
+        mMiaomiaoRechargeBox.setOnCheckedChangeListener((box, checked) -> showSelected());
         findViewById(R.id.yka_data_export_copy).setOnClickListener(view -> copyOutput());
         findViewById(R.id.yka_data_export_save).setOnClickListener(view -> {
             if(requireOutput()) {
@@ -319,6 +322,16 @@ public final class YkaDataExportActivity extends AppCompatActivity {
                             loaded.miaomiaoStats = result;
                             loaded.miaomiaoBytes =
                                     result.json.getBytes(StandardCharsets.UTF_8).length;
+                            if(!loaded.rawWithRecharge.isEmpty()) {
+                                JsonObject withRecharge = JsonParser.parseString(
+                                        loaded.rawWithRecharge).getAsJsonObject();
+                                YkaMiaomiaoExport.Result with =
+                                        convertMiaomiao(withRecharge, pair, catalog.json);
+                                loaded.miaomiaoWithRecharge = with.json;
+                                loaded.miaomiaoWithRechargeStats = with;
+                                loaded.miaomiaoWithRechargeBytes =
+                                        with.json.getBytes(StandardCharsets.UTF_8).length;
+                            }
                         }
                     } catch(Exception error) {
                         loaded.miaomiaoError = safeMessage(error);
@@ -368,6 +381,8 @@ public final class YkaDataExportActivity extends AppCompatActivity {
                 ? android.view.View.VISIBLE : android.view.View.GONE);
         mRechargeBox.setVisibility(KIND_RAW.equals(mSelectedKind)
                 && !mData.rawWithRecharge.isEmpty() ? View.VISIBLE : View.GONE);
+        mMiaomiaoRechargeBox.setVisibility(KIND_MIAOMIAO.equals(mSelectedKind)
+                && !mData.miaomiaoWithRecharge.isEmpty() ? View.VISIBLE : View.GONE);
         showCatalogButtons();
         String text = selectedOutput();
         mOutput.setText(preview(text));
@@ -437,10 +452,19 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         if(KIND_MIAOMIAO.equals(mSelectedKind)) {
             String catalog = catalogStatus();
             if(mData.miaomiaoStats != null && !mData.miaomiao.isEmpty()) {
-                YkaMiaomiaoExport.Result r = mData.miaomiaoStats;
-                return getString(R.string.yka_data_export_miaomiao_ready, mData.miaomiaoBytes,
+                boolean withRecharge = mMiaomiaoRechargeBox.isChecked()
+                        && mData.miaomiaoWithRechargeStats != null;
+                YkaMiaomiaoExport.Result r = withRecharge
+                        ? mData.miaomiaoWithRechargeStats : mData.miaomiaoStats;
+                int bytes = withRecharge
+                        ? mData.miaomiaoWithRechargeBytes : mData.miaomiaoBytes;
+                String text = getString(R.string.yka_data_export_miaomiao_ready, bytes,
                         r.banners, r.sets, r.parts, r.done, r.dye, r.qh, r.tz, r.bg,
-                        r.gal, r.deco) + catalog + reportErrorSuffix();
+                        r.gal, r.deco);
+                if(withRecharge)
+                    text += "\n" + getString(
+                            R.string.yka_data_export_miaomiao_recharge_included, r.recharge);
+                return text + catalog + reportErrorSuffix();
             }
             if(mData.miaomiaoNeedsCatalog && mData.miaomiaoError == null) {
                 return getString(R.string.yka_data_export_miaomiao_catalog_needed)
@@ -516,10 +540,15 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         if(KIND_RAW.equals(mSelectedKind))
             return rawOutput();
         if(KIND_MIAOMIAO.equals(mSelectedKind))
-            return mData.miaomiao;
+            return miaomiaoOutput();
         if(SUB_C2.equals(effectiveSub()))
             return mData.c2;
         return mData.canonical;
+    }
+
+    private String miaomiaoOutput() {
+        return mMiaomiaoRechargeBox.isChecked() && !mData.miaomiaoWithRecharge.isEmpty()
+                ? mData.miaomiaoWithRecharge : mData.miaomiao;
     }
 
     private String rawOutput() {
@@ -589,7 +618,7 @@ public final class YkaDataExportActivity extends AppCompatActivity {
 
     private String outputFor(String kind, String sub) {
         if(KIND_RAW.equals(kind)) return rawOutput();
-        if(KIND_MIAOMIAO.equals(kind)) return mData.miaomiao;
+        if(KIND_MIAOMIAO.equals(kind)) return miaomiaoOutput();
         if(SUB_C2.equals(sub) && !mData.c2.isEmpty()) return mData.c2;
         return mData.canonical;
     }
@@ -918,6 +947,9 @@ public final class YkaDataExportActivity extends AppCompatActivity {
         String miaomiaoError;
         int miaomiaoBytes;
         YkaMiaomiaoExport.Result miaomiaoStats;
+        String miaomiaoWithRecharge = "";
+        int miaomiaoWithRechargeBytes;
+        YkaMiaomiaoExport.Result miaomiaoWithRechargeStats;
         boolean miaomiaoNeedsCatalog;
         boolean catalogImported;
         String catalogDate = "";

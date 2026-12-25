@@ -15,13 +15,18 @@ The export screen (opened from a successful auto capture result or from
   (`yslz-handbook` v2). It is computed from the raw document with the bundled
   catalog `app/src/main/assets/yka/YKAWebExportCatalog.json` and the verified
   pool catalog. The set names and numbers of the bundled catalog come from that
-  page and are included with the consent of its author. Recharge records and
-  items other than clothes are not captured, so they stay empty in the backup.
+  page and are included with the consent of its author. Item ownership comes
+  from the raw document's `items`, and recharge entries are written only when
+  **Miaomiao backup also includes recharge records** is ticked there. Entries
+  that the game did not send (old cumulative recharge events, closed passes and
+  the 6-yuan dresses) stay out instead of being guessed.
   **Import Miaomiao catalog** on that tab picks another catalog of the same
   format, from any tool, without rebuilding the APK. The file may have at most
   4 MiB and must contain the objects `pools`, `banners` (not empty) and
   `fashionIdsByName`, plus `account.id` and `account.name`; `generated_at`
-  (`YYYY-MM-DD`) is optional and shown on the page. The app converts the current
+  (`YYYY-MM-DD`) is optional and shown on the page. The optional objects
+  `decoIds` and `rcIds` connect web item IDs to game IDs; catalogs without
+  them still convert clothes, sets and backgrounds. The app converts the current
   result with it first and only then stores it as
   `files/yka/miaomiao_catalog.json`, so a file that does not work leaves the
   catalog in use alone. An imported catalog stays in use after an app update;
@@ -172,3 +177,25 @@ their own numbering or status codes in the raw layer.
 `extraSets` lists the 4-star sets that have no pool of their own; `extraBg` maps
 further backgrounds of the page to a scene lock ID. Dyeing (evolution 1) and
 Qianhuan (evolution 2) are reported per part in every set.
+
+`decoIds` maps a web deco ID (`g63d0` and so on) to the game ID of a non-clothing
+deco item. The type comes from the prefix of its name in `mainDeco` (`动作` →
+`poses`, `相框` → `photo_frames`, `场景` → `scenes`, `萌拍` → `cute_shots`,
+`特效` → `effects`, `头像` → `avatars`, `头像框` → `avatar_frames`, `气泡` →
+`chat_bubbles`, `家具` → `furniture`); the item is owned only when that ID is
+listed under `items.<type>.owned`. Two web names differ from the game table:
+`头像框·梦园飞鸢` maps to game ID 20 (`梦园飞鸢[动态]`), and `动作·心动讯号2`
+maps to game ID 123409 (the newer of two game poses named `心动讯号`).
+
+`rcIds` maps a web recharge ID (`rc001`…) to `{"kind", "id"}`:
+`package` uses a package `limit_id` from `recharge.packages.bought`;
+`timed_tier` uses a tier `id` from `recharge.timed.tiers` with `reached=true`;
+`festival` uses an `achievement_id` from `recharge.festival.reached`; `pass`
+uses a pass `reward_type` with `paid=true`. `fc` is the list of matched free
+suits (`fr`) and `fx` the list of matched free items (`fx`); `gal` is their
+sorted union. `rc` contains the confirmed `rcIds` entries in catalog order.
+The bundled catalog maps 71 of the 115 web recharge entries: all 39 18-yuan
+packages, 24 current-type cumulative tiers, 5 festival events and 3 open
+passes. The other 44 stay empty: 1 old cumulative event (`rc027`), 14 6-yuan
+dresses (no game record), and 29 closed passes from before the seasons in the
+game table.

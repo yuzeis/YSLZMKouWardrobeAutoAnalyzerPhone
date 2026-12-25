@@ -220,13 +220,18 @@ public class YkaDataExportActivityTest {
                 + "\"chat_bubbles\":{\"complete\":false,\"entries\":[]},"
                 + "\"furniture\":{\"complete\":false,\"entries\":[]}}"));
         report.add("recharge", JsonParser.parseString("{\"limits\":{\"complete\":true,"
-                + "\"entries\":[[102963,0,1]]}}"));
+                + "\"entries\":[[83504,0,1]]}}"));
         ActivityController<YkaDataExportActivity> page = open(report, List.of());
         YkaDataExportActivity activity = page.get();
         CheckBox box = activity.findViewById(R.id.yka_data_export_recharge);
-        Assert.assertEquals("only raw data has the records", View.GONE, box.getVisibility());
+        CheckBox miaoBox = activity.findViewById(
+                R.id.yka_data_export_miaomiao_recharge);
+        Assert.assertEquals("raw data has its own recharge option", View.GONE,
+                box.getVisibility());
+        Assert.assertEquals(View.GONE, miaoBox.getVisibility());
         activity.findViewById(R.id.yka_data_export_kind_raw).performClick();
         Assert.assertEquals(View.VISIBLE, box.getVisibility());
+        Assert.assertEquals(View.GONE, miaoBox.getVisibility());
         Assert.assertFalse(box.isChecked());
         String status = status(activity);
         Assert.assertTrue(status, status.contains(
@@ -240,24 +245,46 @@ public class YkaDataExportActivityTest {
         Assert.assertTrue(status(activity), status(activity).contains("购买过的礼包 1 种"));
         JsonObject raw = JsonParser.parseString(text(activity, R.id.yka_data_export_output))
                 .getAsJsonObject();
-        Assert.assertEquals(102963, raw.getAsJsonObject("recharge").getAsJsonObject("packages")
+        Assert.assertEquals(83504, raw.getAsJsonObject("recharge").getAsJsonObject("packages")
                 .getAsJsonArray("bought").get(0).getAsJsonObject().get("limit_id").getAsInt());
         activity.findViewById(R.id.yka_data_export_copy).performClick();
         activity.findViewById(R.id.yka_data_export_kind_miaomiao).performClick();
+        Assert.assertEquals(View.GONE, box.getVisibility());
+        Assert.assertEquals(View.VISIBLE, miaoBox.getVisibility());
+        Assert.assertFalse(miaoBox.isChecked());
+        Assert.assertFalse(text(activity, R.id.yka_data_export_output).contains("recharge"));
+        Assert.assertFalse(status(activity).contains("已包含充值记录"));
+        JsonObject miaoOff = JsonParser.parseString(
+                text(activity, R.id.yka_data_export_output)).getAsJsonObject()
+                .getAsJsonArray("accts").get(0).getAsJsonObject();
+        Assert.assertEquals("[]", miaoOff.get("rc").toString());
+
+        miaoBox.performClick();
+        Assert.assertTrue(status(activity), status(activity).contains(
+                "已包含充值记录：识别出 1 条网页充值档位"));
+        JsonObject miaoOn = JsonParser.parseString(
+                text(activity, R.id.yka_data_export_output)).getAsJsonObject()
+                .getAsJsonArray("accts").get(0).getAsJsonObject();
+        Assert.assertEquals("[\"rc031\"]", miaoOn.get("rc").toString());
         Assert.assertFalse(text(activity, R.id.yka_data_export_output).contains("recharge"));
         page.pause().stop().destroy();
 
-        // Off again the next time, and a result of Ver1.9-beta3 says what it lacks.
+        // Off again the next time on both tabs, and a result of Ver1.9-beta3 says what it lacks.
         page = open(report, List.of());
         page.get().findViewById(R.id.yka_data_export_kind_raw).performClick();
         Assert.assertFalse(((CheckBox)page.get().findViewById(
                 R.id.yka_data_export_recharge)).isChecked());
+        page.get().findViewById(R.id.yka_data_export_kind_miaomiao).performClick();
+        Assert.assertFalse(((CheckBox)page.get().findViewById(
+                R.id.yka_data_export_miaomiao_recharge)).isChecked());
         page.pause().stop().destroy();
         page = open(report(true, 3), List.of());
         page.get().findViewById(R.id.yka_data_export_kind_raw).performClick();
         Assert.assertTrue(status(page.get()).contains("这份结果是旧版本保存的"));
         Assert.assertEquals(View.GONE,
                 page.get().findViewById(R.id.yka_data_export_recharge).getVisibility());
+        Assert.assertEquals(View.GONE,
+                page.get().findViewById(R.id.yka_data_export_miaomiao_recharge).getVisibility());
         page.pause().stop().destroy();
     }
 
