@@ -5,12 +5,14 @@
  */
 package com.emanuelef.remote_capture.yka.pipeline;
 
+import com.emanuelef.remote_capture.yka.business.YkaAccountFacts;
 import com.emanuelef.remote_capture.yka.business.YkaBusiness;
 import com.emanuelef.remote_capture.yka.business.YkaContentResolver;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
 import com.emanuelef.remote_capture.yka.pcap.PcapCapture;
 import com.emanuelef.remote_capture.yka.pcap.PcapNgException;
 import com.emanuelef.remote_capture.yka.pcap.PcapNgReader;
+import com.emanuelef.remote_capture.yka.pcap.PcapPacket;
 import com.emanuelef.remote_capture.yka.pcap.YkaTcpFlow;
 import com.emanuelef.remote_capture.yka.pcap.YkaTcpReassembler;
 import com.emanuelef.remote_capture.yka.profile.YkaCompatibilityProfile;
@@ -122,6 +124,8 @@ public final class YkaCaptureAnalyzer {
         private final int captureLength;
         private final String captureSha256;
         private final int packetCount;
+        /** Time of the newest packet, or 0 when the file has no usable time. */
+        private final long lastPacketSeconds;
         private final List<String> packetErrors;
         private final int packetErrorTotalCount;
         private final List<YkaTcpFlow> observedFlows;
@@ -148,6 +152,7 @@ public final class YkaCaptureAnalyzer {
 
         private PreparedCapture(int captureLength,
                                  String captureSha256, int packetCount,
+                                 long lastPacketSeconds,
                                  List<String> packetErrors,
                                  int packetErrorTotalCount,
                                  List<YkaTcpFlow> observedFlows,
@@ -155,6 +160,7 @@ public final class YkaCaptureAnalyzer {
             this.captureLength = captureLength;
             this.captureSha256 = captureSha256;
             this.packetCount = packetCount;
+            this.lastPacketSeconds = lastPacketSeconds;
             this.packetErrors = Collections.unmodifiableList(
                     new ArrayList<>(packetErrors));
             this.packetErrorTotalCount = packetErrorTotalCount;
@@ -388,8 +394,16 @@ public final class YkaCaptureAnalyzer {
         checkCancelled();
         return new PreparedCapture(captureLength,
                 captureSha(pcapng, captureLength, precomputedCaptureSha256),
-                capture.packets.size(), capture.packetErrors(),
+                capture.packets.size(), lastPacketSeconds(capture), capture.packetErrors(),
                 capture.packetErrorTotalCount(), observedFlows, servicePorts, seaTarget);
+    }
+
+    private static long lastPacketSeconds(PcapCapture capture) {
+        long newest = 0;
+        for(PcapPacket packet : capture.packets)
+            newest = Math.max(newest, packet.timestampMicros / 1_000_000L);
+        // The reader assumes microseconds; a file in another unit gives a year out of range.
+        return newest >= 1_600_000_000L && newest < 4_000_000_000L ? newest : 0;
     }
 
     /** Analyze without catalogs. A capture cannot become exportable through this overload. */
@@ -1050,7 +1064,23 @@ public final class YkaCaptureAnalyzer {
         captureEvidence.addProperty("business_cache_entries", prepared.businessCacheSize());
         captureEvidence.addProperty("business_cache_hits", prepared.businessCacheHits());
         captureEvidence.addProperty("business_cache_builds", prepared.businessCacheBuilds());
+        if(prepared.lastPacketSeconds > 0)
+            captureEvidence.addProperty("last_packet_epoch_s", prepared.lastPacketSeconds);
         report.add("capture", captureEvidence);
+        // The extra sections are measured on the CN client. They belong to one login, so
+        // they are left out when several connections were read together.
+        if(singleWardrobeSelection && !allSelectedFlowsSea) {
+            try {
+                YkaAccountFacts.addTo(report, resolved.serverFrames, serverFrames,
+                        profile.serverBusinessWrapperTypeIds);
+            } catch(CancellationException cancelled) {
+                throw cancelled;
+            } catch(RuntimeException error) {
+                // Nothing else in the report depends on them.
+                report.remove(YkaAccountFacts.ITEMS);
+                report.remove(YkaAccountFacts.RECHARGE);
+            }
+        }
         JsonObject accountIdentity = accountIdentityEvidence(clientFrames,
                 profile.clientAuthenticationTypeIds);
         report.add("account_identity", accountIdentity);

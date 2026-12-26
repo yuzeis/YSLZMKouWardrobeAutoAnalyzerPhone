@@ -2,10 +2,13 @@ package com.emanuelef.remote_capture.yka.capture;
 
 import android.content.Context;
 
+import androidx.preference.PreferenceManager;
 import androidx.test.core.app.ApplicationProvider;
 
+import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.pipeline.YkaCaptureAnalyzer;
+import com.google.gson.JsonObject;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -24,6 +27,7 @@ import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -214,6 +218,129 @@ public class YkaAutoCaptureLiveFlowTest {
             Assert.assertTrue(exported.get().warnings.stream()
                     .anyMatch(warning -> warning.contains("SEA")));
         }
+    }
+
+    @Test(timeout = 60_000)
+    public void waitsForTheOwnHomeWhenTheFurnitureIsWanted() throws Exception {
+        try(HomeSession session = new HomeSession(true)) {
+            session.sendWardrobe();
+            Assert.assertTrue(session.waiting.await(30, TimeUnit.SECONDS));
+            // Well past the time after which a result is delivered without the option.
+            Assert.assertFalse(session.terminal.await(3, TimeUnit.SECONDS));
+            session.send(wrapped(544, concat(field(1, 544), field(2, 91))));
+            session.send(wrapped(521, concat(field(2, 9), bytesField(13, concat(field(1, 92),
+                    bytesField(2, concat(field(1, 2000), field(2, 1))))))));
+            Assert.assertFalse("somebody else's home", session.terminal.await(4, TimeUnit.SECONDS));
+            session.send(wrapped(521, concat(field(2, 9), bytesField(13, concat(field(1, 91),
+                    bytesField(2, concat(field(1, 1790), field(2, 3), field(3, 1))))))));
+            Assert.assertTrue(session.terminal.await(30, TimeUnit.SECONDS));
+            Assert.assertNull(session.failure.get());
+            Assert.assertEquals("[[1790,3,1]]", session.exported.get().report
+                    .getAsJsonObject("items").getAsJsonObject("furniture")
+                    .get("entries").toString());
+            Assert.assertEquals(1, session.waits.get());
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void aWaitingResultIsDeliveredWhenTheUserStopsOrTheCaptureBreaks() throws Exception {
+        for(boolean broken : new boolean[] { false, true }) {
+            try(HomeSession session = new HomeSession(true)) {
+                Assert.assertFalse("nothing to save yet", session.controller.finishWithoutHome());
+                session.sendWardrobe();
+                Assert.assertTrue(session.waiting.await(30, TimeUnit.SECONDS));
+                if(broken) session.controller.onNativeDumpFailure();
+                else Assert.assertTrue(session.controller.finishWithoutHome());
+                Assert.assertTrue(session.terminal.await(30, TimeUnit.SECONDS));
+                Assert.assertNull(session.failure.get());
+                JsonObject items = session.exported.get().report.getAsJsonObject("items");
+                Assert.assertFalse(items.getAsJsonObject("furniture")
+                        .get("complete").getAsBoolean());
+                Assert.assertTrue(items.getAsJsonObject("photo_locks")
+                        .get("complete").getAsBoolean());
+                Assert.assertFalse(session.controller.finishWithoutHome());
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void doesNotWaitForTheHomeWithoutTheOption() throws Exception {
+        try(HomeSession session = new HomeSession(false)) {
+            session.sendWardrobe();
+            Assert.assertTrue(session.terminal.await(30, TimeUnit.SECONDS));
+            Assert.assertNotNull(session.exported.get());
+            Assert.assertEquals(0, session.waits.get());
+        }
+    }
+
+    /** One login with a complete wardrobe on which further server data can be sent. */
+    private static final class HomeSession implements AutoCloseable,
+            YkaAutoCaptureController.Listener {
+        final AtomicReference<YkaAutoCaptureProcessor.Result> exported = new AtomicReference<>();
+        final AtomicReference<String> failure = new AtomicReference<>();
+        final CountDownLatch waiting = new CountDownLatch(1);
+        final CountDownLatch terminal = new CountDownLatch(1);
+        final AtomicInteger waits = new AtomicInteger();
+        final YkaAutoCaptureController controller;
+        final int port;
+        int sequence = 201;
+
+        HomeSession(boolean furniture) throws Exception {
+            Context context = ApplicationProvider.getApplicationContext();
+            PreferenceManager.getDefaultSharedPreferences(context).edit()
+                    .putBoolean(Prefs.PREF_YKA_CAPTURE_FURNITURE, furniture).commit();
+            controller = new YkaAutoCaptureController(context, this,
+                    YkaConfigDictionaryPairStore.open(context).snapshot());
+            port = controller.primaryServicePort();
+            ((YkaPcapNgRollingSpool)field(controller, "mSpool")).setHeader(pcapngHeader());
+            setField(controller, "mHeaderAdded", true);
+        }
+
+        void sendWardrobe() {
+            byte[] identity = "100000000000001$fixture@1".getBytes(StandardCharsets.US_ASCII);
+            Assert.assertTrue(controller.offer(concat(
+                    packetBlock(tcp(true, 100, 0x02, port, new byte[0])),
+                    packetBlock(tcp(false, 200, 0x12, port, new byte[0])),
+                    packetBlock(tcp(true, 101, 0x18, port, concat(
+                            frame(3, concat(compact(identity.length), identity)),
+                            frame(143, field(2, 0))))))));
+            send(concat(frame(1, new byte[0]),
+                    frame(576, concat(bytesField(2, concat(field(1, 42), field(5, 1))),
+                            field(32, 0))),
+                    frame(737, concat(field(2, 1), field(3, 0),
+                            bytesField(7, concat(field(1, 81), field(5, 7))))),
+                    frame(740, concat(field(2, 1), field(6, 25571), field(6, 0), field(6, 0)))));
+        }
+
+        void send(byte[] server) {
+            Assert.assertTrue(controller.offer(
+                    packetBlock(tcp(false, sequence, 0x18, port, server))));
+            sequence += server.length;
+        }
+
+        @Override public void onWaitingForHome() {
+            waits.incrementAndGet();
+            waiting.countDown();
+        }
+
+        @Override public void onSuccess(YkaAutoCaptureProcessor.Result result) {
+            exported.set(result);
+            terminal.countDown();
+        }
+
+        @Override public void onFailure(String reason) {
+            failure.set(reason);
+            terminal.countDown();
+        }
+
+        @Override public void close() {
+            controller.close();
+        }
+    }
+
+    private static byte[] wrapped(int command, byte[] body) {
+        return frame(34, concat(compact(body.length + 2),
+                new byte[] { (byte)command, (byte)(command >> 8) }, body));
     }
 
     private static void awaitAnalyzed(YkaAutoCaptureController controller) throws Exception {

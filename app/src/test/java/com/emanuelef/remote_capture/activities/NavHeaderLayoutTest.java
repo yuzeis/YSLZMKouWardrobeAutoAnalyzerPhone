@@ -37,8 +37,11 @@ public class NavHeaderLayoutTest {
                             Rect.intersects(bounds, bounds(header, ids[second])));
             }
             int minimum = header.getResources().getDimensionPixelSize(R.dimen.drawer_header_height);
-            if(fontScale == 1f) Assert.assertEquals(minimum, header.getHeight());
-            else Assert.assertTrue(header.getHeight() >= minimum);
+            Assert.assertTrue(header.getHeight() >= minimum);
+            // A long version name may take a second line, which is less than 20 dp.
+            if(fontScale == 1f) Assert.assertTrue("" + header.getHeight(),
+                    header.getHeight() < minimum + Math.round(20 * header.getResources()
+                            .getDisplayMetrics().density));
         }
     }
 
@@ -51,7 +54,7 @@ public class NavHeaderLayoutTest {
         View header = LayoutInflater.from(context).inflate(R.layout.nav_header,
                 new FrameLayout(context), false);
         ((TextView) header.findViewById(R.id.app_version))
-                .setText("Ver1.9-beta1-GesegneteWeihnachten");
+                .setText("Ver1.9-beta4-experimental-GesegneteWeihnachten");
         ((TextView) header.findViewById(R.id.yka_dictionary_status)).setText("C2 dictionary v10 | bundled");
         float density = context.getResources().getDisplayMetrics().density;
         header.measure(View.MeasureSpec.makeMeasureSpec(Math.round(280 * density),

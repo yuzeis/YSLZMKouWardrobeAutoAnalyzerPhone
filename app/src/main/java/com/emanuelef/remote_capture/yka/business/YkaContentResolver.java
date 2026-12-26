@@ -621,7 +621,7 @@ public final class YkaContentResolver {
                         frame.observedOpcode, frame.mode));
         return result;
     }
-    private static Candidate unwrap(YkaProtocol.CompactFrame f) {
+    static Candidate unwrap(YkaProtocol.CompactFrame f) {
         byte[] d = f.getPayload(); if (d.length < 3) return null;
         try { YkaProtocol.CompactUIntRead len = YkaProtocol.readCompactUInt(d, 0); long end = (long) len.getNextOffset() + len.getValue();
             if (len.getValue() < 2 || end != d.length) return null;
@@ -629,7 +629,7 @@ public final class YkaContentResolver {
             return new Candidate(cmd, Arrays.copyOfRange(d, p + 2, d.length));
         } catch (RuntimeException e) { return null; }
     }
-    private static final class Candidate { final long commandId; final byte[] payload; Candidate(long id, byte[] p) { commandId = id; payload = p; } }
+    static final class Candidate { final long commandId; final byte[] payload; Candidate(long id, byte[] p) { commandId = id; payload = p; } }
     private static final class ResolvedFrame {
         final YkaProtocol.CompactFrame frame;
         final long observedOpcode;

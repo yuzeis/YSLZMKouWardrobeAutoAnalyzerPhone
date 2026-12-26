@@ -21,6 +21,7 @@ import com.emanuelef.remote_capture.R;
 import com.emanuelef.remote_capture.Utils;
 import com.emanuelef.remote_capture.model.Prefs;
 import com.emanuelef.remote_capture.yka.config.YkaConfigBundle;
+import com.emanuelef.remote_capture.yka.business.YkaAccountFacts;
 import com.emanuelef.remote_capture.yka.config.YkaConfigDictionaryPairStore;
 import com.emanuelef.remote_capture.yka.export.YkaDataExportActivity;
 import com.emanuelef.remote_capture.yka.export.YkaShareFiles;
@@ -303,7 +304,7 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     private void saveReport(Uri uri) {
         if(uri == null || mReport == null)
             return;
-        JsonObject report = mReport;
+        JsonObject report = YkaAccountFacts.withoutRecharge(mReport);
         boolean compatibilityMode = mReportCompatibilityMode;
         setBusyStatus(R.string.yka_analyze_saving);
         mWorker.execute(() -> {
@@ -326,9 +327,9 @@ public final class YkaAnalyzeActivity extends AppCompatActivity {
     }
 
     private void shareReport() {
-        JsonObject report = mReport;
-        if(report == null)
+        if(mReport == null)
             return;
+        JsonObject report = YkaAccountFacts.withoutRecharge(mReport);
         boolean compatibilityMode = mReportCompatibilityMode;
         setBusyStatus(R.string.yka_analyze_sharing);
         mWorker.execute(() -> {

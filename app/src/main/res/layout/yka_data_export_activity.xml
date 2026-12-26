@@ -43,6 +43,9 @@
                 android:layout_height="48dp"
                 android:layout_weight="1"
                 android:checkable="true"
+                android:letterSpacing="0"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
                 android:text="@string/yka_data_export_raw"
                 android:textAllCaps="false" />
 
@@ -54,6 +57,9 @@
                 android:layout_height="48dp"
                 android:layout_weight="1"
                 android:checkable="true"
+                android:letterSpacing="0"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
                 android:text="@string/yka_data_export_lizhi"
                 android:textAllCaps="false" />
 
@@ -65,9 +71,54 @@
                 android:layout_height="48dp"
                 android:layout_weight="1"
                 android:checkable="true"
+                android:letterSpacing="0"
+                android:paddingStart="4dp"
+                android:paddingEnd="4dp"
                 android:text="@string/yka_data_export_miaomiao"
                 android:textAllCaps="false" />
         </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <com.google.android.material.checkbox.MaterialCheckBox
+            android:id="@+id/yka_data_export_recharge"
+            android:saveEnabled="false"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:minHeight="48dp"
+            android:visibility="gone"
+            android:text="@string/yka_data_export_recharge" />
+
+        <com.google.android.material.checkbox.MaterialCheckBox
+            android:id="@+id/yka_data_export_miaomiao_recharge"
+            android:saveEnabled="false"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:minHeight="48dp"
+            android:visibility="gone"
+            android:text="@string/yka_data_export_miaomiao_recharge" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/yka_data_export_catalog"
+            android:saveEnabled="false"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:visibility="gone"
+            android:text="@string/yka_data_export_import_catalog"
+            android:textAllCaps="false" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/yka_data_export_catalog_reset"
+            android:saveEnabled="false"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:visibility="gone"
+            android:text="@string/yka_data_export_catalog_reset"
+            android:textAllCaps="false" />
 
         <TextView
             android:id="@+id/yka_data_export_status"
